@@ -363,6 +363,169 @@ describe('Venues', () => {
     expect(res.statusCode).toBe(200);
     expect(Array.isArray(res.body.data)).toBe(true);
   });
+
+  test('GET /venues accepts q as an alias of search and a lower-case type', async () => {
+    let captured = null;
+    stubMethod(venuesService, 'getVenues', async (options) => {
+      captured = options;
+      return { data: [], pagination: pageMeta(1, 20, 0), meta: { source: 'venues' } };
+    });
+    const req = createMockReq({ method: 'GET', path: '/venues', query: { q: 'anthropology', type: 'journal' } });
+    const res = withResponseFormatter(req, createMockRes());
+    await invokeRouter({ router: venuesRouter, method: 'get', path: '/', req, res });
+    expect(res.statusCode).toBe(200);
+    expect(captured.search).toBe('anthropology');
+    expect(captured.type).toBe('JOURNAL');
+  });
+
+  test('GET /venues/:id/works forwards the service meta', async () => {
+    stubResolved(venuesService, 'getVenueWorks', {
+      data: [{ id: 10, publication_id: 101, venue_publications_count: 2 }],
+      pagination: pageMeta(1, 20, 1),
+      meta: { match_mode: 'any_publication' }
+    });
+    const req = createMockReq({ method: 'GET', path: '/venues/5/works', params: { id: '5' }, query: { year: '1999' } });
+    const res = withResponseFormatter(req, createMockRes());
+    await invokeRouter({ router: venuesRouter, method: 'get', path: '/:id/works', req, res });
+    expect(res.statusCode).toBe(200);
+    expect(res.body.meta.match_mode).toBe('any_publication');
+    expect(res.body.meta.filters).toEqual({ year: 1999 });
+  });
+});
+
+describe('Venue per-work reads', () => {
+  const { sequelize } = require('../src/models');
+  const cacheService = require('../src/services/cache.service');
+  const { formatVenueDetails, buildPublicationSummary } = require('../src/dto/venue.dto');
+
+  const fakeVenueDb = () => {
+    const statements = [];
+    stubResolved(cacheService, 'get', null);
+    stubResolved(cacheService, 'set', true);
+    stubMethod(sequelize, 'query', async (sql) => {
+      statements.push(sql);
+      if (sql.includes('SELECT id FROM venues')) return [{ id: 5 }];
+      if (sql.includes('COUNT(DISTINCT p.work_id) AS total')) return [{ total: 2 }];
+      if (sql.includes('GROUP BY p.work_id')) {
+        return [{ work_id: 10, venue_publications_count: 2 }, { work_id: 11, venue_publications_count: 1 }];
+      }
+      if (sql.includes('p.work_id IN')) {
+        return [
+          { publication_id: 101, work_id: 10, type: 'ARTICLE', year: 1999 },
+          { publication_id: 100, work_id: 10, type: 'ARTICLE', year: 1999 },
+          { publication_id: 200, work_id: 11, type: 'BOOK', year: 2001 }
+        ];
+      }
+      if (sql.includes('FROM works w')) {
+        return [
+          { id: 10, title: 'Twice ingested', citation_count: 7, reference_count: 3 },
+          { id: 11, title: 'Once', citation_count: 1, reference_count: 0 }
+        ];
+      }
+      if (sql.includes('ROW_NUMBER()')) {
+        return [{ work_id: 10, person_id: 1, role: 'AUTHOR', position: 1, name: 'Ana' }];
+      }
+      if (sql.includes('COUNT(DISTINCT person_id)')) return [{ work_id: 10, total: 4 }, { work_id: 11, total: 0 }];
+      return [];
+    });
+    return statements;
+  };
+
+  test('/venues/{id}/works lists each work once, counts distinct works and shows its latest publication', async () => {
+    const statements = fakeVenueDb();
+    const result = await venuesService.getVenueWorks(5, { page: 1, limit: 20, offset: 0 });
+    expect(result.pagination.total).toBe(2);
+    expect(result.meta.match_mode).toBe('any_publication');
+    expect(result.data.map((row) => row.id)).toEqual([10, 11]);
+    expect(result.data[0].publication_id).toBe(101);
+    expect(result.data[0].venue_publications_count).toBe(2);
+    expect(result.data[0].author_count).toBe(4);
+    expect(result.data[0].cited_by_count).toBe(7);
+    const pageSql = statements.find((sql) => sql.includes('GROUP BY p.work_id'));
+    expect(pageSql).toContain('MAX(p.year) DESC, p.work_id DESC');
+    expect(statements.some((sql) => /COUNT\(\*\) AS total\s+FROM publications/.test(sql))).toBe(false);
+  });
+
+  test('publication_summary counts distinct works whatever the include flags', () => {
+    const summary = buildPublicationSummary(
+      { works_count: 1349, publications_count: 1505, oa_works_count: 96, first_year: 1972, latest_year: 2026 },
+      [{ year: 2026, works_count: 31, oa_works_count: 5 }]
+    );
+    expect(summary.total_works_count).toBe(1349);
+    expect(summary.total_publications_count).toBe(1505);
+    expect(summary.open_access_percentage).toBe(7.1);
+    expect(summary.first_publication_year).toBe(1972);
+    expect(summary.publication_trend).toEqual([{ year: 2026, works_count: 31, oa_works_count: 5 }]);
+    const unknown = buildPublicationSummary(null, []);
+    expect(unknown.total_works_count).toBe(null);
+    expect(unknown.open_access_percentage).toBe(null);
+    const empty = buildPublicationSummary({ works_count: 0, publications_count: 0, oa_works_count: 0 }, []);
+    expect(empty.total_works_count).toBe(0);
+    expect(empty.open_access_percentage).toBe(null);
+  });
+
+  test('venue detail keeps top_publications and its summary without yearly stats', () => {
+    const detail = formatVenueDetails(
+      { id: 5, name: 'V', publication_stats: { works_count: 3, publications_count: 4, oa_works_count: 3 }, yearly_stats: [] },
+      { includeYearlyStats: false }
+    );
+    expect(detail.top_publications).toEqual([]);
+    expect(detail.publication_summary.total_works_count).toBe(3);
+    expect(detail.publication_summary.open_access_percentage).toBe(100);
+    expect('yearly_stats' in detail).toBe(false);
+  });
+});
+
+describe('Homepage stats snapshot', () => {
+  const homepageStats = require('../src/services/homepageStats.service');
+  const { HomepageStatsService, retryDelay, STATS_TABLES } = homepageStats;
+  const cacheService = require('../src/services/cache.service');
+
+  test('a failed count keeps the last good value and marks the snapshot incomplete', async () => {
+    const writes = [];
+    stubMethod(cacheService, 'set', async (key, value) => { writes.push(key); return true; });
+    const service = new HomepageStatsService();
+    service.countTable = async (table) => table.length;
+    const first = await service.refresh();
+    expect(first.complete).toBe(true);
+    expect(writes).toEqual(['homepage:stats:v1']);
+    service.countTable = async (table) => {
+      if (table === 'works') throw new Error('Query execution was interrupted (max_statement_time exceeded)');
+      return table.length + 1;
+    };
+    const second = await service.refresh();
+    expect(second.complete).toBe(false);
+    expect(service.getSnapshot().totals.total_works).toBe('works'.length);
+    expect(service.getSnapshot().totals.total_venues).toBe('venues'.length + 1);
+    expect(writes.length).toBe(1);
+  });
+
+  test('a total failure keeps the previous snapshot and a cold one stays null', async () => {
+    stubResolved(cacheService, 'set', true);
+    const service = new HomepageStatsService();
+    service.countTable = async () => { throw new Error('connect ECONNREFUSED'); };
+    const cold = await service.refresh();
+    expect(cold.complete).toBe(false);
+    expect(service.getSnapshot()).toBe(null);
+    service.countTable = async () => 1;
+    await service.refresh();
+    const kept = service.getSnapshot();
+    service.countTable = async () => { throw new Error('connect ECONNREFUSED'); };
+    await service.refresh();
+    expect(service.getSnapshot()).toBe(kept);
+  });
+
+  test('retries back off exponentially up to ten minutes and a cached snapshot is restored at boot', async () => {
+    expect(retryDelay(1)).toBe(30000);
+    expect(retryDelay(2)).toBe(60000);
+    expect(retryDelay(5)).toBe(480000);
+    expect(retryDelay(6)).toBe(600000);
+    const totals = Object.fromEntries(STATS_TABLES.map(([key]) => [key, 1]));
+    stubResolved(cacheService, 'get', { totals, collected_at: '2026-12-17T00:00:00.000Z', complete: true });
+    const service = new HomepageStatsService();
+    await service._restore();
+    expect(service.getSnapshot().collected_at).toBe('2026-12-17T00:00:00.000Z');
+  });
 });
 
 describe('Search', () => {

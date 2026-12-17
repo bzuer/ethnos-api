@@ -57,7 +57,7 @@ class VenuesController {
       const options = {
         ...pagination,
         type: req.query.type,
-        search: req.query.search,
+        search: req.query.search ?? req.query.q,
         sortBy: req.query.sortBy ?? req.query.sort_by,
         sortOrder: req.query.sortOrder ?? req.query.sort_order,
         min_id: minId,
@@ -241,7 +241,7 @@ class VenuesController {
         });
       }
 
-      const meta = {};
+      const meta = { ...(result.meta || {}) };
       if (year !== null) {
         meta.filters = { year };
       }

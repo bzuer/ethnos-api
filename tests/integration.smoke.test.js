@@ -787,5 +787,62 @@ describe('Integration smoke (real DB)', () => {
     });
   });
 
+  describe('Venue and root regressions (2026-12-17)', () => {
+    test('GET / reports every corpus total once the background count has run', async () => {
+      let stats = null;
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        stats = assertSuccess(await fetchJson('/'), 'GET /').data.data_statistics;
+        if (stats.total_works && stats.total_venues) break;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+      for (const key of ['total_works', 'total_publications', 'total_researchers', 'total_organizations', 'total_venues', 'total_courses']) {
+        assert.match(String(stats[key]), /^\d{1,3}(,\d{3})*$/, `${key} is a grouped count (got ${stats[key]})`);
+      }
+      assert.ok(stats.collected_at, 'collected_at is set');
+    });
+
+    test('/venues/{id}/works lists each work once and totals distinct works', async () => {
+      const venueId = 1012121;
+      const detail = assertSuccess(await fetchJson(`/venues/${venueId}?include_top_authors=false&include_recent_works=false`), 'venue detail');
+      const summary = detail.data.publication_summary;
+      assert.ok(summary.total_publications_count >= summary.total_works_count, 'publications >= works');
+      const seen = new Set();
+      let total = null;
+      for (let page = 1; page <= 3; page += 1) {
+        const body = assertSuccess(await fetchJson(`/venues/${venueId}/works?limit=100&page=${page}`), `venue works page ${page}`);
+        total = body.pagination.total;
+        assert.equal(body.meta.match_mode, 'any_publication');
+        for (const row of body.data) {
+          assert.ok(!seen.has(row.id), `work ${row.id} repeated in /venues/${venueId}/works`);
+          seen.add(row.id);
+          assert.ok(Number.isInteger(row.publication_id), 'row carries its representative publication_id');
+          assert.ok(row.venue_publications_count >= 1, 'venue_publications_count >= 1');
+        }
+      }
+      assert.equal(total, summary.total_works_count, 'works total equals publication_summary.total_works_count');
+    });
+
+    test('publication_summary does not depend on include_yearly', async () => {
+      const withYearly = assertSuccess(await fetchJson('/venues/1012122'), 'venue detail with yearly');
+      const withoutYearly = assertSuccess(
+        await fetchJson('/venues/1012122?include_yearly=false&include_top_authors=false&include_recent_works=false'),
+        'venue detail without yearly'
+      );
+      const strip = ({ publication_trend, ...rest }) => rest;
+      assert.deepEqual(strip(withoutYearly.data.publication_summary), strip(withYearly.data.publication_summary));
+      assert.ok(withoutYearly.data.publication_summary.total_works_count > 0, 'a populated venue never reports zero works');
+      assert.ok(Array.isArray(withoutYearly.data.top_publications), 'top_publications always present');
+      const workIds = withYearly.data.top_publications.map((row) => row.work_id);
+      assert.equal(new Set(workIds).size, workIds.length, 'top_publications lists each work once');
+    });
+
+    test('/venues accepts q as an alias of search and a lower-case type', async () => {
+      const bySearch = assertSuccess(await fetchJson('/venues?search=anthropology&type=JOURNAL&limit=1'), 'venues search=');
+      const byQ = assertSuccess(await fetchJson('/venues?q=anthropology&type=journal&limit=1'), 'venues q=');
+      assert.equal(byQ.pagination.total, bySearch.pagination.total);
+      assert.ok(byQ.pagination.total < 416000, 'q filters the listing');
+    });
+  });
+
   after(() => {});
 });

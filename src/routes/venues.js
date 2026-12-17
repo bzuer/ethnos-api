@@ -56,6 +56,8 @@ const validateVenueFilters = [
  *       two_yr_mean_citedness, overton, female_share), `ranking` (score, components, llm), and the `publisher`
  *       organization with its own identifiers and `_links.self`. `summary` is the editorial presentation of the venue,
  *       truncated to 500 characters with `summary_truncated` flagging the cut; the full text is on `/venues/{id}`.
+ *       Browse is activity-based: only venues whose stored `works_count` is above zero are listed (any venue still
+ *       resolves on `/venues/{id}`); `/venues/statistics` reports that population as `with_works`.
  *     tags: [Venues]
  *     parameters:
  *       - in: query
@@ -84,7 +86,7 @@ const validateVenueFilters = [
  *         schema:
  *           type: string
  *           enum: [JOURNAL, CONFERENCE, REPOSITORY, BOOK_SERIES, SOURCE_BOOK, OTHER]
- *         description: Filter by venue type
+ *         description: Filter by venue type (case-insensitive).
  *         example: JOURNAL
  *       - in: query
  *         name: search
@@ -92,8 +94,15 @@ const validateVenueFilters = [
  *           type: string
  *           minLength: 1
  *           maxLength: 200
- *         description: Free-text term matched with a MariaDB LIKE over `name`, `abbreviated_name`, `issn`, `eissn`, and the publisher name. (The dedicated `/venues/search` endpoint uses `q` instead.)
+ *         description: Free-text term matched with a MariaDB LIKE over `name`, `abbreviated_name`, `issn`, `eissn`, and the publisher name. `q` is an alias; when both are sent, `search` wins.
  *         example: Nature
+ *       - in: query
+ *         name: q
+ *         schema:
+ *           type: string
+ *           minLength: 1
+ *           maxLength: 200
+ *         description: Alias of `search` (same substring match, same bounds).
  *       - in: query
  *         name: sortBy
  *         schema:
@@ -334,12 +343,17 @@ router.get(
     ...commonValidations.pagination,
     query('type')
       .optional({ values: 'falsy' })
+      .customSanitizer(value => (typeof value === 'string' ? value.trim().toUpperCase() : value))
       .isIn(VENUE_TYPES)
       .withMessage(`Type must be one of: ${VENUE_TYPES.join(', ')}`),
     query('search')
       .optional({ values: 'falsy' })
       .isLength({ min: 1, max: 200 })
       .withMessage('Search term must be between 1 and 200 characters'),
+    query('q')
+      .optional({ values: 'falsy' })
+      .isLength({ min: 1, max: 200 })
+      .withMessage('q must be between 1 and 200 characters'),
     query('sortBy')
       .optional({ values: 'falsy' })
       .isIn(VENUE_SORTS)
@@ -508,7 +522,8 @@ router.get(
       .withMessage('Search query is required and must be between 1 and 200 characters'),
     query('type')
       .optional({ values: 'falsy' })
-      .isIn(['JOURNAL', 'CONFERENCE', 'REPOSITORY', 'BOOK_SERIES', 'SOURCE_BOOK', 'OTHER'])
+      .customSanitizer(value => (typeof value === 'string' ? value.trim().toUpperCase() : value))
+      .isIn(VENUE_TYPES)
       .withMessage('Type must be one of: JOURNAL, CONFERENCE, REPOSITORY, BOOK_SERIES, SOURCE_BOOK, OTHER'),
     query('limit')
       .optional({ values: 'falsy' })
@@ -545,7 +560,7 @@ router.get(
  *       - in: query
  *         name: include_yearly
  *         schema: { type: boolean, default: true }
- *         description: Include yearly publication statistics.
+ *         description: Emit the `yearly_stats[]` block. `publication_summary` (distinct works, OA share, year range, trend) is computed either way.
  *       - in: query
  *         name: include_top_authors
  *         schema: { type: boolean, default: true }
@@ -556,7 +571,7 @@ router.get(
  *         description: Include the venue's most recent works.
  *     responses:
  *       200:
- *         description: Full venue detail. `meta.includes` reflects the effective include flags. `top_publications[]` is always present when non-empty (it has no include flag).
+ *         description: Full venue detail. `meta.includes` reflects the effective include flags. `top_publications[]` is always present (possibly empty; no include flag). Counts in `publication_summary`, `yearly_stats`, `top_publications` and `recent_works` are per work, not per publication row. When a block could not be loaded within the statement budget it degrades to its empty value, `meta.degraded_blocks` names it, and the response is not cached.
  *         content:
  *           application/json:
  *             schema:
@@ -610,7 +625,14 @@ router.get(
  * /venues/{id}/works:
  *   get:
  *     summary: Get works published in a venue with citations and authors
- *     description: Retrieve all works published in a specific venue ordered by citation count and publication year, including complete author information
+ *     description: >-
+ *       Retrieve the works published in a venue, one row per work. A work with several publications in the venue
+ *       (for instance a record ingested twice from two sources) appears once; the row shows its latest matching
+ *       publication (`publication_id`, highest year then highest id) and `venue_publications_count` says how many of
+ *       its publications the venue holds. Filters match any publication of the work in the venue; the total is the
+ *       distinct-work count, so on an unfiltered request it equals the venue's `works_count`. `authors` lists up to
+ *       100 authorship rows per work (role rank, position); `author_count` is always the exact number of distinct
+ *       people.
  *     tags: [Venues]
  *     parameters:
  *       - in: path
@@ -694,7 +716,7 @@ router.get(
  *         description: Alias of `cited_by_max`.
  *     responses:
  *       200:
- *         description: Paginated works published in the venue. Rows key the publication year as `year` (not `publication_year`). `meta` carries only `request` and `pagination_extras` (plus `filters.year` when `year` is set) — there is no `meta.match_mode` or `meta.sort` here.
+ *         description: Paginated works published in the venue, one row per work. Rows key the publication year as `year` (not `publication_year`). `meta.match_mode` is `any_publication`; `meta.filters.year` echoes `year` when set.
  *         content:
  *           application/json:
  *             schema:

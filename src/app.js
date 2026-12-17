@@ -158,7 +158,7 @@ app.use(requestTimeout({ timeoutMs: 0 }));
 
 app.use(performanceMonitoring);
 
-homepageStatsService.refresh();
+homepageStatsService.start();
 
 /**
  * @swagger
@@ -201,9 +201,9 @@ app.get('/', (req, res) => {
   res.success({
     name: 'Ethnos.app Academic Bibliography API',
     version: '2.0.0',
-    description: homepageStats ? 
-      `Public RESTful API for academic bibliographic research with ${totalWorksLabel} works, ${totalPublicationsLabel} publications, ${totalResearchersLabel} researchers` :
-      'Public RESTful API for academic bibliographic research',
+    description: totalWorksLabel && totalPublicationsLabel && totalResearchersLabel
+      ? `Public RESTful API for academic bibliographic research with ${totalWorksLabel} works, ${totalPublicationsLabel} publications, ${totalResearchersLabel} researchers`
+      : 'Public RESTful API for academic bibliographic research',
     environment: process.env.NODE_ENV || 'development',
     timestamp: new Date().toISOString(),
     documentation: {
@@ -211,7 +211,7 @@ app.get('/', (req, res) => {
       openapi_spec: '/docs.json'
     },
     system_status: {
-      database: homepageStats ? `${totalWorksLabel} works, ${totalPublicationsLabel} publications` : 'Database connected',
+      database: totalWorksLabel && totalPublicationsLabel ? `${totalWorksLabel} works, ${totalPublicationsLabel} publications` : 'Database connected',
       search_engine: 'Manticore Search (SphinxQL) full-text for works and persons, including the works venue filter; MariaDB FULLTEXT for organizations (ft_organizations_name) and the /publications venue filter (ft_venues_search)',
       cache: 'Redis; per-endpoint TTLs from 1 minute to 48 hours',
       rate_limiting: 'Public requests limited to 120/min per IP; a valid X-Access-Key removes the limit',
@@ -508,6 +508,7 @@ const startServer = async () => {
 
 const gracefulShutdown = async (signal) => {
   logger.info(`Received ${signal}. Starting graceful shutdown...`);
+  homepageStatsService.stop();
 
   if (!server) return process.exit(0);
 

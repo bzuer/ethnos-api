@@ -3976,30 +3976,41 @@ module.exports = {
           },
           "publication_summary": {
             "type": "object",
+            "description": "Derived from the venue's publications on every request, whatever the include flags. Counts are distinct works, not publication rows; null values mean the summary could not be computed (see meta.degraded_blocks).",
             "properties": {
               "first_publication_year": {
                 "type": "integer",
                 "nullable": true,
-                "description": "Falls back to coverage range."
+                "description": "MIN(publications.year) in the venue; null when the venue has no dated publication."
               },
               "latest_publication_year": {
                 "type": "integer",
-                "nullable": true
+                "nullable": true,
+                "description": "MAX(publications.year) in the venue."
               },
               "total_works_count": {
                 "type": "integer",
-                "description": "Derived from the per-year aggregation."
+                "nullable": true,
+                "description": "Distinct works with at least one publication in the venue (equals the stored works_count when the operator counters are current)."
+              },
+              "total_publications_count": {
+                "type": "integer",
+                "nullable": true,
+                "description": "Publication rows in the venue; above total_works_count when works carry several publications there."
               },
               "open_access_works_count": {
-                "type": "integer"
+                "type": "integer",
+                "nullable": true,
+                "description": "Distinct works with at least one open-access publication in the venue."
               },
               "open_access_percentage": {
                 "type": "number",
                 "nullable": true,
-                "description": "0-100, one decimal; null when no yearly data."
+                "description": "0-100, one decimal, over total_works_count; null when the venue has no works."
               },
               "publication_trend": {
                 "type": "array",
+                "description": "Per-year distinct works, newest first (always present; independent of include_yearly).",
                 "items": {
                   "type": "object",
                   "properties": {
@@ -4020,7 +4031,7 @@ module.exports = {
           },
           "yearly_stats": {
             "type": "array",
-            "description": "Per-year statistics (gated by include_yearly).",
+            "description": "Per-year statistics (gated by include_yearly), newest first. A work with publications in two years counts in both.",
             "items": {
               "type": "object",
               "properties": {
@@ -4029,13 +4040,20 @@ module.exports = {
                   "nullable": true
                 },
                 "works_count": {
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Distinct works with a publication in the venue that year."
+                },
+                "publications_count": {
+                  "type": "integer",
+                  "description": "Publication rows in the venue that year."
                 },
                 "oa_works_count": {
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Distinct works with an open-access publication that year."
                 },
                 "cited_by_count": {
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Sum of the citation counts of those distinct works (each work once)."
                 }
               }
             }
@@ -4070,7 +4088,7 @@ module.exports = {
           },
           "top_publications": {
             "type": "array",
-            "description": "Most cited publications in the venue (always present when non-empty; no include flag; up to 10).",
+            "description": "Most cited works in the venue, one row per work with its latest publication there (always present, possibly empty; no include flag; up to 10).",
             "items": {
               "type": "object",
               "properties": {
@@ -4098,18 +4116,30 @@ module.exports = {
                 },
                 "citation_count": {
                   "type": "integer"
+                },
+                "venue_publications_count": {
+                  "type": "integer",
+                  "description": "Publications of this work in the venue."
                 }
               }
             }
           },
           "recent_works": {
             "type": "array",
-            "description": "Most recent works in the venue (gated by include_recent_works), ordered by publication year DESC then work id DESC — the same order as page 1 of /venues/{id}/works.",
+            "description": "Most recent works in the venue (gated by include_recent_works), one row per work, ordered by publication year DESC then work id DESC: page 1 of /venues/{id}/works.",
             "items": {
               "type": "object",
               "properties": {
                 "id": {
                   "type": "integer"
+                },
+                "publication_id": {
+                  "type": "integer",
+                  "description": "Representative publication of the work in this venue."
+                },
+                "venue_publications_count": {
+                  "type": "integer",
+                  "description": "Publications of this work in the venue."
                 },
                 "title": {
                   "type": "string",
@@ -4179,6 +4209,10 @@ module.exports = {
                         "type": "string",
                         "nullable": true
                       },
+                      "role": {
+                        "type": "string",
+                        "description": "AUTHOR, EDITOR, TRANSLATOR or REVIEWER."
+                      },
                       "position": {
                         "type": "integer"
                       },
@@ -4198,11 +4232,19 @@ module.exports = {
   },
   "VenueWork": {
     "type": "object",
-    "description": "A work published in a venue, as returned by GET /venues/{id}/works. Note the publication year is keyed `year` (not publication_year).",
+    "description": "A work published in a venue, as returned by GET /venues/{id}/works: one row per work, showing its latest publication in the venue that matches the filters. Note the publication year is keyed `year` (not publication_year).",
     "properties": {
       "id": {
         "type": "integer",
         "description": "Work id."
+      },
+      "publication_id": {
+        "type": "integer",
+        "description": "Representative publication of the work in this venue (highest year, then highest id, among the matching ones)."
+      },
+      "venue_publications_count": {
+        "type": "integer",
+        "description": "How many publications of this work the venue holds (matching the filters); above 1 when the same work was ingested more than once."
       },
       "title": {
         "type": "string",
@@ -4268,7 +4310,8 @@ module.exports = {
         "description": "Outgoing references."
       },
       "author_count": {
-        "type": "integer"
+        "type": "integer",
+        "description": "Exact number of distinct people on the work (any role)."
       },
       "authors": {
         "type": "array",
@@ -4282,6 +4325,10 @@ module.exports = {
               "type": "string",
               "nullable": true
             },
+            "role": {
+              "type": "string",
+              "description": "AUTHOR, EDITOR, TRANSLATOR or REVIEWER."
+            },
             "position": {
               "type": "integer"
             },
@@ -4290,7 +4337,8 @@ module.exports = {
               "nullable": true
             }
           }
-        }
+        },
+        "description": "Up to 100 authorship rows per work, ordered by role rank, position, person id."
       }
     }
   },
@@ -4300,6 +4348,10 @@ module.exports = {
     "properties": {
       "total_venues": {
         "type": "integer"
+      },
+      "with_works": {
+        "type": "integer",
+        "description": "Venues whose stored works_count is above zero: the population /venues and /venues/search browse."
       },
       "journals": {
         "type": "integer",
@@ -8857,32 +8909,32 @@ module.exports = {
       },
       "data_statistics": {
         "type": "object",
-        "description": "Live corpus totals as comma-grouped number STRINGS (e.g. \"7,136,695\"), not integers. Do not parseInt directly.",
+        "description": "Corpus totals as comma-grouped number STRINGS (e.g. \"7,530,657\"), not integers. Do not parseInt directly. Counted in the background (one COUNT(*) per table) at boot and every hour, retried with backoff after a failure; the last good value of each table is kept, and the last complete snapshot is restored from the cache at boot.",
         "properties": {
           "total_works": {
             "type": "string",
             "nullable": true,
-            "example": "7,136,695"
+            "example": "7,530,657"
           },
           "total_publications": {
             "type": "string",
             "nullable": true,
-            "example": "7,220,125"
+            "example": "7,615,582"
           },
           "total_researchers": {
             "type": "string",
             "nullable": true,
-            "example": "4,727,444"
+            "example": "4,781,408"
           },
           "total_organizations": {
             "type": "string",
             "nullable": true,
-            "example": "639,573"
+            "example": "1,066,092"
           },
           "total_venues": {
             "type": "string",
             "nullable": true,
-            "example": "189,076"
+            "example": "416,810"
           },
           "total_courses": {
             "type": "string",
@@ -8893,7 +8945,7 @@ module.exports = {
             "type": "string",
             "format": "date-time",
             "nullable": true,
-            "description": "Snapshot collection time; null if the boot snapshot failed."
+            "description": "When the snapshot was counted; null only until the first count after a cold start succeeds (each total is null until then)."
           }
         }
       },

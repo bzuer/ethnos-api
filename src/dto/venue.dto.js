@@ -149,6 +149,25 @@ const buildSubjects = (subjects = [], options = {}) => {
     .filter((s) => s.subject_id !== null || s.term !== null);
 };
 
+const buildPublicationSummary = (stats, yearly = []) => {
+  const hasStats = stats && typeof stats === 'object';
+  const totalWorks = hasStats ? toInteger(stats.works_count, 0) : null;
+  const oaWorks = hasStats ? toInteger(stats.oa_works_count, 0) : null;
+  return {
+    first_publication_year: hasStats ? toNullableInt(stats.first_year) : null,
+    latest_publication_year: hasStats ? toNullableInt(stats.latest_year) : null,
+    total_works_count: totalWorks,
+    total_publications_count: hasStats ? toInteger(stats.publications_count, 0) : null,
+    open_access_works_count: oaWorks,
+    open_access_percentage: totalWorks ? Math.round((oaWorks / totalWorks) * 1000) / 10 : null,
+    publication_trend: yearly.map((y) => ({
+      year: toNullableInt(y.year),
+      works_count: toInteger(y.works_count, 0),
+      oa_works_count: toInteger(y.oa_works_count, 0)
+    }))
+  };
+};
+
 const baseVenue = (venue = {}) => ({
   id: toNullableInt(venue.id),
   _links: { self: toNullableInt(venue.id) === null ? null : `/venues/${toNullableInt(venue.id)}` },
@@ -196,28 +215,7 @@ function formatVenueDetails(venue = {}, options = {}) {
   detail.summary_updated_at = venue.summary_updated_at || null;
 
   const yearly = Array.isArray(venue.yearly_stats) ? venue.yearly_stats : [];
-  const yearsWithWorks = yearly.filter((y) => (y.works_count || 0) > 0).map((y) => y.year).filter(Number.isFinite);
-  const firstYear = venue.coverage_start_year ?? (yearsWithWorks.length ? Math.min(...yearsWithWorks) : null);
-  const latestYear = venue.coverage_end_year ?? (yearsWithWorks.length ? Math.max(...yearsWithWorks) : null);
-
-  const totalWorksFromYearly = yearly.reduce((sum, y) => sum + toInteger(y.works_count, 0), 0);
-  const oaWorksFromYearly = yearly.reduce((sum, y) => sum + toInteger(y.oa_works_count, 0), 0);
-  const openAccessPercentage = totalWorksFromYearly > 0
-    ? Math.round((oaWorksFromYearly / totalWorksFromYearly) * 1000) / 10
-    : null;
-
-  detail.publication_summary = {
-    first_publication_year: firstYear,
-    latest_publication_year: latestYear,
-    total_works_count: totalWorksFromYearly,
-    open_access_works_count: oaWorksFromYearly,
-    open_access_percentage: openAccessPercentage,
-    publication_trend: yearly.map((y) => ({
-      year: y.year,
-      works_count: toInteger(y.works_count, 0),
-      oa_works_count: toInteger(y.oa_works_count, 0)
-    }))
-  };
+  detail.publication_summary = buildPublicationSummary(venue.publication_stats, yearly);
 
   if (options.includeSubjects) {
     detail.subjects = buildSubjects(venue.subjects || []);
@@ -227,6 +225,7 @@ function formatVenueDetails(venue = {}, options = {}) {
     detail.yearly_stats = yearly.map((y) => ({
       year: toNullableInt(y.year),
       works_count: toInteger(y.works_count, 0),
+      publications_count: toInteger(y.publications_count, toInteger(y.works_count, 0)),
       oa_works_count: toInteger(y.oa_works_count, 0),
       cited_by_count: toInteger(y.cited_by_count, 0)
     }));
@@ -242,13 +241,13 @@ function formatVenueDetails(venue = {}, options = {}) {
     }));
   }
 
-  if (Array.isArray(venue.top_publications) && venue.top_publications.length > 0) {
-    detail.top_publications = venue.top_publications;
-  }
+  detail.top_publications = Array.isArray(venue.top_publications) ? venue.top_publications : [];
 
   if (Array.isArray(options.recentWorks)) {
     detail.recent_works = options.recentWorks.map((w) => ({
       id: w.id,
+      publication_id: toNullableInt(w.publication_id),
+      venue_publications_count: toInteger(w.venue_publications_count, 1),
       title: w.title,
       subtitle: w.subtitle ?? null,
       abstract: w.abstract ?? null,
@@ -278,5 +277,6 @@ function formatVenueDetails(venue = {}, options = {}) {
 
 module.exports = {
   formatVenueListItem,
-  formatVenueDetails
+  formatVenueDetails,
+  buildPublicationSummary
 };

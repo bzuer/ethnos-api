@@ -10,6 +10,37 @@ const {
   countDistinctContributors
 } = require('../dto/helpers');
 const { withTimeout } = require('../utils/db');
+const { hydrateAuthorCountsByWork } = require('../utils/hydration');
+
+const VENUE_WORK_AUTHOR_CAP = 100;
+const VENUE_ACTIVE_CONDITION = 'v.works_count > 0';
+
+const VENUE_WORK_ORDERS = {
+  year_desc: 'MAX(p.year) DESC, p.work_id DESC',
+  year_asc: 'MAX(p.year) IS NULL, MAX(p.year) ASC, p.work_id DESC',
+  citations_desc: 'MAX(p.citation_count) DESC, MAX(p.year) DESC, p.work_id DESC',
+  citations_asc: 'MAX(p.citation_count) ASC, MAX(p.year) DESC, p.work_id DESC',
+  references_desc: 'MAX(p.reference_count) DESC, MAX(p.year) DESC, p.work_id DESC',
+  references_asc: 'MAX(p.reference_count) ASC, MAX(p.year) DESC, p.work_id DESC'
+};
+
+const resolveVenueWorkOrder = (sortKey, sortDir) => {
+  const dir = sortDir === 'ASC' ? 'asc' : 'desc';
+  switch (sortKey) {
+    case 'cited_by_count':
+    case 'citation_count':
+    case 'citations':
+      return VENUE_WORK_ORDERS[`citations_${dir}`];
+    case 'references_count':
+    case 'reference_count':
+      return VENUE_WORK_ORDERS[`references_${dir}`];
+    case 'publication_year':
+    case 'year':
+      return VENUE_WORK_ORDERS[`year_${dir}`];
+    default:
+      return VENUE_WORK_ORDERS.year_desc;
+  }
+};
 
 const toInt = (value, fallback = 0) => {
   if (value === null || value === undefined) return fallback;
@@ -307,34 +338,178 @@ class VenuesService {
     return map;
   }
 
-  async _loadTopPublications(venueId, limit = 10) {
+  async _loadVenueWorkRows(venueId, {
+    conditions = [],
+    replacements = {},
+    orderSql = VENUE_WORK_ORDERS.year_desc,
+    limit = 10,
+    offset = 0,
+    withAuthors = true
+  } = {}) {
     if (!venueId) return [];
-    const rows = await sequelize.query(withTimeout(`
-      SELECT
-        p.id AS publication_id,
-        p.work_id,
-        p.year AS publication_year,
-        p.doi,
-        p.open_access,
-        w.title,
-        p.citation_count
+    const where = ['p.venue_id = :venueId', ...conditions].join(' AND ');
+    const baseReplacements = { ...replacements, venueId };
+
+    const pageRows = await sequelize.query(withTimeout(`
+      SELECT p.work_id, COUNT(*) AS venue_publications_count
       FROM publications p
-      INNER JOIN works w ON w.id = p.work_id
-      WHERE p.venue_id = :venueId
-      ORDER BY p.citation_count DESC, p.year DESC, p.id DESC
-      LIMIT :lim
+      WHERE ${where}
+      GROUP BY p.work_id
+      ORDER BY ${orderSql}
+      LIMIT :lim OFFSET :off
     `), {
-      replacements: { venueId, lim: limit },
+      replacements: { ...baseReplacements, lim: limit, off: offset },
       type: sequelize.QueryTypes.SELECT
     });
-    return rows.map(row => ({
-      publication_id: toNullableInt(row.publication_id),
-      work_id: toNullableInt(row.work_id),
-      title: row.title || null,
-      publication_year: toNullableInt(row.publication_year),
-      doi: row.doi || null,
-      open_access: toNullableBoolean(row.open_access),
-      citation_count: toInt(row.citation_count, 0)
+
+    const workIds = pageRows.map((row) => row.work_id).filter(Boolean);
+    if (workIds.length === 0) return [];
+
+    const [publicationRows, workRows, authorRows, authorCounts] = await Promise.all([
+      sequelize.query(withTimeout(`
+        SELECT
+          p.id AS publication_id,
+          p.work_id,
+          p.type,
+          p.year,
+          p.volume,
+          p.issue,
+          p.pages,
+          p.doi,
+          p.open_access,
+          p.peer_reviewed,
+          p.publication_date
+        FROM publications p
+        WHERE ${where} AND p.work_id IN (:workIds)
+        ORDER BY p.work_id, p.year DESC, p.id DESC
+      `), {
+        replacements: { ...baseReplacements, workIds },
+        type: sequelize.QueryTypes.SELECT
+      }),
+      sequelize.query(withTimeout(`
+        SELECT w.id, w.title, w.subtitle, w.abstract, w.language, w.citation_count, w.reference_count
+        FROM works w
+        WHERE w.id IN (:workIds)
+      `), {
+        replacements: { workIds },
+        type: sequelize.QueryTypes.SELECT
+      }),
+      withAuthors ? sequelize.query(withTimeout(`
+        SELECT ranked.work_id, ranked.person_id, ranked.role, ranked.position, ranked.is_corresponding,
+          COALESCE(
+            pr.preferred_name,
+            TRIM(CONCAT(COALESCE(pr.given_names, ''), ' ', COALESCE(pr.family_name, '')))
+          ) AS name
+        FROM (
+          SELECT a.work_id, a.person_id, a.role, a.position, a.is_corresponding,
+            ROW_NUMBER() OVER (
+              PARTITION BY a.work_id
+              ORDER BY ${authorshipRoleOrderSql('a')}, a.position, a.person_id
+            ) AS author_rank
+          FROM authorships a
+          WHERE a.work_id IN (:workIds)
+        ) ranked
+        LEFT JOIN persons pr ON pr.id = ranked.person_id
+        WHERE ranked.author_rank <= :authorCap
+        ORDER BY ranked.work_id, ranked.author_rank
+      `), {
+        replacements: { workIds, authorCap: VENUE_WORK_AUTHOR_CAP },
+        type: sequelize.QueryTypes.SELECT
+      }) : Promise.resolve([]),
+      withAuthors ? hydrateAuthorCountsByWork(workIds) : Promise.resolve(new Map())
+    ]);
+
+    const representativeByWork = new Map();
+    for (const row of publicationRows) {
+      if (!representativeByWork.has(row.work_id)) representativeByWork.set(row.work_id, row);
+    }
+    const workById = new Map(workRows.map((row) => [row.id, row]));
+    const authorsByWork = new Map();
+    for (const row of authorRows) {
+      const bucket = authorsByWork.get(row.work_id) || [];
+      bucket.push({
+        person_id: row.person_id ?? null,
+        name: (row.name || '').trim() || 'Unknown Author',
+        role: normalizeType(row.role) || 'AUTHOR',
+        position: toInt(row.position, 0),
+        is_corresponding: toNullableBoolean(row.is_corresponding)
+      });
+      authorsByWork.set(row.work_id, bucket);
+    }
+
+    return pageRows
+      .filter((row) => workById.has(row.work_id) && representativeByWork.has(row.work_id))
+      .map((row) => {
+        const work = workById.get(row.work_id);
+        const publication = representativeByWork.get(row.work_id);
+        const authors = sortContributors(authorsByWork.get(row.work_id) || []);
+        return {
+          work_id: toInt(row.work_id, null),
+          publication_id: toNullableInt(publication.publication_id),
+          venue_publications_count: toInt(row.venue_publications_count, 1),
+          type: publication.type || null,
+          year: toNullableInt(publication.year),
+          volume: publication.volume ?? null,
+          issue: publication.issue ?? null,
+          pages: publication.pages ?? null,
+          doi: publication.doi ?? null,
+          open_access: toNullableBoolean(publication.open_access),
+          peer_reviewed: toNullableBoolean(publication.peer_reviewed),
+          publication_date: publication.publication_date ?? null,
+          title: work.title ?? null,
+          subtitle: work.subtitle ?? null,
+          abstract: work.abstract ?? null,
+          language: work.language ?? null,
+          cited_by_count: toInt(work.citation_count, 0),
+          references_count: toInt(work.reference_count, 0),
+          author_count: authorCounts.has(row.work_id)
+            ? authorCounts.get(row.work_id)
+            : countDistinctContributors(authors),
+          authors
+        };
+      });
+  }
+
+  async _loadPublicationStats(venueId) {
+    if (!venueId) return null;
+    const [row] = await sequelize.query(withTimeout(`
+      SELECT
+        COUNT(DISTINCT p.work_id) AS works_count,
+        COUNT(*) AS publications_count,
+        COUNT(DISTINCT CASE WHEN p.open_access = 1 THEN p.work_id END) AS oa_works_count,
+        MIN(p.year) AS first_year,
+        MAX(p.year) AS latest_year
+      FROM publications p
+      WHERE p.venue_id = :venueId
+    `), {
+      replacements: { venueId },
+      type: sequelize.QueryTypes.SELECT
+    });
+    return {
+      works_count: toInt(row?.works_count, 0),
+      publications_count: toInt(row?.publications_count, 0),
+      oa_works_count: toInt(row?.oa_works_count, 0),
+      first_year: toNullableInt(row?.first_year),
+      latest_year: toNullableInt(row?.latest_year)
+    };
+  }
+
+  async _loadTopPublications(venueId, limit = 10) {
+    if (!venueId) return [];
+    const rows = await this._loadVenueWorkRows(venueId, {
+      orderSql: VENUE_WORK_ORDERS.citations_desc,
+      limit,
+      withAuthors: false
+    });
+    return rows.map((row) => ({
+      publication_id: row.publication_id,
+      work_id: row.work_id,
+      title: row.title,
+      publication_year: row.year,
+      doi: row.doi,
+      open_access: row.open_access,
+      citation_count: row.cited_by_count,
+      venue_publications_count: row.venue_publications_count
     }));
   }
 
@@ -344,15 +519,26 @@ class VenuesService {
 
     const sql = `
       SELECT
-        p.venue_id,
-        p.year,
+        per_work.venue_id,
+        per_work.year,
         COUNT(*) AS works_count,
-        SUM(CASE WHEN p.open_access = 1 THEN 1 ELSE 0 END) AS oa_works_count,
-        SUM(p.citation_count) AS cited_by_count
-      FROM publications p
-      WHERE p.venue_id IN (:venueIds) AND p.year IS NOT NULL
-      GROUP BY p.venue_id, p.year
-      ORDER BY p.venue_id, p.year DESC
+        SUM(per_work.publications_count) AS publications_count,
+        SUM(per_work.is_open_access) AS oa_works_count,
+        SUM(per_work.citation_count) AS cited_by_count
+      FROM (
+        SELECT
+          p.venue_id,
+          p.year,
+          p.work_id,
+          COUNT(*) AS publications_count,
+          MAX(CASE WHEN p.open_access = 1 THEN 1 ELSE 0 END) AS is_open_access,
+          MAX(p.citation_count) AS citation_count
+        FROM publications p
+        WHERE p.venue_id IN (:venueIds) AND p.year IS NOT NULL
+        GROUP BY p.venue_id, p.year, p.work_id
+      ) per_work
+      GROUP BY per_work.venue_id, per_work.year
+      ORDER BY per_work.venue_id, per_work.year DESC
     `;
 
     const rows = await sequelize.query(withTimeout(sql), {
@@ -366,6 +552,7 @@ class VenuesService {
       list.push({
         year: toInt(row.year, null),
         works_count: toInt(row.works_count, 0),
+        publications_count: toInt(row.publications_count, 0),
         oa_works_count: toInt(row.oa_works_count, 0),
         cited_by_count: toInt(row.cited_by_count, 0)
       });
@@ -419,89 +606,11 @@ class VenuesService {
   }
 
   async _loadRecentWorks(venueId, limit = 10) {
-    const sql = `
-      SELECT
-        w.id,
-        w.title,
-        w.subtitle,
-        w.abstract,
-        p.type AS work_type,
-        w.language,
-        p.year,
-        p.volume,
-        p.issue,
-        p.pages,
-        p.doi,
-        p.open_access,
-        p.peer_reviewed,
-        p.publication_date
-      FROM publications p
-      INNER JOIN works w ON w.id = p.work_id
-      WHERE p.venue_id = :venueId
-      ORDER BY p.year DESC, p.work_id DESC
-      LIMIT :lim
-    `;
-
-    const works = await sequelize.query(withTimeout(sql), {
-      replacements: { venueId, lim: limit },
-      type: sequelize.QueryTypes.SELECT
+    const rows = await this._loadVenueWorkRows(venueId, {
+      orderSql: VENUE_WORK_ORDERS.year_desc,
+      limit
     });
-
-    const workIds = works.map((w) => w.id);
-    let authorsByWork = {};
-    if (workIds.length > 0) {
-      const authorRows = await sequelize.query(withTimeout(`
-        SELECT
-          a.work_id,
-          a.person_id,
-          a.role,
-          a.position,
-          a.is_corresponding,
-          COALESCE(
-            pr.preferred_name,
-            TRIM(CONCAT(COALESCE(pr.given_names, ''), ' ', COALESCE(pr.family_name, '')))
-          ) AS name
-        FROM authorships a
-        LEFT JOIN persons pr ON pr.id = a.person_id
-        WHERE a.work_id IN (:workIds)
-        ORDER BY a.work_id, ${authorshipRoleOrderSql('a')}, a.position, a.person_id
-      `), {
-        replacements: { workIds },
-        type: sequelize.QueryTypes.SELECT
-      });
-      for (const row of authorRows) {
-        if (!authorsByWork[row.work_id]) authorsByWork[row.work_id] = [];
-        authorsByWork[row.work_id].push({
-          person_id: row.person_id ?? null,
-          name: (row.name || '').trim() || 'Unknown Author',
-          role: normalizeType(row.role) || 'AUTHOR',
-          position: toInt(row.position, 0),
-          is_corresponding: toNullableBoolean(row.is_corresponding)
-        });
-      }
-    }
-
-    return works.map((w) => {
-      const authors = sortContributors(authorsByWork[w.id] || []);
-      return {
-        id: w.id,
-        title: w.title,
-        subtitle: w.subtitle ?? null,
-        abstract: w.abstract ?? null,
-        type: w.work_type,
-        language: w.language ?? null,
-        year: toNullableInt(w.year),
-        volume: w.volume ?? null,
-        issue: w.issue ?? null,
-        pages: w.pages ?? null,
-        doi: w.doi ?? null,
-        open_access: toNullableBoolean(w.open_access),
-        peer_reviewed: toNullableBoolean(w.peer_reviewed),
-        publication_date: w.publication_date ?? null,
-        author_count: countDistinctContributors(authors),
-        authors
-      };
-    });
+    return rows.map((row) => ({ ...row, id: row.work_id }));
   }
 
   async searchVenues(query, options = {}) {
@@ -511,7 +620,7 @@ class VenuesService {
     const currentOffset = Math.max(0, parseInt(pagination.offset, 10) || 0);
     const type = options.type;
 
-    const cacheKey = `venues:search:v8:${query}:${JSON.stringify({ currentPage, currentLimit, currentOffset, type })}`;
+    const cacheKey = `venues:search:v9:${query}:${JSON.stringify({ currentPage, currentLimit, currentOffset, type })}`;
     const cached = await cacheService.get(cacheKey);
     if (cached) {
       logger.info(`Venues search "${query}" retrieved from cache`);
@@ -544,7 +653,7 @@ class VenuesService {
       min_id: Number.isInteger(minId) && minId > 0 ? minId : undefined
     };
 
-    const cacheKey = `venues:list:v10:${JSON.stringify(normalizedOptions)}`;
+    const cacheKey = `venues:list:v11:${JSON.stringify(normalizedOptions)}`;
     const cached = await cacheService.get(cacheKey);
     if (cached) {
       logger.info('Venues list retrieved from cache');
@@ -619,7 +728,7 @@ class VenuesService {
     const coverageEndTo = toYear(coverage_end_to);
     const activeInYear = toYear(active_in_year);
 
-    const where = [];
+    const where = [VENUE_ACTIVE_CONDITION];
     const replacements = { lim: limit, off: offset };
 
     if (Number.isInteger(min_id) && min_id > 0) {
@@ -766,9 +875,12 @@ class VenuesService {
       ? requestedOrder
       : (ascByDefault.has(normalizedSortBy) ? 'ASC' : (descByDefault.has(normalizedSortBy) ? 'DESC' : 'ASC'));
 
-    const sortNullGuard = NULLABLE_SORT_KEYS.has(normalizedSortBy)
-      ? `${sortField} IS NULL, `
-      : '';
+    let sortNullGuard = '';
+    if (NULLABLE_SORT_KEYS.has(normalizedSortBy)) {
+      sortNullGuard = `${sortField} IS NULL, `;
+    } else if (normalizedSortBy === 'name') {
+      sortNullGuard = "(v.name IS NULL OR v.name = ''), ";
+    }
 
     const scoreSortKeys = new Set(['score', 'ranking']);
     const scoreTiebreaker = scoreSortKeys.has(normalizedSortBy)
@@ -869,7 +981,7 @@ class VenuesService {
     const includeTopAuthors = options.includeTopAuthors !== false;
     const includeRecentWorks = options.includeRecentWorks !== false;
 
-    const cacheKey = `venue:v9:${venueId}:${JSON.stringify({
+    const cacheKey = `venue:v10:${venueId}:${JSON.stringify({
       includeSubjects,
       includeYearly,
       includeTopAuthors,
@@ -886,31 +998,31 @@ class VenuesService {
     const venue = venueMap.get(venueId);
     if (!venue) return null;
 
-    const [subjectsMap, yearlyMap, topAuthors, recentWorks, topPublications] = await Promise.all([
-      includeSubjects ? this._loadTopSubjects([venueId], 10).catch((err) => {
-        logger.warn(`Top subjects failed for venue ${venueId}: ${err.message}`);
-        return new Map();
-      }) : Promise.resolve(new Map()),
-      includeYearly ? this._loadYearlyStats([venueId]).catch((err) => {
-        logger.warn(`Yearly stats failed for venue ${venueId}: ${err.message}`);
-        return new Map();
-      }) : Promise.resolve(new Map()),
-      includeTopAuthors ? this._loadTopAuthors(venueId, 10).catch((err) => {
-        logger.warn(`Top authors failed for venue ${venueId}: ${err.message}`);
-        return [];
-      }) : Promise.resolve([]),
-      includeRecentWorks ? this._loadRecentWorks(venueId).catch((err) => {
-        logger.warn(`Recent works failed for venue ${venueId}: ${err.message}`);
-        return [];
-      }) : Promise.resolve([]),
-      this._loadTopPublications(venueId, 10).catch((err) => {
-        logger.warn(`Top publications failed for venue ${venueId}: ${err.message}`);
-        return [];
-      })
+    const degradedBlocks = [];
+    const guarded = (block, promise, fallback) => promise.catch((err) => {
+      logger.warn(`Venue ${venueId} block ${block} failed: ${err.message}`);
+      degradedBlocks.push(block);
+      return fallback;
+    });
+
+    const [subjectsMap, yearlyMap, publicationStats, topAuthors, recentWorks, topPublications] = await Promise.all([
+      includeSubjects
+        ? guarded('subjects', this._loadTopSubjects([venueId], 10), new Map())
+        : Promise.resolve(new Map()),
+      guarded('yearly_stats', this._loadYearlyStats([venueId]), new Map()),
+      guarded('publication_summary', this._loadPublicationStats(venueId), null),
+      includeTopAuthors
+        ? guarded('top_authors', this._loadTopAuthors(venueId, 10), [])
+        : Promise.resolve([]),
+      includeRecentWorks
+        ? guarded('recent_works', this._loadRecentWorks(venueId), [])
+        : Promise.resolve([]),
+      guarded('top_publications', this._loadTopPublications(venueId, 10), [])
     ]);
 
     venue.subjects = subjectsMap.get(venueId) || [];
     venue.yearly_stats = yearlyMap.get(venueId) || [];
+    venue.publication_stats = publicationStats;
     venue.top_authors = topAuthors;
     venue.top_publications = topPublications;
 
@@ -922,6 +1034,10 @@ class VenuesService {
     });
 
     const response = { data: formatted };
+    if (degradedBlocks.length) {
+      response.meta = { degraded_blocks: degradedBlocks.sort() };
+      return response;
+    }
     await cacheService.set(cacheKey, response, 7200);
     logger.info(`Retrieved venue ${venueId} with enriched metrics`, {
       includeSubjects,
@@ -955,26 +1071,9 @@ class VenuesService {
       ? options.sort_order
       : (typeof options.sortOrder === 'string' ? options.sortOrder : 'DESC')).toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
-    let orderClause;
-    switch (sortKey) {
-      case 'cited_by_count':
-      case 'citation_count':
-      case 'citations':
-        orderClause = `p.citation_count ${sortDir}, p.year DESC, p.work_id DESC`;
-        break;
-      case 'references_count':
-      case 'reference_count':
-        orderClause = `p.reference_count ${sortDir}, p.year DESC, p.work_id DESC`;
-        break;
-      case 'publication_year':
-      case 'year':
-        orderClause = `p.year ${sortDir}, p.work_id DESC`;
-        break;
-      default:
-        orderClause = 'p.year DESC, p.work_id DESC';
-    }
+    const orderSql = resolveVenueWorkOrder(sortKey, sortDir);
 
-    const cacheKey = `venue:${venueId}:works:v3:${JSON.stringify({ page, limit, offset, year, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
+    const cacheKey = `venue:${venueId}:works:v4:${JSON.stringify({ page, limit, offset, year, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
 
     const cached = await cacheService.get(cacheKey);
     if (cached) {
@@ -982,142 +1081,84 @@ class VenuesService {
       return cached;
     }
 
+    const numericVenueId = parseInt(venueId, 10);
     const [venueExists] = await sequelize.query(
       'SELECT id FROM venues WHERE id = :venueId LIMIT 1',
-      { replacements: { venueId: parseInt(venueId, 10) }, type: sequelize.QueryTypes.SELECT }
+      { replacements: { venueId: numericVenueId }, type: sequelize.QueryTypes.SELECT }
     );
     if (!venueExists) return null;
 
-    const where = ['p.venue_id = :venueId'];
-    const replacements = { venueId: parseInt(venueId, 10), lim: parseInt(limit, 10), off: parseInt(offset, 10) };
+    const conditions = [];
+    const replacements = {};
     if (year) {
-      where.push('p.year = :year');
+      conditions.push('p.year = :year');
       replacements.year = parseInt(year, 10);
     }
     if (yearFrom !== null) {
-      where.push('p.year >= :yearFrom');
+      conditions.push('p.year >= :yearFrom');
       replacements.yearFrom = yearFrom;
     }
     if (yearTo !== null) {
-      where.push('p.year <= :yearTo');
+      conditions.push('p.year <= :yearTo');
       replacements.yearTo = yearTo;
     }
     if (citedByMin !== null) {
-      where.push('p.citation_count >= :citedByMin');
+      conditions.push('p.citation_count >= :citedByMin');
       replacements.citedByMin = citedByMin;
     }
     if (citedByMax !== null) {
-      where.push('p.citation_count <= :citedByMax');
+      conditions.push('p.citation_count <= :citedByMax');
       replacements.citedByMax = citedByMax;
     }
 
-    const whereClause = `WHERE ${where.join(' AND ')}`;
-
-    const listSql = `
-      SELECT
-        w.id,
-        w.title,
-        w.subtitle,
-        w.abstract,
-        p.type AS work_type,
-        w.language,
-        p.year,
-        p.volume,
-        p.issue,
-        p.pages,
-        p.doi,
-        p.open_access,
-        p.peer_reviewed,
-        p.publication_date,
-        w.citation_count AS work_citation_count,
-        w.reference_count AS work_reference_count
-      FROM publications p
-      INNER JOIN works w ON w.id = p.work_id
-      ${whereClause}
-      ORDER BY ${orderClause}
-      LIMIT :lim OFFSET :off
-    `;
-
     const countSql = `
-      SELECT COUNT(*) AS total
+      SELECT COUNT(DISTINCT p.work_id) AS total
       FROM publications p
-      ${whereClause}
+      WHERE ${['p.venue_id = :venueId', ...conditions].join(' AND ')}
     `;
 
-    const [works, countRows] = await Promise.all([
-      sequelize.query(withTimeout(listSql), { replacements, type: sequelize.QueryTypes.SELECT }),
-      sequelize.query(withTimeout(countSql), { replacements, type: sequelize.QueryTypes.SELECT })
+    const [rows, countRows] = await Promise.all([
+      this._loadVenueWorkRows(numericVenueId, {
+        conditions,
+        replacements,
+        orderSql,
+        limit: parseInt(limit, 10),
+        offset: parseInt(offset, 10)
+      }),
+      sequelize.query(withTimeout(countSql), {
+        replacements: { ...replacements, venueId: numericVenueId },
+        type: sequelize.QueryTypes.SELECT
+      })
     ]);
 
-    const workIds = works.map((w) => w.id);
-    let authorsByWork = {};
-
-    if (workIds.length > 0) {
-      try {
-        const authorRows = await sequelize.query(withTimeout(`
-          SELECT
-            a.work_id,
-            a.person_id,
-            a.role,
-            a.position,
-            a.is_corresponding,
-            COALESCE(
-              pr.preferred_name,
-              TRIM(CONCAT(COALESCE(pr.given_names, ''), ' ', COALESCE(pr.family_name, '')))
-            ) AS name
-          FROM authorships a
-          LEFT JOIN persons pr ON pr.id = a.person_id
-          WHERE a.work_id IN (:workIds)
-          ORDER BY a.work_id, ${authorshipRoleOrderSql('a')}, a.position, a.person_id
-          LIMIT 1000
-        `), {
-          replacements: { workIds },
-          type: sequelize.QueryTypes.SELECT
-        });
-
-        for (const author of authorRows) {
-          if (!authorsByWork[author.work_id]) authorsByWork[author.work_id] = [];
-          authorsByWork[author.work_id].push({
-            person_id: author.person_id,
-            name: (author.name || '').trim() || 'Unknown Author',
-            role: normalizeType(author.role) || 'AUTHOR',
-            position: toInt(author.position, 0),
-            is_corresponding: toNullableBoolean(author.is_corresponding)
-          });
-        }
-      } catch (authorError) {
-        logger.error('Error fetching authors:', authorError);
-      }
-    }
-
-    const data = works.map((w) => {
-      const authors = sortContributors(authorsByWork[w.id] || []);
-      return {
-        id: w.id,
-        title: w.title,
-        subtitle: w.subtitle,
-        abstract: w.abstract || null,
-        type: w.work_type,
-        language: w.language,
-        year: toNullableInt(w.year),
-        volume: w.volume,
-        issue: w.issue,
-        pages: w.pages,
-        doi: w.doi,
-        open_access: toNullableBoolean(w.open_access),
-        peer_reviewed: toNullableBoolean(w.peer_reviewed),
-        publication_date: w.publication_date,
-        cited_by_count: toInt(w.work_citation_count, 0),
-        references_count: toInt(w.work_reference_count, 0),
-        author_count: countDistinctContributors(authors),
-        authors
-      };
-    });
+    const data = rows.map((row) => ({
+      id: row.work_id,
+      publication_id: row.publication_id,
+      venue_publications_count: row.venue_publications_count,
+      title: row.title,
+      subtitle: row.subtitle,
+      abstract: row.abstract || null,
+      type: row.type,
+      language: row.language,
+      year: row.year,
+      volume: row.volume,
+      issue: row.issue,
+      pages: row.pages,
+      doi: row.doi,
+      open_access: row.open_access,
+      peer_reviewed: row.peer_reviewed,
+      publication_date: row.publication_date,
+      cited_by_count: row.cited_by_count,
+      references_count: row.references_count,
+      author_count: row.author_count,
+      authors: row.authors
+    }));
 
     const total = toInt(countRows?.[0]?.total, 0);
     const result = {
       data,
-      pagination: createPagination(page, limit, total)
+      pagination: createPagination(page, limit, total),
+      meta: { match_mode: 'any_publication' }
     };
 
     await cacheService.set(cacheKey, result, 3600);
@@ -1126,7 +1167,7 @@ class VenuesService {
   }
 
   async getVenueStatistics() {
-    const cacheKey = 'venues:statistics:v6';
+    const cacheKey = 'venues:statistics:v7';
     const cached = await cacheService.get(cacheKey);
     if (cached) {
       logger.info('Venue statistics retrieved from cache');
@@ -1136,6 +1177,7 @@ class VenuesService {
     const [row] = await sequelize.query(withTimeout(`
       SELECT
         COUNT(*) AS total_venues,
+        SUM(CASE WHEN works_count > 0 THEN 1 ELSE 0 END) AS with_works,
         SUM(CASE WHEN type = 'JOURNAL' THEN 1 ELSE 0 END) AS journals,
         SUM(CASE WHEN type = 'CONFERENCE' THEN 1 ELSE 0 END) AS conferences,
         SUM(CASE WHEN type = 'REPOSITORY' THEN 1 ELSE 0 END) AS repositories,
@@ -1171,6 +1213,7 @@ class VenuesService {
 
     const stats = {
       total_venues: toInt(row?.total_venues, 0),
+      with_works: toInt(row?.with_works, 0),
       journals: toInt(row?.journals, 0),
       conferences: toInt(row?.conferences, 0),
       repositories: toInt(row?.repositories, 0),
