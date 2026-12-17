@@ -10,14 +10,14 @@ The companion document [`API_ISSUES.md`](./API_ISSUES.md) records the behaviour 
 
 A public, **read-only** RESTful API over an academic bibliographic corpus:
 
-| Entity | Scale (2026-10-14) | Endpoints |
+| Entity | Scale (2026-12-17) | Endpoints |
 |---|---|---|
-| Works (multi-manifestation records) | 7,657,142 | `/works`, `/search/works` |
-| Publications (one per published instance of a work) | 7,744,534 | `/publications` |
-| Persons (researchers) | 4,903,220 | `/persons`, `/search/persons` |
-| Venues (journals, book series, repositories…) | 359,932 | `/venues` |
-| Organizations (institutions, publishers, funders) | 1,086,287 | `/institutions` |
-| Subjects (controlled vocabulary) | 247,543 | `/subjects/*` |
+| Works (multi-manifestation records) | 7,530,657 | `/works`, `/search/works` |
+| Publications (one per published instance of a work) | 7,615,582 | `/publications` |
+| Persons (researchers) | 4,781,408 | `/persons`, `/search/persons` |
+| Venues (journals, book series, repositories…) | 416,688 | `/venues` |
+| Organizations (institutions, publishers, funders) | 1,066,092 | `/institutions` |
+| Subjects (controlled vocabulary) | 443,069 | `/subjects/*` |
 | Signatures (normalized author name forms) | 3,173,239 | `/signatures/*` |
 | Courses / Instructors / Bibliographies | 1 / 1 / 0 rows | `/courses`, `/instructors`, `/bibliographies` |
 

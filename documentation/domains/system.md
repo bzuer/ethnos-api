@@ -1,6 +1,6 @@
 # System — service discovery, health, and monitoring
 
-This domain exposes the operational surface of the API: the **service-discovery root** (`GET /`) and the three **health/monitoring probes** under `/health/*`. It is backed by no single base table — the root merges a boot-time `COUNT(*)` snapshot from `homepageStats.service.js` with static strings from `src/app.js`, while the probes read process state (`monitoring.getMetrics()`) and a live DB ping (`testConnection()`). No search engine participates. These endpoints are what a frontend hits to render a landing/status page, wire up a health dashboard, and discover the other domains (each links out to the resource groups documented in [./works.md](./works.md), [./persons.md](./persons.md), [./venues.md](./venues.md), [./institutions.md](./institutions.md), [./search.md](./search.md), etc.).
+This domain exposes the operational surface of the API: the **service-discovery root** (`GET /`) and the three **health/monitoring probes** under `/health/*`. It is backed by no single base table — the root merges a background `COUNT(*)` snapshot from `homepageStats.service.js` with static strings from `src/app.js`, while the probes read process state (`monitoring.getMetrics()`) and a live DB ping (`testConnection()`). No search engine participates. These endpoints are what a frontend hits to render a landing/status page, wire up a health dashboard, and discover the other domains (each links out to the resource groups documented in [./works.md](./works.md), [./persons.md](./persons.md), [./venues.md](./venues.md), [./institutions.md](./institutions.md), [./search.md](./search.md), etc.).
 
 The catch-all DOI resolver (`GET /{doi}`) is physically mounted at the root but is semantically a Publications endpoint — see [./publications.md](./publications.md). It is only cross-referenced here.
 
@@ -34,7 +34,7 @@ Consequences a frontend or a status dashboard must handle:
 
 ## `GET /`
 
-API root and service-discovery document. **Public** — no key required. It is rate-limited like every other open endpoint, localhost included, because requests reach the app through the proxy (see [Serving topology and ports](#serving-topology-and-ports)). No DB query at request time; corpus totals come from a snapshot captured at boot / periodic refresh (`data.data_statistics.collected_at` is the snapshot time, not `now()`).
+API root and service-discovery document. **Public** — no key required. It is rate-limited like every other open endpoint, localhost included, because requests reach the app through the proxy (see [Serving topology and ports](#serving-topology-and-ports)). No DB query at request time; corpus totals come from a snapshot counted in the background (`data.data_statistics.collected_at` is the snapshot time, not `now()`). The service counts each table in its own statement, one after the other, under a 30 s background budget (`HOMEPAGE_STATS_STATEMENT_MS`), at boot and then every hour (`HOMEPAGE_STATS_REFRESH_MS`). A failed count is retried after 30 s, doubling up to 10 min (`HOMEPAGE_STATS_RETRY_MS`), and keeps that table's last good value; the last complete snapshot is cached (`homepage:stats:v1`, 7 days) and restored at boot, so a restart answers with it at once. Until 2026-12-17 the six counts ran once, at boot, as a single statement under the 4.5 s request budget, with no retry: on a cold replica the statement timed out and production answered `null` for every total until the next restart.
 
 **Query parameters**: none.
 
@@ -52,7 +52,7 @@ GET http://localhost:1211/
   "data": {
     "name": "Ethnos.app Academic Bibliography API",
     "version": "2.0.0",
-    "description": "Public RESTful API for academic bibliographic research with 7,657,142 works, 7,744,534 publications, 4,903,220 researchers",
+    "description": "Public RESTful API for academic bibliographic research with 7,530,657 works, 7,615,582 publications, 4,781,408 researchers",
     "environment": "production",
     "timestamp": "2026-10-14T05:40:02.114Z",
     "documentation": { "swagger_ui": "/docs", "openapi_spec": "/docs.json" },
@@ -98,13 +98,13 @@ GET http://localhost:1211/
       }
     },
     "data_statistics": {
-      "total_works": "7,657,142",
-      "total_publications": "7,744,534",
-      "total_researchers": "4,903,220",
-      "total_organizations": "1,086,287",
-      "total_venues": "359,932",
+      "total_works": "7,530,657",
+      "total_publications": "7,615,582",
+      "total_researchers": "4,781,408",
+      "total_organizations": "1,066,092",
+      "total_venues": "416,688",
       "total_courses": "1",
-      "collected_at": "2026-10-14T05:17:15.877Z"
+      "collected_at": "2026-12-17T05:15:11.293Z"
     },
     "technical_features": {
       "search_performance": "Manticore Search (SphinxQL) full-text for works and persons; MariaDB FULLTEXT for organizations (ft_organizations_name) and the /publications venue filter (ft_venues_search)",
@@ -137,7 +137,7 @@ GET http://localhost:1211/
 |---|---|---|
 | data.name | string | Static: `"Ethnos.app Academic Bibliography API"`. |
 | data.version | string | Static: `"2.0.0"`. |
-| data.description | string | Interpolates the three headline totals; falls back to a plain sentence with no numbers if the snapshot is null. |
+| data.description | string | Interpolates the three headline totals; falls back to a plain sentence with no numbers while any of them is unknown. |
 | data.environment | string | `process.env.NODE_ENV`, observed `"production"` (`"development"` if unset). |
 | data.timestamp | string (ISO 8601) | Per-request `now()` — changes every call. |
 | data.documentation.swagger_ui | string | `"/docs"` — Swagger UI path. |
@@ -150,13 +150,13 @@ GET http://localhost:1211/
 | data.main_categories | object | Discovery map: 8 fixed keys — `search_discovery`, `academic_works`, `researchers_authors`, `institutions`, `academic_venues`, `courses_teaching`, `bibliography_analysis`, `metrics_analytics`. |
 | data.main_categories.{key}.description | string | Human label for the group. |
 | data.main_categories.{key}.endpoints | string[] | Example path templates for that group (some carry `{id}` placeholders — not literal URLs). |
-| data.data_statistics.total_works | string | **Comma-grouped number string** (e.g. `"7,657,142"`), NOT an integer — strip commas before parsing. |
+| data.data_statistics.total_works | string | **Comma-grouped number string** (e.g. `"7,530,657"`), NOT an integer — strip commas before parsing. |
 | data.data_statistics.total_publications | string | Comma-grouped. |
 | data.data_statistics.total_researchers | string | Comma-grouped (distinct persons). |
 | data.data_statistics.total_organizations | string | Comma-grouped. |
 | data.data_statistics.total_venues | string | Comma-grouped. |
 | data.data_statistics.total_courses | string | Comma-grouped. Currently `"1"` — the courses table has a single row (see [./courses.md](./courses.md)). |
-| data.data_statistics.collected_at | string (ISO 8601) \| null | Snapshot capture time (NOT request time). `null` if the boot snapshot failed. |
+| data.data_statistics.collected_at | string (ISO 8601) \| null | Snapshot capture time (NOT request time). `null` only after a cold start whose first counts have not succeeded yet (no cached snapshot); the totals are `null` then too, and fill in on the next retry. |
 | data.technical_features.search_performance | string | Engine/performance blurb (mirrors `system_status.search_engine`). |
 | data.technical_features.authentication | string | Auth blurb. |
 | data.technical_features.rate_limits | string | Rate-limit blurb. |
@@ -175,7 +175,7 @@ GET http://localhost:1211/
 
 **Notes / caveats**
 - All six `data_statistics` totals are **strings with thousands separators**, not numbers. Parse with `Number(s.replace(/,/g,''))`.
-- Totals are a snapshot; a running import can make them drift slightly from the live count. Treat as approximate headline figures. `collected_at` tells you how fresh.
+- Totals are a snapshot refreshed hourly; a running import can make them drift slightly from the live count. Treat as approximate headline figures. `collected_at` tells you how fresh (older than about an hour means the counts are failing and being retried).
 - The `main_categories[].endpoints` arrays are a discovery aid, not an exhaustive route list, and some entries are `{id}` templates. Do not build routing off them verbatim.
 - Swagger models the 200 body as `SystemRoot`, but the JDoc schema is coarse — treat this field table as authoritative over the spec.
 - Earlier builds shipped stale MariaDB-works engine strings and two broken `quick_examples` (`/venues/1/statistics`, `/health`); the live payload above is the corrected version — trust it.

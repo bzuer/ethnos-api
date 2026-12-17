@@ -138,7 +138,7 @@ Works search. `q` is optional, and the request takes one of two paths depending 
 
 **Without a text term** (only `type`, `language`, years, booleans and citation bounds, or no parameters at all), the request is the same MariaDB browse as [`/works`](./works.md#get-works):
 - Rows default to `id DESC` (newest work first).
-- The count runs under a 2 s budget. When the budget fires, `total` falls back to the corpus estimate and `meta.pagination_total_exact` is `false`. For example, `open_access=true` returns 7,657,142 with the flag `false`.
+- The count runs under a 2 s budget. When the budget fires, `total` falls back to the corpus estimate and `meta.pagination_total_exact` is `false`. For example, `open_access=true` returns the estimate 7,530,657 with the flag `false`.
 
 ### Query parameters
 

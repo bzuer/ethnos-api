@@ -10,7 +10,7 @@ Global response envelope, pagination (`page`/`limit` + `offset`/`limit`), rate-l
 
 ## `GET /venues`
 
-Paginated list of venues. Default sort is `score DESC` (global ranking, most important venues first). Free-text term uses `search=` (a MariaDB `LIKE`). Backing table `venues LEFT JOIN organizations`.
+Paginated list of venues. Default sort is `score DESC` (global ranking, most important venues first). Free-text term uses `search=` or its alias `q=` (a MariaDB `LIKE`). Backing table `venues LEFT JOIN organizations`. Browse is **activity-based**: only venues whose stored `works_count` is above zero are listed, as `/institutions` lists only organizations with `publication_count > 0`; every venue still resolves on `/venues/{id}`, and `/venues/statistics` reports the browsed population as `with_works`.
 
 ### Query parameters
 
@@ -18,10 +18,10 @@ Paginated list of venues. Default sort is `score DESC` (global ranking, most imp
 |---|---|---|---|---|
 | `limit` | integer | 20 | 1..100 | page size |
 | `page` | integer | 1 | ≥1 | 1-based page |
-| `offset` | integer | 0 | ≥0 | alternative to `page`; snapped to a page boundary and echoed at `meta.pagination_extras.offset` (e.g. `offset=5&limit=2` → page 3, echoed offset 4) |
-| `type` | string | — | `JOURNAL`,`CONFERENCE`,`REPOSITORY`,`BOOK_SERIES`,`SOURCE_BOOK`,`OTHER` | filter by venue type; invalid value → 400. `SOURCE_BOOK` dominates the corpus |
-| `search` | string | — | 1..200 chars | free-text; MariaDB `LIKE` over `name`, `abbreviated_name`, `issn`, `eissn`, publisher name. (The dedicated `/venues/search` uses `q` instead — the two are **not** interchangeable) |
-| `sortBy` / `sort_by` | string | `score` | `name`,`type`,`id`,`score`,`ranking`,`works_count`,`cited_by_count`,`impact_factor`,`citescore`,`sjr`,`snip`,`h_index`,`i10_index`,`two_yr_mean_citedness`,`overton`,`female_share`,`coverage_start_year`,`coverage_end_year`,`oldest`,`newest`,`created_at`,`updated_at` | sort key; invalid → 400. `oldest`=alias of `coverage_start_year`, `newest`=alias of `coverage_end_year`, `ranking`=`score`. Rows with a NULL value on any nullable metric sort are pushed to the tail |
+| `offset` | integer | 0 | ≥0 | alternative to `page`; served as given (no snapping) and echoed at `meta.pagination_extras.offset` (e.g. `offset=5&limit=2` → rows 6–7, `pagination.page` 3, echoed offset 5) |
+| `type` | string | — | `JOURNAL`,`CONFERENCE`,`REPOSITORY`,`BOOK_SERIES`,`SOURCE_BOOK`,`OTHER` (case-insensitive) | filter by venue type; invalid value → 400. `SOURCE_BOOK` dominates the corpus |
+| `search` / `q` | string | — | 1..200 chars | free-text; MariaDB `LIKE` over `name`, `abbreviated_name`, `issn`, `eissn`, publisher name. `q` is an alias (until 2026-12-17 it was silently ignored here); when both are sent, `search` wins. Echoed as `meta.filters.search` |
+| `sortBy` / `sort_by` | string | `score` | `name`,`type`,`id`,`score`,`ranking`,`works_count`,`cited_by_count`,`impact_factor`,`citescore`,`sjr`,`snip`,`h_index`,`i10_index`,`two_yr_mean_citedness`,`overton`,`female_share`,`coverage_start_year`,`coverage_end_year`,`oldest`,`newest`,`created_at`,`updated_at` | sort key; invalid → 400. `oldest`=alias of `coverage_start_year`, `newest`=alias of `coverage_end_year`, `ranking`=`score`. Rows with a NULL value on any nullable metric sort are pushed to the tail, and so are venues without a name on the `name` sort |
 | `sortOrder` / `sort_order` | string | see effect | `ASC`,`DESC` (snake alias is upper-cased) | direction. Default when omitted: numeric/ranking fields → `DESC`; `id`,`name`,`type`,`coverage_start_year`,`oldest` → `ASC`; `coverage_end_year`,`newest` → `DESC` |
 | `coverage_from` | integer | — | ≥0 | keep venues whose `coverage_start_year` ≥ value |
 | `coverage_to` | integer | — | ≥0 | keep venues whose `coverage_end_year` ≤ value |
@@ -202,9 +202,10 @@ Only four `venues` columns are withheld: the generated `name_dedup_key` (interna
 
 ### Notes / caveats
 
-- `pagination.total` on the unfiltered list is the full corpus count (359,932); it is computed under a bounded budget — treat as authoritative for venues but see [../00-conventions.md](../00-conventions.md) for the shared `pagination_total_exact` semantics on heavier listings.
-- Root-list free-text is `search=`; the dedicated endpoint below is `q=`. Mixing them 400s.
-- `coverage_end_year` can be a garbage future year — do not trust it as a hard "still active" signal.
+- `pagination.total` on the unfiltered list is the number of venues with works (416,688 on 2026-12-17, equal to `/venues/statistics.with_works`); it is an exact `COUNT(*)` of `venues` under the statement budget.
+- The browse anchor reads the operator-maintained `works_count`. On 2026-12-17, 2,228 venues still carried a stale `works_count` (and `cited_by_count`) although none of their publications remained — `sp_update_all_venue_stats` never resets a venue that lost every publication (operator fix filed in `database/required_objects.sql`). Until it is applied, those venues are listed and open on an empty `/venues/{id}/works`; their detail `publication_summary.total_works_count` is `0`.
+- `metrics.impact_factor` is the operator's local 10-year ratio (`fn_calculate_10yr_impact_factor`: citations received in the reference year by the venue's publications of the previous ten years, divided by the number of those publications). A one-book `SOURCE_BOOK` therefore reports its yearly citation count (up to 696), so `sortBy=impact_factor` across types is dominated by single books — filter by `type` when ranking journals.
+- `coverage_end_year` can be a garbage future year (e.g. 2098, from a publication dated 2098) — do not trust it as a hard "still active" signal.
 - `summary` is presentation copy, not searchable: `search=` / `q=` never match against it (there is no index on the column). It is safe to render as plain text on cards; when `summary_truncated` is `true`, link to `/venues/{id}` for the whole text.
 
 ---
@@ -218,7 +219,7 @@ Dedicated venue search. Same MariaDB `LIKE` surface as `/venues?search=` but **r
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
 | `q` | string | — (**required**) | 1..200 chars | search term; matched as a substring (`LIKE '%q%'`) over `name`, `abbreviated_name`, `issn`, `eissn`, and the name of the venue's publisher. Missing/empty → 400 |
-| `type` | string | — | six venue types (as above) | optional type filter |
+| `type` | string | — | six venue types (as above, case-insensitive) | optional type filter |
 | `limit` | integer | 20 | 1..100 | page size |
 | `offset` | integer | 0 | ≥0 | items to skip |
 
@@ -294,14 +295,14 @@ There is **no** `meta.sort` here (fixed ordering).
 
 ### Notes / caveats
 
-- This is an implementation alias of `/venues?search=` with the same LIKE surface and `COALESCE(total_score,0) DESC, name ASC, id ASC` ordering, differing only in that `q` is required and the search `meta` is restored.
+- This is an implementation alias of `/venues?search=` with the same LIKE surface, the same activity anchor (`works_count > 0`) and `COALESCE(total_score,0) DESC, name ASC, id ASC` ordering, differing only in that `q` is required and the search `meta` is restored.
 - 400 example (missing `q`): `{"status":"error","message":"Validation failed","code":"VALIDATION_ERROR","errors":[{"path":"q",...}]}`.
 
 ---
 
 ## `GET /venues/statistics`
 
-Aggregate venue counts and metric summaries. Returns a **single flat object** (no `by_type` nesting, no pagination). One full scan of `venues` (~0.65 s uncached), cached 24 h under `venues:statistics:v6`.
+Aggregate venue counts and metric summaries. Returns a **single flat object** (no `by_type` nesting, no pagination). One full scan of `venues` (~0.65 s uncached), cached 24 h under `venues:statistics:v7`.
 
 ### Query parameters
 
@@ -357,6 +358,7 @@ GET /venues/statistics
 | field (dot-path) | type | notes |
 |---|---|---|
 | `total_venues` | integer | full corpus count |
+| `with_works` | integer | venues whose stored `works_count` is above zero — the population `/venues` and `/venues/search` browse |
 | `journals` | integer | count of `type = JOURNAL` |
 | `conferences` | integer | `CONFERENCE` |
 | `repositories` | integer | `REPOSITORY` |
@@ -390,7 +392,7 @@ GET /venues/statistics
 
 ## `GET /venues/{id}`
 
-Full venue detail. Returns the base venue shape **plus** timestamps and up to five heavier embedded blocks, each individually toggleable. Existence-guarded (404 for unknown ids).
+Full venue detail. Returns the base venue shape **plus** timestamps, the always-present `publication_summary` and `top_publications`, and up to four heavier embedded blocks, each individually toggleable. Existence-guarded (404 for unknown ids). Every count it derives is **per work**, not per publication row: on 2026-12-17, 3,403 venues held at least one work through two or more publications (79,195 extra rows in all, e.g. Annual Review of Anthropology: 1,349 works, 1,505 publications).
 
 ### Path parameters
 
@@ -403,11 +405,11 @@ Full venue detail. Returns the base venue shape **plus** timestamps and up to fi
 | param | type | default | accepted values | effect |
 |---|---|---|---|---|
 | `include_subjects` | boolean | true | true/false | embed the top subjects (≤10 on detail) |
-| `include_yearly` | boolean | true | true/false | embed `yearly_stats[]` |
+| `include_yearly` | boolean | true | true/false | emit `yearly_stats[]`; `publication_summary` (including its `publication_trend`) is computed either way |
 | `include_top_authors` | boolean | true | true/false | embed `top_authors[]` |
 | `include_recent_works` | boolean | true | true/false | embed `recent_works[]` |
 
-Booleans follow the shared normalization in [../00-conventions.md](../00-conventions.md). `top_publications[]` has **no** include flag — it is always present when non-empty. `publication_summary` is always present.
+Booleans follow the shared normalization in [../00-conventions.md](../00-conventions.md). `top_publications[]` has **no** include flag — it is always present (possibly empty). `publication_summary` is always present and never depends on `include_yearly` (until 2026-12-17 it was derived from `yearly_stats`, so `include_yearly=false` — what the frontend sends — reported `total_works_count: 0`).
 
 ### Example requests
 
@@ -458,10 +460,11 @@ GET /venues/1012128?include_top_authors=false
     "publication_summary": {
       "first_publication_year": 1972,
       "latest_publication_year": 2026,
-      "total_works_count": 1388,
-      "open_access_works_count": 78,
-      "open_access_percentage": 5.6,
-      "publication_trend": [ { "year": 2026, "works_count": 5, "oa_works_count": 0 } ]
+      "total_works_count": 1349,
+      "total_publications_count": 1505,
+      "open_access_works_count": 96,
+      "open_access_percentage": 7.1,
+      "publication_trend": [ { "year": 2026, "works_count": 31, "oa_works_count": 5 } ]
     },
 
     "subjects": [
@@ -469,7 +472,7 @@ GET /venues/1012128?include_top_authors=false
     ],
 
     "yearly_stats": [
-      { "year": 2026, "works_count": 5, "oa_works_count": 0, "cited_by_count": 0 }
+      { "year": 2026, "works_count": 31, "publications_count": 31, "oa_works_count": 5, "cited_by_count": 0 }
     ],
 
     "top_authors": [
@@ -477,12 +480,14 @@ GET /venues/1012128?include_top_authors=false
     ],
 
     "top_publications": [
-      { "publication_id": 821908, "work_id": 2296484, "title": "Migrant \"Illegality\" and Deportability in Everyday Life", "publication_year": 2002, "doi": "10.1146/annurev.anthro.31.040402.085432", "open_access": false, "citation_count": 1505 }
+      { "publication_id": 821908, "work_id": 2296484, "title": "Migrant \"Illegality\" and Deportability in Everyday Life", "publication_year": 2002, "doi": "10.1146/annurev.anthro.31.040402.085432", "open_access": false, "citation_count": 1505, "venue_publications_count": 1 }
     ],
 
     "recent_works": [
       {
         "id": 20149810,
+        "publication_id": 1125239489,
+        "venue_publications_count": 1,
         "title": "Channels",
         "subtitle": null,
         "abstract": "Channels are often treated as basic conditions ...",
@@ -497,7 +502,7 @@ GET /venues/1012128?include_top_authors=false
         "peer_reviewed": true,
         "publication_date": "2026-06-18T00:00:00.000Z",
         "author_count": 1,
-        "authors": [ { "person_id": 3621918, "name": "Alaina Lemon", "position": 1, "is_corresponding": true } ]
+        "authors": [ { "person_id": 3621918, "name": "Alaina Lemon", "role": "AUTHOR", "position": 1, "is_corresponding": true } ]
       }
     ]
   },
@@ -522,37 +527,42 @@ Everything in the `/venues` list-item table above applies unchanged (same `ident
 | `updated_at` | string(ISO)\|null | last row update |
 | `last_validated_at` | string(ISO)\|null | last validation audit |
 | `summary_updated_at` | string(ISO)\|null | when the denormalized summary was refreshed |
-| **`publication_summary`** | object | derived corpus summary (always present) |
-| `publication_summary.first_publication_year` | integer\|null | earliest work year; falls back to coverage range |
-| `publication_summary.latest_publication_year` | integer\|null | latest work year |
-| `publication_summary.total_works_count` | integer | works in the venue's corpus (from per-year aggregation; may differ from top-level `works_count`) |
-| `publication_summary.open_access_works_count` | integer | OA works in corpus |
-| `publication_summary.open_access_percentage` | number\|null | 0–100, one decimal; **null when no yearly data** |
-| `publication_summary.publication_trend[]` | array | `{year, works_count, oa_works_count}`, newest-first |
+| **`publication_summary`** | object | derived from the venue's publications on every request (always present, whatever the include flags); `null` counts mean it could not be computed (`meta.degraded_blocks` then names it) |
+| `publication_summary.first_publication_year` | integer\|null | `MIN(publications.year)` in the venue; null when it has no dated publication (no fallback to the stored coverage years, which `coverage_start_year` already exposes) |
+| `publication_summary.latest_publication_year` | integer\|null | `MAX(publications.year)` in the venue |
+| `publication_summary.total_works_count` | integer\|null | distinct works with at least one publication in the venue; equals the stored `works_count` whenever the operator counters are current, and equals the unfiltered `/venues/{id}/works` total |
+| `publication_summary.total_publications_count` | integer\|null | publication rows in the venue; above `total_works_count` when works carry several publications there |
+| `publication_summary.open_access_works_count` | integer\|null | distinct works with at least one open-access publication in the venue |
+| `publication_summary.open_access_percentage` | number\|null | 0–100, one decimal, over `total_works_count`; null when the venue has no works |
+| `publication_summary.publication_trend[]` | array | `{year, works_count, oa_works_count}` per year (distinct works), newest-first |
 | `publication_summary.publication_trend[].year` | integer\|null | |
 | `publication_summary.publication_trend[].works_count` | integer | |
 | `publication_summary.publication_trend[].oa_works_count` | integer | |
-| **`yearly_stats[]`** | array | gated by `include_yearly`; one row per covered year, newest-first |
+| **`yearly_stats[]`** | array | gated by `include_yearly`; one row per covered year, newest-first. A work with publications in two years counts in both, so the yearly works do not sum to `total_works_count` |
 | `yearly_stats[].year` | integer\|null | |
-| `yearly_stats[].works_count` | integer | |
-| `yearly_stats[].oa_works_count` | integer | |
-| `yearly_stats[].cited_by_count` | integer | citations accrued to that year's works |
+| `yearly_stats[].works_count` | integer | distinct works with a publication in the venue that year |
+| `yearly_stats[].publications_count` | integer | publication rows that year |
+| `yearly_stats[].oa_works_count` | integer | distinct works with an open-access publication that year |
+| `yearly_stats[].cited_by_count` | integer | sum of the citation counts of that year's distinct works (each work once) |
 | **`top_authors[]`** | array | gated by `include_top_authors`; up to 10, ordered by `works_count` DESC, `best_position` ASC, `person_id` ASC |
 | `top_authors[].person_id` | integer | → [persons](./persons.md) |
 | `top_authors[].name` | string | |
 | `top_authors[].works_count` | integer | **distinct** works this person contributed to in the venue — a second role on the same work, or a second publication of the same work in the venue, is not counted twice |
 | `top_authors[].best_position` | integer\|null | best (lowest) author position achieved |
 | `top_authors[].is_corresponding` | boolean\|null | ever corresponding author here |
-| **`top_publications[]`** | array | **no include flag**; present when non-empty; up to 10 |
-| `top_publications[].publication_id` | integer | → [publications](./publications.md) |
+| **`top_publications[]`** | array | **no include flag**; always present (possibly empty); the 10 most cited **works** of the venue, one row each, ordered by citations DESC, latest year DESC, work id DESC |
+| `top_publications[].publication_id` | integer | the work's latest publication in the venue → [publications](./publications.md) |
 | `top_publications[].work_id` | integer | → [works](./works.md) |
 | `top_publications[].title` | string | |
 | `top_publications[].publication_year` | integer\|null | keyed `publication_year` |
 | `top_publications[].doi` | string\|null | |
 | `top_publications[].open_access` | boolean\|null | |
-| `top_publications[].citation_count` | integer | |
-| **`recent_works[]`** | array | gated by `include_recent_works`; rich work rows ordered by publication year DESC, then work id DESC — exactly page 1 of `/venues/{id}/works` |
+| `top_publications[].citation_count` | integer | the work's incoming citations |
+| `top_publications[].venue_publications_count` | integer | publications of this work in the venue |
+| **`recent_works[]`** | array | gated by `include_recent_works`; one row per work, ordered by latest publication year DESC, then work id DESC — exactly page 1 of `/venues/{id}/works` |
 | `recent_works[].id` | integer | work id |
+| `recent_works[].publication_id` | integer | the work's latest publication in the venue |
+| `recent_works[].venue_publications_count` | integer | publications of this work in the venue |
 | `recent_works[].title` | string\|null | |
 | `recent_works[].subtitle` | string\|null | |
 | `recent_works[].abstract` | string\|null | |
@@ -564,22 +574,24 @@ Everything in the `/venues` list-item table above applies unchanged (same `ident
 | `recent_works[].open_access` | boolean\|null | |
 | `recent_works[].peer_reviewed` | boolean\|null | |
 | `recent_works[].publication_date` | string(ISO)\|null | |
-| `recent_works[].author_count` | integer | |
-| `recent_works[].authors[]` | array | `{person_id, name, position:int, is_corresponding:bool\|null}` |
+| `recent_works[].author_count` | integer | exact number of distinct people on the work |
+| `recent_works[].authors[]` | array | up to 100 rows `{person_id, name, role, position:int, is_corresponding:bool\|null}`, role rank then position |
 | `meta.includes` | object | reflects the effective include flags (`identifiers`/`indexing`/`metrics`/`ranking`/`subjects`/`yearly_stats`/`top_authors`/`recent_works`) |
+| `meta.degraded_blocks` | string[] | present only when a block failed within the statement budget and degraded to its empty value (`subjects`, `yearly_stats`, `publication_summary`, `top_authors`, `recent_works`, `top_publications`); such a response is not cached |
 
 ### Notes / caveats
 
 - Unknown/oversized id → **404** `{"code":"NOT_FOUND","message":"Venue with ID {id} not found","meta":{"id":...}}`.
-- `publication_summary.total_works_count` (corpus-derived) can exceed the top-level stored `works_count` (e.g. 1388 vs 1230) — they are computed differently; show the stored `works_count` for the headline metric and the summary for the year-by-year view.
-- `open_access_percentage` is null when the venue has no yearly data — guard the division in the UI.
+- `publication_summary.total_works_count` and the stored `works_count` agree whenever the operator counters are current (both are distinct works); they differ for the venues whose counters went stale (see the `/venues` notes) — the summary is the live figure.
+- The stored `cited_by_count` is inflated on venues whose works carry several publications there: the operator's bulk refresh sums a work's citations once per publication (Annual Review of Anthropology: 60,955 stored, 52,447 per work). Fix filed in `database/required_objects.sql`.
+- `open_access_percentage` is null when the venue has no works — guard the division in the UI.
 - Turn off unused heavy blocks (`include_yearly=false`, `include_recent_works=false`) to shrink payloads.
 
 ---
 
 ## `GET /venues/{id}/works`
 
-Works published in the venue. Honours the standard work sort/citation-filter contract. Rows use a **distinct venue-work shape** (not the generic Work schema) and — note — key the year as `year`, not `publication_year`. Existence-guarded.
+Works published in the venue, **one row per work**. A work holding several publications in the venue (3,403 venues had such works on 2026-12-17) is listed once, showing its latest publication there among those matching the filters (highest year, then highest id); `venue_publications_count` says how many it holds. Until 2026-12-17 this listing returned one row per publication, so those works repeated and the total counted publications. Honours the standard work sort/citation-filter contract; filters match any publication of the work in the venue (`meta.match_mode = "any_publication"`). Rows use a **distinct venue-work shape** (not the generic Work schema) and — note — key the year as `year`, not `publication_year`. Existence-guarded.
 
 ### Path parameters
 
@@ -601,7 +613,7 @@ Works published in the venue. Honours the standard work sort/citation-filter con
 | `sort_by` / `sortBy` | string | — | `cited_by_count`,`references_count`,`publication_year` (+ aliases `citation_count`=`cited_by_count`, `reference_count`=`references_count`, `year`=`publication_year`) | primary sort key |
 | `sort_order` / `sortOrder` | string | `DESC` | `ASC`,`DESC` | direction |
 
-These are the shared citation/sort params documented in [../00-conventions.md](../00-conventions.md); this endpoint's specific enum is above. Default order when `sort_by` is omitted is most recent first: publication year DESC, then work id DESC. Every sort ends with the work id, so pages are stable.
+These are the shared citation/sort params documented in [../00-conventions.md](../00-conventions.md); this endpoint's specific enum is above. Default order when `sort_by` is omitted is most recent first: the work's latest publication year in the venue DESC, then work id DESC. An ascending year sort puts works without a year last. Every sort ends with the work id, so pages are stable.
 
 ### Example requests
 
@@ -620,6 +632,8 @@ GET /venues/1012121/works?year=2024
   "data": [
     {
       "id": 2296484,
+      "publication_id": 821908,
+      "venue_publications_count": 1,
       "title": "Migrant \"Illegality\" and Deportability in Everyday Life",
       "subtitle": null,
       "abstract": "This article strives to meet two challenges ...",
@@ -637,13 +651,14 @@ GET /venues/1012121/works?year=2024
       "references_count": 81,
       "author_count": 2,
       "authors": [
-        { "person_id": 13960, "name": "N De Genova", "position": 1, "is_corresponding": true },
-        { "person_id": 169444, "name": "Nicholas P De Genova", "position": 1, "is_corresponding": false }
+        { "person_id": 13960, "name": "N De Genova", "role": "AUTHOR", "position": 1, "is_corresponding": true },
+        { "person_id": 169444, "name": "Nicholas P De Genova", "role": "AUTHOR", "position": 1, "is_corresponding": false }
       ]
     }
   ],
-  "pagination": { "page": 1, "limit": 2, "total": 1388, "totalPages": 694, "hasNext": true, "hasPrev": false },
+  "pagination": { "page": 1, "limit": 2, "total": 1349, "totalPages": 675, "hasNext": true, "hasPrev": false },
   "meta": {
+    "match_mode": "any_publication",
     "request": { "method": "GET", "path": "/venues/1012121/works?limit=2&sort_by=cited_by_count" },
     "pagination_extras": { "offset": 0 }
   }
@@ -655,6 +670,8 @@ GET /venues/1012121/works?year=2024
 | field (dot-path) | type | notes |
 |---|---|---|
 | `id` | integer | work id → [works](./works.md) |
+| `publication_id` | integer | the work's latest publication in the venue among those matching the filters → [publications](./publications.md) |
+| `venue_publications_count` | integer | publications of this work in the venue matching the filters (above 1 when the same work was ingested more than once) |
 | `title` | string\|null | |
 | `subtitle` | string\|null | |
 | `abstract` | string\|null | |
@@ -670,15 +687,15 @@ GET /venues/1012121/works?year=2024
 | `publication_date` | string(ISO)\|null | |
 | `cited_by_count` | integer | from `works.citation_count`. The `cited_by_*` filters and the citation/reference sorts run on the publication-level mirror (`publications.citation_count` / `reference_count`), which holds the same value for every row |
 | `references_count` | integer | outgoing references |
-| `author_count` | integer | |
-| `authors[]` | array | `{person_id:int, name:string, position:int, is_corresponding:bool\|null}` — note duplicate rows can share `position` (name variants of the same author) |
+| `author_count` | integer | exact number of distinct people on the work |
+| `authors[]` | array | up to 100 rows per work, `{person_id:int, name:string, role:string, position:int, is_corresponding:bool\|null}`, ordered by role rank, position, person id — positions are 1-based per role, and distinct person records (name variants) can share a position |
 
 ### Notes / caveats
 
-- `meta` carries **only** `request` and `pagination_extras` (plus `filters.year` when `year` is set). There is **no** `meta.match_mode` and **no** `meta.sort` here, unlike other work listings ([works](./works.md), [institutions](./institutions.md)/works).
+- `meta` carries `match_mode` (`any_publication`), `request` and `pagination_extras` (plus `filters.year` when `year` is set). There is **no** `meta.sort` here.
 - Unknown venue id → 404 `NOT_FOUND` (existence guard runs before listing).
 - Row shape differs from the generic Work schema — do not reuse a shared Work component blindly; in particular the year field name (`year`) differs from most other work surfaces.
-- `pagination.total` here is the venue's total work count; standard shared `pagination_total_exact` degradation may apply on very large venues — see [../00-conventions.md](../00-conventions.md) and ../API_ISSUES.md.
+- `pagination.total` is the exact number of distinct works matching the filters (`COUNT(DISTINCT work_id)`); unfiltered it equals `publication_summary.total_works_count` on the detail.
 
 ---
 
@@ -695,6 +712,8 @@ Measured on the development server (MariaDB master) on 2026-10-14, uncached firs
 | `GET /venues/1012326` (24,764 publications) | 4.51 s, `recent_works` empty | 0.07 s | the old `recent_works` plan read 588k rows of `idx_publications_year` and hit the statement budget, so the block silently degraded to `[]` |
 | `GET /venues/1074172/works?sort_by=cited_by_count` | 0.54 s | 0.06 s | publication-level citation mirror, sorted before the `works` join |
 | `GET /venues/statistics` | 0.66 s | 0.67 s | one full scan of `venues`, cached 24 h |
+
+Per-work reads (2026-12-17, measured on the dev server through the full stack, uncached instance): `/venues/{id}/works` groups the venue's publications by `work_id` (`ORDER BY` on `MAX(year)` / `MAX(citation_count)` / `MAX(reference_count)`, then `work_id`), hydrates the page's representative publications, works and authors by id, and counts `COUNT(DISTINCT work_id)` — 0.06–0.08 s on the largest venue (1074172, 51,530 works) for every sort and for page 500 at `limit=100`. The detail's distinct-work summary and per-year series cost 0.02–0.09 s each; `/venues/1074172` answers in 0.26 s.
 
 Detail blocks: `top_authors` aggregates `publications ⋈ authorships` per person and keeps the top 10 **before** joining `persons` (it used to resolve a name for every authorship row of the venue — 3.1 s on the largest venue); `recent_works` orders by publication year then work id, which the `(venue_id, year, open_access)` index serves directly; `top_publications`, `yearly_stats` and the `/venues/{id}/works` count read the publication-level `citation_count` mirror and never touch `works` for sorting or counting.
 

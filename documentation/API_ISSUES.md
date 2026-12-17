@@ -8,7 +8,7 @@ Estado da auditoria: 92 endpoints `ok`, 9 `ok_empty` (válidos, dados ausentes p
 
 Legenda: 🟢 corrigido+validado · 📋 operador (fora do alcance da API).
 
-Revisão integral de 2026-10-14 (código, scripts e documentação): ver **Bloco H**. Ela substitui as soluções de P2 (fonte do `/search/popular`) e P4 (fast path de `has_files`). Tolerância a erros de digitação na busca (2026-10-18): ver **Bloco I** (P46, 2026-11-01: revisão que falha não é mais cacheada).
+Revisão integral de 2026-10-14 (código, scripts e documentação): ver **Bloco H**. Ela substitui as soluções de P2 (fonte do `/search/popular`) e P4 (fast path de `has_files`). Tolerância a erros de digitação na busca (2026-10-18): ver **Bloco I** (P46, 2026-11-01: revisão que falha não é mais cacheada). Raiz sem totais em produção e `/venues` contando publicações como obras (2026-12-17): ver **Bloco J**.
 
 Arquivos alterados nesta fase: `src/services/{metrics,autocomplete,subjects,publications,collaborations,instructors}.service.js`, `src/controllers/{metrics,persons,works}.controller.js`, `src/dto/{course,dashboard}.dto.js`, `src/routes/{dashboard,persons}.js`, `src/services/citations.service.js`, `src/app.js`, `database/required_objects.sql`.
 
@@ -338,6 +338,40 @@ Validação comum a todo o bloco: instância temporária em `PORT=1210` com o c�
   - 110/110 testes unitários (1 estendido: dicionário com falha; 6 novos: contagens cortadas, reexecução com falha, revisão completa sem flag, os três serviços sem gravação no cache, os wrappers repassando as flags e cacheando só o definitivo, e a política `isCacheableResult`). Os 7 falham no código anterior.
   - Instância temporária em `PORT=1210` sem Redis: 59/59 de smoke. Numa primeira rodada fria, 5 testes de outros endpoints (`/venues`, `/institutions?type=FUNDER`, `/institutions/{id}/works`, `/collaborations/top`, `/publications?venue=`) bateram o orçamento de 4,5 s por buffer pool frio. A segunda chamada responde em 0,2–1 s e a rodada seguinte passou inteira. Esses endpoints não foram tocados aqui.
   - Caminhos saudáveis intactos: `lkuiz fernando dias duarte` corrigido em `/works`, `/search/works`, `/publications` (54) e `/search/global`, e `marcel maus` → `mauss` em `/search/persons`, todos sem `query_revision_degraded`.
+
+---
+
+## Bloco J — Raiz sem totais e `/venues` contando publicações como obras — RESOLVIDO 2026-12-17
+
+### P47 · 🟢 `GET /` respondia `data_statistics` todo `null` em produção
+- **Problema:** em produção (`192.168.18.175:1211`) a raiz devolvia `total_works`, `total_publications`, `total_researchers`, `total_organizations`, `total_venues`, `total_courses` e `collected_at` como `null`; no servidor de desenvolvimento os mesmos campos vinham preenchidos.
+- **Causa raiz:** `homepageStats.service.js` contava as seis tabelas **uma única vez**, no boot, numa só instrução (`SELECT (SELECT COUNT(*) FROM works), …`), sujeita ao teto de sessão de 4,5 s que toda conexão recebe desde 2026-10-14. Aquecidas, as seis contagens somam 1,5–5,1 s no servidor de desenvolvimento (`works` 1,8 s, `publications` 1,6 s, `persons` 1,2 s); numa réplica com buffer pool frio a instrução estoura o orçamento. Não havia nova tentativa nem atualização periódica: uma única falha deixava a raiz sem números até o próximo restart, e números que deram certo nunca eram atualizados.
+- **Solução** (`src/services/homepageStats.service.js`, `src/app.js`):
+  - Uma contagem por instrução, em sequência, com orçamento próprio de segundo plano (`SET STATEMENT max_statement_time=30 FOR …`, `HOMEPAGE_STATS_STATEMENT_MS`). É a única consulta da API fora do teto de requisição, porque não atende requisição nenhuma.
+  - No boot e depois a cada hora (`HOMEPAGE_STATS_REFRESH_MS`). Falha → nova tentativa em 30 s, dobrando até 10 min (`HOMEPAGE_STATS_RETRY_MS`).
+  - Cada tabela que falha mantém o último valor bom; o último snapshot completo vai para o cache (`homepage:stats:v1`, 7 dias) e é restaurado no boot, de modo que um restart já responde com números.
+  - A descrição da raiz só interpola os totais quando eles existem (antes imprimia "null works" num snapshot parcial).
+- **Validação:** 3 testes unitários (falha parcial mantém o valor anterior e não grava cache; falha total mantém o snapshot; backoff 30 s → 10 min e restauração do cache). Instância `PORT=1210` (sem Redis, cache frio): totais preenchidos 1,5 s depois de o servidor abrir a porta. Teste de smoke novo exige os seis totais formatados.
+
+### P48 · 🟢 `/venues/{id}/works`, `publication_summary`, `yearly_stats`, `top_publications` e `recent_works` contavam linhas de `publications`, não obras
+- **Problema:** em 3 403 venues há obras com duas ou mais publicações no mesmo venue (79 195 linhas excedentes, 76 739 delas em periódicos; p. ex. registros ingeridos duas vezes com DOIs diferentes). Annual Review of Anthropology (1012121): `works_count` 1 349, mas `/venues/1012121/works` listava 1 505 linhas, 156 obras repetidas, e `total` 1 505. `publication_summary.total_works_count`, `open_access_works_count`, `yearly_stats[].works_count`/`cited_by_count` herdavam a mesma inflação, e `top_publications`/`recent_works` podiam repetir uma obra.
+- **Achado correlato:** `publication_summary` era derivado de `yearly_stats`; com `include_yearly=false` — exatamente o que o frontend envia em `/venues/{id}` — vinha `total_works_count: 0`, `open_access_percentage: null` e `publication_trend: []` (Current Anthropology: 0 contra 5 230). E um bloco que estourava o orçamento degradava para `[]` e era cacheado por 2 h; `top_publications` desaparecia do payload quando vazio.
+- **Solução** (`src/services/venues.service.js`, `src/dto/venue.dto.js`, `src/controllers/venues.controller.js`):
+  - Seletor único `_loadVenueWorkRows`: agrupa as publicações do venue por `work_id`, ordena por `MAX(year)` / `MAX(citation_count)` / `MAX(reference_count)` e depois `work_id`, hidrata por id a publicação representativa (maior ano, depois maior id, entre as que satisfazem os filtros), a obra e até 100 autorias por obra (`ROW_NUMBER()` por obra; antes um `LIMIT 1000` global podia deixar sem autores as últimas obras da página); `author_count` exato via `hydrateAuthorCountsByWork`.
+  - `/venues/{id}/works`: uma linha por obra, `publication_id` e `venue_publications_count` novos, total `COUNT(DISTINCT work_id)`, `meta.match_mode = "any_publication"`, ano ascendente com nulos no fim. Chave `venue:{id}:works:v4`.
+  - Detalhe: `publication_summary` sempre calculado (obras distintas, novo `total_publications_count`, OA por obra, anos MIN/MAX reais das publicações), independente de `include_yearly`; `yearly_stats` por obra distinta com novo `publications_count`; `top_publications` (sempre presente) e `recent_works` uma linha por obra, ambos pelo mesmo seletor (`recent_works` continua igual à página 1). Bloco que falha → `meta.degraded_blocks` e resposta **não** cacheada. Chave `venue:v10`.
+- **Validação:** instância `PORT=1210`: 1012121 → 1 349 obras únicas em `/works` (total 1 349 = `works_count` = `total_works_count`), obra 2187348 aparece uma vez com a publicação 1081915 e `venue_publications_count: 2`; `include_yearly=false` devolve o mesmo resumo. Venue 1074172 (51 530 obras): 0,06–0,08 s por página em todas as ordenações, inclusive a página 500 com `limit=100`; detalhe 0,26 s. 3 testes unitários novos e 3 de smoke.
+
+### P49 · 🟢 `/venues` ignorava `q=`, rejeitava `type` minúsculo e começava a ordenação por nome com um venue sem nome
+- **Problema:** `q=` estava documentado como alternativa a `search=`, mas o controller só lia `search`; `/venues?q=anthropology` devolvia a listagem inteira (416 810) sem aviso. `type=journal` dava 400, ao contrário de `/works`. `sortBy=name` abria com o venue 1377281, de nome `NULL`.
+- **Solução:** `q` é alias de `search` (validado 1..200; `search` vence se vierem os dois); `type` é normalizado para maiúsculas antes da validação em `/venues` e `/venues/search`; venues sem nome vão para o fim na ordenação por nome. A navegação passa a ser por atividade (`works_count > 0`), como em `/institutions`; `/venues/statistics` ganha `with_works`. Chaves `venues:list:v11`, `venues:search:v9`, `venues:statistics:v7`.
+- **Validação:** `q=anthropology` → 1 399, igual a `search=`; `type=journal` → 200. 1 teste unitário e 1 de smoke.
+
+### P50 · 📋 Contadores de venue desatualizados e `cited_by_count` inflado (operador)
+- **Problema:** 2 228 venues não têm mais nenhuma publicação, mas mantêm `works_count`, `cited_by_count` e anos de cobertura antigos (p. ex. 1017006 *Revista Brasileira de Saúde Materno Infantil*: `works_count` 506, zero publicações); 2 045 deles têm `total_score > 0` e aparecem na navegação com obras que não existem. Além disso, o `cited_by_count` gravado soma as citações de uma obra uma vez **por publicação** (1012121: 60 955 gravado, 52 447 por obra).
+- **Causa raiz:** `sp_update_all_venue_stats` e o bloco de venues de `sp_update_core_statistics` atualizam `venues` por `JOIN` interno com o agregado, então um venue que perdeu todas as publicações nunca é zerado; e somam `w.citation_count` sobre `works ⋈ publications`. `sp_update_venue_stats(p_venue_id)` (um venue por vez) já faz as duas coisas certo.
+- **Encaminhamento:** correção proposta em `database/required_objects.sql` (procedimento reescrito com `LEFT JOIN` e soma por obra). Assim que aplicada e executada, a âncora `works_count > 0` tira esses venues da navegação sem mudança na API.
+- **Observações de dados para o operador:** publicação datada de 2098 (venue 1633540, *Stamped from the Beginning*, cobertura 2098–2098); venue 1377281 sem nome; `impact_factor` é a razão local de 10 anos de `fn_calculate_10yr_impact_factor`, que num `SOURCE_BOOK` de uma obra equivale às citações do ano (até 696).
 
 ---
 
