@@ -512,7 +512,7 @@ class PublicationsService {
     }
 
     const COUNT_BUDGET_MS = 2000;
-    const ESTIMATED_PUBLICATIONS_TOTAL = 7744534;
+    const ESTIMATED_PUBLICATIONS_TOTAL = 7615582;
 
     const useFilesFastPath = filesFlag === 1 && where.length === 0 && orderClause === 'p.id DESC';
     if (filesFlag !== null && !useFilesFastPath) {

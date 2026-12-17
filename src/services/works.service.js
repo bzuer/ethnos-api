@@ -90,7 +90,7 @@ const resolveWorksOrderClause = (sortBy, sortOrder) => {
   }
 };
 
-const ESTIMATED_WORKS_TOTAL = 7657142;
+const ESTIMATED_WORKS_TOTAL = 7530657;
 const WORKS_COUNT_BUDGET_MS = 2000;
 const PUBLICATION_DRIVEN_SORT_MAX = 250000;
 
