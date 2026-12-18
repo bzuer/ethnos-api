@@ -19,7 +19,12 @@ PULL_DIR="/var/lib/manticore/pull"
 UNIT="/etc/systemd/system/manticore-ethnos-pull.service"
 HELPER="/usr/local/bin/manticore-ethnos-pull"
 
+# shellcheck source=scripts/lib/host-role.sh
+source "$REPO_ROOT/scripts/lib/host-role.sh"
+resolve_host_role "$@" || exit 2
+[ "$HOST_ROLE" = prod ] || { echo "only production pulls the index; nothing to install on dev" >&2; exit 2; }
 [ "$(id -u)" -eq 0 ] || { echo "must run as root: sudo $0 $*" >&2; exit 1; }
+set -- ${HOST_ARGS[@]+"${HOST_ARGS[@]}"}
 
 if [ "${1:-}" = "--uninstall" ]; then
   rm -f "$UNIT" "$HELPER" "$PULL_DIR/id_ed25519" "$PULL_DIR/known_hosts"
@@ -62,6 +67,7 @@ if [ -n "$seed" ]; then
     mv -f "$f" "$PULL_DIR/incoming/"
   done
 fi
+install -D -m 0644 "$REPO_ROOT/scripts/lib/host-role.sh" /usr/local/lib/ethnos/host-role.sh
 install -m 0755 "$REPO_ROOT/scripts/manticore/pull-index.sh" "$HELPER"
 install -m 0755 "$REPO_ROOT/scripts/manticore/reindex.sh" /usr/local/bin/manticore-ethnos-reindex
 install -m 0644 "$REPO_ROOT/scripts/systemd/manticore-ethnos-pull.service" "$UNIT"

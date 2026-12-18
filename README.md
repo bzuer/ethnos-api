@@ -44,7 +44,7 @@ git clone https://github.com/bzuer/ethnos_api api && cd api
 npm install --include=dev
 ```
 
-2. Create the runtime environment file `/etc/node-backend.env` (the single source of truth; never commit it). It holds the database connection (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`), Redis (`REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`), Manticore (`MANTICORE_HOST`, `MANTICORE_PORT`), the listeners (`PORT`, default `1201`; `API_BIND_HOST`, default `127.0.0.1`; `NGINX_PUBLIC_PORT`, default `1211`; `NGINX_LISTEN_ADDRESS`), `CORS_ORIGINS`, and at least one access key (`API_KEY`). Keep it readable only by its owner and group:
+2. Create the runtime environment file `/etc/node-backend.env` (the single source of truth; never commit it). It holds the database connection (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`), Redis (`REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`), Manticore (`MANTICORE_HOST`, `MANTICORE_PORT`), the listeners (`PORT`, default `1201`; `API_BIND_HOST`, default `127.0.0.1`; `NGINX_PUBLIC_PORT`, default `1211`; `NGINX_LISTEN_ADDRESS`), `CORS_ORIGINS`, the host role (`ETHNOS_HOST_ROLE`: `dev` for the server that holds the MariaDB master and builds the search index, also the choice for a single server; `prod` for a replica that pulls the built index), and at least one access key (`API_KEY`). Keep it readable only by its owner and group:
 
 ```bash
 sudo chmod 640 /etc/node-backend.env
@@ -76,7 +76,9 @@ scripts/manage.sh start
 - `systemd:install`
 - `test --endpoints` (unit suite) / `test --data` (read-only structural precheck)
 
-Manticore is not checked by `manage.sh`; verify it with `systemctl status manticore` and `GET /search/health`, and rebuild the index operator-side with `scripts/manticore/reindex.sh` (`delta` within 48 hours of any data change, `all` for a full rebuild). Production does not rebuild: it pulls the index built on the dev server with `sudo systemctl start manticore-ethnos-pull` (see `scripts/manticore/pull-index.sh`).
+Manticore is not checked by `manage.sh`; verify it with `systemctl status manticore` and `GET /search/health`, and rebuild the index operator-side with `scripts/manticore/reindex.sh` (`delta` within 48 hours of any data change, `all` for a full rebuild). On a host whose role is `prod` the same command pulls the index built on the dev server instead of rebuilding it (see `scripts/manticore/pull-index.sh`).
+
+Every operator script takes `--dev` or `--prod`; without a flag it reads `ETHNOS_HOST_ROLE`, and a flag that contradicts it is refused.
 
 Logs: `journalctl -u ethnos-api` and the daily files under `logs/`.
 

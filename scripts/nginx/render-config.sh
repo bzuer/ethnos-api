@@ -8,6 +8,10 @@
 #   scripts/nginx/render-config.sh --print   # print the rendered config, no root
 #   sudo scripts/nginx/render-config.sh      # install, nginx -t, reload
 #
+# When NGINX_LISTEN_ADDRESS is absent from the env file the host role decides
+# (--dev / --prod, default ETHNOS_HOST_ROLE): loopback on dev, every interface on
+# production. A value that is present, even empty, always wins.
+#
 # A config nginx rejects is never left on disk: the previous file is restored
 # (or the new one removed) before the script exits non-zero, so the next reload
 # of any other site on this server still succeeds.
@@ -19,8 +23,16 @@ ENV_FILE="${ENV_FILE:-/etc/node-backend.env}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC="${REPO_ROOT}/config/nginx.conf"
 
+# shellcheck source=scripts/lib/host-role.sh
+source "$REPO_ROOT/scripts/lib/host-role.sh"
+resolve_host_role "$@" || exit 2
+
 PRINT_ONLY=0
-[ "${1:-}" = "--print" ] && PRINT_ONLY=1
+case "${HOST_ARGS[*]-}" in
+  '') ;;
+  --print) PRINT_ONLY=1 ;;
+  *) echo "usage: $0 [--print] [--dev|--prod]" >&2; exit 2 ;;
+esac
 
 [ -f "$SRC" ] || { echo "missing source template: $SRC" >&2; exit 1; }
 
@@ -36,7 +48,9 @@ fi
 
 DEST="${NGINX_API_CONF:-/etc/nginx/conf.d/ethnos-api.conf}"
 PUBLIC_PORT="${NGINX_PUBLIC_PORT:-1211}"
-LISTEN_ADDRESS="${NGINX_LISTEN_ADDRESS:-}"
+ROLE_LISTEN_ADDRESS=""
+[ "$HOST_ROLE" = prod ] || ROLE_LISTEN_ADDRESS="127.0.0.1"
+LISTEN_ADDRESS="${NGINX_LISTEN_ADDRESS-$ROLE_LISTEN_ADDRESS}"
 SERVER_NAME="${NGINX_SERVER_NAME:-_}"
 UPSTREAM_HOST="${API_BIND_HOST:-127.0.0.1}"
 UPSTREAM_PORT="${PORT:-1201}"

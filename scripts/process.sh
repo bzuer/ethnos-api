@@ -4,11 +4,16 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-ACTION="${1:-}"
 ENV_FILE="/etc/node-backend.env"
 
+# `dev` below is the action that starts a watch server; --dev is the host role.
+# shellcheck source=scripts/lib/host-role.sh
+source "$ROOT_DIR/scripts/lib/host-role.sh"
+resolve_host_role "$@" || exit 2
+ACTION="${HOST_ARGS[0]:-}"
+
 if [ -z "$ACTION" ]; then
-  echo "Usage: $0 {build|dev|deploy}" >&2
+  echo "Usage: $0 {build|dev|deploy} [--dev|--prod]" >&2
   exit 1
 fi
 
@@ -68,6 +73,7 @@ case "$ACTION" in
     npm run test
     ;;
   dev)
+    [ "$HOST_ROLE" = dev ] || { echo "the watch server runs only on the dev host" >&2; exit 2; }
     require_env_file
     set -a; . "$ENV_FILE"; set +a
     refuse_occupied_port
@@ -81,7 +87,7 @@ case "$ACTION" in
     require_env_file
     npm cache clean --force
     clean_workspace
-    exec bash scripts/manage.sh deploy
+    exec bash scripts/manage.sh deploy "--$HOST_ROLE"
     ;;
   *)
     echo "Unknown action: $ACTION" >&2

@@ -1964,3 +1964,36 @@ describe('Collaboration pair shape', () => {
     expect(pair(3).timespan.collaboration_years).toBe(5);
   });
 });
+
+describe('Operator scripts host role', () => {
+  const { spawnSync } = require('node:child_process');
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const library = path.join(__dirname, '../scripts/lib/host-role.sh');
+
+  const resolve = (declared, ...args) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'host-role-'));
+    const envFile = path.join(dir, 'env');
+    fs.writeFileSync(envFile, declared ? `PORT=1201\nETHNOS_HOST_ROLE=${declared}\n` : 'PORT=1201\n');
+    const run = spawnSync('bash', ['-c', 'source "$0"; resolve_host_role "$@" || exit 2; echo "$HOST_ROLE|${HOST_ARGS[*]-}"', library, ...args], {
+      env: { ...process.env, ENV_FILE: envFile }, encoding: 'utf8'
+    });
+    fs.rmSync(dir, { recursive: true });
+    return run.status === 0 ? run.stdout.trim() : run.status;
+  };
+
+  test('the env file declares the role and a contradicting flag is refused', () => {
+    expect(resolve('prod', 'all')).toBe('prod|all');
+    expect(resolve('dev', 'all', '--dev')).toBe('dev|all');
+    expect(resolve('prod', 'all', '--dev')).toBe(2);
+    expect(resolve('dev', '--prod')).toBe(2);
+  });
+
+  test('an undeclared or invalid role never falls back to a default', () => {
+    expect(resolve('', 'status')).toBe(2);
+    expect(resolve('', '--prod', 'status')).toBe('prod|status');
+    expect(resolve('', '--prod', '--dev')).toBe(2);
+    expect(resolve('staging', 'status')).toBe(2);
+  });
+});

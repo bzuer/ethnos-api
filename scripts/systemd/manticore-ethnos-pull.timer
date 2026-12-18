@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the dev server for a newer Manticore ethnos index every 10 minutes
+
+[Timer]
+OnCalendar=*:05/10
+AccuracySec=1min
+Unit=manticore-ethnos-pull.service
+
+[Install]
+WantedBy=timers.target

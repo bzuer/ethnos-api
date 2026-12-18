@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 #
-# Build and rotate the Manticore plain tables from MariaDB, verifying that the
+# Refresh the Manticore tables of this host. On dev (--dev) they are built from
+# MariaDB; on production (--prod) they are pulled already built from dev, unless
+# --rebuild asks for a local build. The flag defaults to ETHNOS_HOST_ROLE.
+#
+# A build rotates the plain tables and verifies that the
 # seamless rotate actually completes (searchd consumes every .new file). The
 # script is safe to launch as root, via sudo, or from cron: it re-executes
 # itself as the manticore user so the freshly built .new files are always owned
@@ -13,6 +17,8 @@
 #   scripts/manticore/reindex.sh main    # works_main + persons_main only
 #   scripts/manticore/reindex.sh all     # nightly: main and delta in one run, so the
 #                                        # delta kill-list lands on the fresh main
+#   scripts/manticore/reindex.sh all --prod --rebuild   # dev unavailable: build on
+#                                        # production from its replica (~80 min of load)
 #
 # Requires libmysqlclient.so.21 resolvable (symlink it to libmysqlclient.so.24).
 #
@@ -20,24 +26,56 @@ set -euo pipefail
 
 RUN_AS="${MANTICORE_USER:-manticore}"
 SELF_INSTALLED="/usr/local/bin/manticore-ethnos-reindex"
+PULL_UNIT="manticore-ethnos-pull.service"
+
+LIB="$(dirname "${BASH_SOURCE[0]}")/../lib/host-role.sh"
+[ -r "$LIB" ] || LIB="/usr/local/lib/ethnos/host-role.sh"
+# shellcheck source=scripts/lib/host-role.sh
+source "$LIB"
+resolve_host_role "$@" || exit 2
+
+MODE=""
+REBUILD=0
+for arg in ${HOST_ARGS[@]+"${HOST_ARGS[@]}"}; do
+  case "$arg" in
+    init|all|delta|main) MODE="$arg" ;;
+    --rebuild) REBUILD=1 ;;
+    *) echo "usage: $0 [init|all|delta|main] [--dev|--prod [--rebuild]]" >&2; exit 2 ;;
+  esac
+done
+MODE="${MODE:-delta}"
+
+if [ "$HOST_ROLE" = prod ] && [ "$REBUILD" -eq 0 ]; then
+  [ "$(id -u)" -eq 0 ] || { echo "must run as root: sudo $0 $*" >&2; exit 1; }
+  systemctl cat "$PULL_UNIT" >/dev/null 2>&1 \
+    || { echo "$PULL_UNIT is not installed; run scripts/manticore/install-pull.sh, or pass --rebuild to build here" >&2; exit 1; }
+  echo "[reindex] production: pulling whatever differs from the index built on dev"
+  since="$(date '+%Y-%m-%d %H:%M:%S')"
+  rc=0
+  systemctl start "$PULL_UNIT" || rc=$?
+  journalctl -t manticore-ethnos-pull --since "$since" --no-pager -o cat || true
+  exit "$rc"
+fi
+
+ROLE_FLAGS=("--$HOST_ROLE")
+[ "$REBUILD" -eq 0 ] || ROLE_FLAGS+=(--rebuild)
 
 # Always run as the daemon user so .new files are daemon-owned and rotatable.
 if [ "$(id -un)" != "$RUN_AS" ]; then
   if [ "$(id -u)" -eq 0 ]; then
     target="$SELF_INSTALLED"; [ -x "$target" ] || target="$0"
     if command -v runuser >/dev/null 2>&1; then
-      exec runuser -u "$RUN_AS" -- "$target" "$@"
+      exec runuser -u "$RUN_AS" -- "$target" "$MODE" "${ROLE_FLAGS[@]}"
     else
-      exec sudo -u "$RUN_AS" -- "$target" "$@"
+      exec sudo -u "$RUN_AS" -- "$target" "$MODE" "${ROLE_FLAGS[@]}"
     fi
   fi
-  echo "must run as '$RUN_AS' (got '$(id -un)'); try: sudo -u $RUN_AS $SELF_INSTALLED ${1:-delta}" >&2
+  echo "must run as '$RUN_AS' (got '$(id -un)'); try: sudo $SELF_INSTALLED $MODE" >&2
   exit 1
 fi
 
 CONF="${MANTICORE_CONF:-/etc/manticoresearch/manticore.conf}"
 INDEXER="$(command -v indexer || true)"
-MODE="${1:-delta}"
 ROTATE_TIMEOUT="${MANTICORE_ROTATE_TIMEOUT:-600}"
 
 [ -n "$INDEXER" ] || { echo "indexer not found in PATH" >&2; exit 1; }
@@ -47,7 +85,6 @@ case "$MODE" in
   init|all) TABLES="works_main works_delta persons_main persons_delta" ;;
   delta)    TABLES="works_delta persons_delta" ;;
   main)     TABLES="works_main persons_main" ;;
-  *) echo "usage: $0 [init|all|delta|main]" >&2; exit 2 ;;
 esac
 
 # Shared with pull-index.sh: both write the same .new files.

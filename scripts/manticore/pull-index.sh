@@ -18,9 +18,17 @@ export LC_ALL=C
 RUN_AS="${MANTICORE_USER:-manticore}"
 SELF_INSTALLED="/usr/local/bin/manticore-ethnos-pull"
 
+LIB="$(dirname "${BASH_SOURCE[0]}")/../lib/host-role.sh"
+[ -r "$LIB" ] || LIB="/usr/local/lib/ethnos/host-role.sh"
+# shellcheck source=scripts/lib/host-role.sh
+source "$LIB"
+resolve_host_role "$@" || exit 2
+[ "$HOST_ROLE" = prod ] || { echo "dev builds the index; use scripts/manticore/reindex.sh there" >&2; exit 2; }
+set -- ${HOST_ARGS[@]+"${HOST_ARGS[@]}"}
+
 if [ "$(id -un)" != "$RUN_AS" ]; then
   if [ "$(id -u)" -eq 0 ]; then
-    exec runuser -u "$RUN_AS" -- "$SELF_INSTALLED" "$@"
+    exec runuser -u "$RUN_AS" -- "$SELF_INSTALLED" "$@" --prod
   fi
   echo "must run as '$RUN_AS' (got '$(id -un)'); try: sudo $SELF_INSTALLED" >&2
   exit 1
