@@ -50,6 +50,11 @@ case "$MODE" in
   *) echo "usage: $0 [init|all|delta|main]" >&2; exit 2 ;;
 esac
 
+# Shared with pull-index.sh: both write the same .new files.
+LOCK_FILE="${MANTICORE_INDEX_LOCK:-/var/lib/manticore/ethnos-index.lock}"
+exec 9>"$LOCK_FILE"
+flock -n 9 || { echo "another index build or pull holds $LOCK_FILE" >&2; exit 75; }
+
 # searchd must be live to accept the rotate signal; otherwise the .new files are
 # built but never swapped in. Fail loudly instead of silently serving stale data.
 searchd_pid="$(pgrep -x searchd | head -1 || true)"

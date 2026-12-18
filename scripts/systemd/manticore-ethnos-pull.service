@@ -1,0 +1,21 @@
+[Unit]
+Description=Pull the Manticore ethnos index built on the dev server and rotate it in
+After=network-online.target manticore.service
+Wants=network-online.target
+Requisite=manticore.service
+
+[Service]
+Type=oneshot
+User=manticore
+Group=manticore
+ExecStart=/usr/local/bin/manticore-ethnos-pull
+TimeoutStartSec=3600
+Nice=19
+IOSchedulingClass=idle
+MemoryHigh=1G
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=manticore-ethnos-pull

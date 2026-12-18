@@ -76,7 +76,7 @@ scripts/manage.sh start
 - `systemd:install`
 - `test --endpoints` (unit suite) / `test --data` (read-only structural precheck)
 
-Manticore is not checked by `manage.sh`; verify it with `systemctl status manticore` and `GET /search/health`, and rebuild the index operator-side with `scripts/manticore/reindex.sh` (`delta` within 48 hours of any data change, `all` for a full rebuild).
+Manticore is not checked by `manage.sh`; verify it with `systemctl status manticore` and `GET /search/health`, and rebuild the index operator-side with `scripts/manticore/reindex.sh` (`delta` within 48 hours of any data change, `all` for a full rebuild). Production does not rebuild: it pulls the index built on the dev server with `sudo systemctl start manticore-ethnos-pull` (see `scripts/manticore/pull-index.sh`).
 
 Logs: `journalctl -u ethnos-api` and the daily files under `logs/`.
 
