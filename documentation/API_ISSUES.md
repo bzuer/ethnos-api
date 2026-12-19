@@ -367,11 +367,17 @@ Validação comum a todo o bloco: instância temporária em `PORT=1210` com o c�
 - **Solução:** `q` é alias de `search` (validado 1..200; `search` vence se vierem os dois); `type` é normalizado para maiúsculas antes da validação em `/venues` e `/venues/search`; venues sem nome vão para o fim na ordenação por nome. A navegação passa a ser por atividade (`works_count > 0`), como em `/institutions`; `/venues/statistics` ganha `with_works`. Chaves `venues:list:v11`, `venues:search:v9`, `venues:statistics:v7`.
 - **Validação:** `q=anthropology` → 1 399, igual a `search=`; `type=journal` → 200. 1 teste unitário e 1 de smoke.
 
-### P50 · 📋 Contadores de venue desatualizados e `cited_by_count` inflado (operador)
+### P50 · 🟢 Contadores de venue desatualizados e `cited_by_count` inflado (operador, aplicado em 2026-12-18)
 - **Problema:** 2 228 venues não têm mais nenhuma publicação, mas mantêm `works_count`, `cited_by_count` e anos de cobertura antigos (p. ex. 1017006 *Revista Brasileira de Saúde Materno Infantil*: `works_count` 506, zero publicações); 2 045 deles têm `total_score > 0` e aparecem na navegação com obras que não existem. Além disso, o `cited_by_count` gravado soma as citações de uma obra uma vez **por publicação** (1012121: 60 955 gravado, 52 447 por obra).
 - **Causa raiz:** `sp_update_all_venue_stats` e o bloco de venues de `sp_update_core_statistics` atualizam `venues` por `JOIN` interno com o agregado, então um venue que perdeu todas as publicações nunca é zerado; e somam `w.citation_count` sobre `works ⋈ publications`. `sp_update_venue_stats(p_venue_id)` (um venue por vez) já faz as duas coisas certo.
 - **Encaminhamento:** correção proposta em `database/required_objects.sql` (procedimento reescrito com `LEFT JOIN` e soma por obra). Assim que aplicada e executada, a âncora `works_count > 0` tira esses venues da navegação sem mudança na API.
 - **Observações de dados para o operador:** publicação datada de 2098 (venue 1633540, *Stamped from the Beginning*, cobertura 2098–2098); venue 1377281 sem nome; `impact_factor` é a razão local de 10 anos de `fn_calculate_10yr_impact_factor`, que num `SOURCE_BOOK` de uma obra equivale às citações do ano (até 696).
+- **Validação (2026-12-18):** o operador substituiu e executou `sp_update_all_venue_stats`; restam 0 venues com `works_count > 0` sem publicação, o 1012121 tem 52 447 citações e a navegação lista 414 453 venues. O `impact_factor` passou a existir só para `JOURNAL`, `CONFERENCE`, `REPOSITORY` e `BOOK_SERIES` com pelo menos 50 obras citáveis (7 445 venues); o venue 1633540 está datado de 2008 e o 1377281 não existe mais.
+
+### P51 · 📋 `/institutions/{id}/works` responde 503 em instituições grandes (2026-12-18, em aberto)
+- **Problema:** 12 respostas 503 em produção entre 20h30 e 21h30 (p. ex. 4550655, University of Cambridge, 18 487 obras; 4576073) e outras 46 acima de 1 s. No servidor de desenvolvimento, a mesma URL levou 3,9 s a frio e 0,27 s a quente.
+- **Causa raiz:** `getOrganizationWorks` junta a publicação mais recente e o venue de todas as obras afiliadas antes de ordenar e aplicar o `LIMIT`, com a contagem repetindo a mesma junção em paralelo; com o buffer pool frio, passa do orçamento de 4,5 s.
+- **Encaminhamento:** selecionar primeiro a página de ids e só então hidratar, como em `/publications` e `/venues/{id}/works`.
 
 ---
 

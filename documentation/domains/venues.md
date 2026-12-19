@@ -202,10 +202,10 @@ Only four `venues` columns are withheld: the generated `name_dedup_key` (interna
 
 ### Notes / caveats
 
-- `pagination.total` on the unfiltered list is the number of venues with works (416,688 on 2026-12-17, equal to `/venues/statistics.with_works`); it is an exact `COUNT(*)` of `venues` under the statement budget.
-- The browse anchor reads the operator-maintained `works_count`. On 2026-12-17, 2,228 venues still carried a stale `works_count` (and `cited_by_count`) although none of their publications remained — `sp_update_all_venue_stats` never resets a venue that lost every publication (operator fix filed in `database/required_objects.sql`). Until it is applied, those venues are listed and open on an empty `/venues/{id}/works`; their detail `publication_summary.total_works_count` is `0`.
-- `metrics.impact_factor` is the operator's local 10-year ratio (`fn_calculate_10yr_impact_factor`: citations received in the reference year by the venue's publications of the previous ten years, divided by the number of those publications). A one-book `SOURCE_BOOK` therefore reports its yearly citation count (up to 696), so `sortBy=impact_factor` across types is dominated by single books — filter by `type` when ranking journals.
-- `coverage_end_year` can be a garbage future year (e.g. 2098, from a publication dated 2098) — do not trust it as a hard "still active" signal.
+- `pagination.total` on the unfiltered list is the number of venues with works (414,453 on 2026-12-18, equal to `/venues/statistics.with_works`); it is an exact `COUNT(*)` of `venues` under the statement budget.
+- The browse anchor reads the operator-maintained `works_count`. Since the operator fix of 2026-12-18 no venue without publications keeps a stale count (2,228 did before), so every listed venue opens on a non-empty `/venues/{id}/works`.
+- `metrics.impact_factor` is the operator's local 10-year ratio (`fn_calculate_10yr_impact_factor`: citations received last year by the venue's works of the previous ten years, divided by the number of those works). Since 2026-12-18 it is `null` unless the venue is a `JOURNAL`, `CONFERENCE`, `REPOSITORY` or `BOOK_SERIES` with at least 50 citable works in that window: 7,445 venues carry one (max 39.597) and no `SOURCE_BOOK` does. Render `null` as "not available", not as 0.
+- `coverage_end_year` comes from the publication years, so a mis-dated publication distorts it (one venue reported 2098 until 2026-12-18; the maximum is 2026 now) — do not trust it as a hard "still active" signal.
 - `summary` is presentation copy, not searchable: `search=` / `q=` never match against it (there is no index on the column). It is safe to render as plain text on cards; when `summary_truncated` is `true`, link to `/venues/{id}` for the whole text.
 
 ---
@@ -583,7 +583,7 @@ Everything in the `/venues` list-item table above applies unchanged (same `ident
 
 - Unknown/oversized id → **404** `{"code":"NOT_FOUND","message":"Venue with ID {id} not found","meta":{"id":...}}`.
 - `publication_summary.total_works_count` and the stored `works_count` agree whenever the operator counters are current (both are distinct works); they differ for the venues whose counters went stale (see the `/venues` notes) — the summary is the live figure.
-- The stored `cited_by_count` is inflated on venues whose works carry several publications there: the operator's bulk refresh sums a work's citations once per publication (Annual Review of Anthropology: 60,955 stored, 52,447 per work). Fix filed in `database/required_objects.sql`.
+- The stored `cited_by_count` counts each work's citations once since the operator fix of 2026-12-18 (Annual Review of Anthropology: 52,447; it was inflated to 60,955 before).
 - `open_access_percentage` is null when the venue has no works — guard the division in the UI.
 - Turn off unused heavy blocks (`include_yearly=false`, `include_recent_works=false`) to shrink payloads.
 
