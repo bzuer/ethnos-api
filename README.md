@@ -6,7 +6,7 @@ Public RESTful API for academic bibliographic research: works and their publicat
 
 ## System Status
 
-78 documented operations (OpenAPI). Full-text search for `works` and `persons` runs on a Manticore Search daemon; institution search uses a MariaDB FULLTEXT index, `/venues` search a substring match, and the `/publications` venue filter the `ft_venues_search` FULLTEXT index. Redis caching and standardized response envelopes throughout. Corpus on 2026-10-14: 7,657,142 works, 7,744,534 publications, 4,903,220 persons, 359,932 venues, 1,086,287 organizations.
+79 documented operations (OpenAPI). Full-text search for `works` and `persons` runs on a Manticore Search daemon; institution search uses a MariaDB FULLTEXT index, `/venues` search a substring match, and the `/publications` venue filter the `ft_venues_search` FULLTEXT index. Redis caching and standardized response envelopes throughout. Corpus on 2026-10-14: 7,657,142 works, 7,744,534 publications, 4,903,220 persons, 359,932 venues, 1,086,287 organizations.
 
 The frontend-facing reference is [`documentation/`](documentation/README.md): shared conventions, one chapter per domain with live examples, and the audit log [`documentation/API_ISSUES.md`](documentation/API_ISSUES.md).
 

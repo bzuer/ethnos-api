@@ -827,6 +827,45 @@ describe('Integration smoke (real DB)', () => {
     });
   });
 
+  describe('Related works and citations by year (2026-12-19)', () => {
+    const related = async (id, query = '') => assertSuccess(await fetchJson(`/works/${id}/related${query}`), `related works of ${id}`);
+
+    test('each rule serves the works it is meant for', async () => {
+      const expected = { 2724973: ['co_citation', 2724970], 2571931: ['co_citation', 2191321], 24333048: ['shared_references', 18961810] };
+      for (const [id, [basis, first]] of Object.entries(expected)) {
+        const { data, meta } = await related(id, '?limit=20');
+        assert.equal(meta.degraded_blocks, undefined, `related works of ${id} are complete`);
+        assert.equal(data.basis, basis);
+        const ids = data.related_works.map((row) => row.work_id);
+        assert.ok(ids.slice(0, 5).includes(first), `${first} leads the list of ${id}`);
+        assert.equal(new Set(ids).size, ids.length, 'no work appears twice');
+        assert.ok(!ids.includes(Number(id)), 'the work is not in its own list');
+        assert.ok(data.related_works.every((row) => row.shared_count >= 2 && 'venue_abbreviated_name' in row));
+      }
+    });
+
+    test('limit shortens the list without changing its basis', async () => {
+      const full = await related(2724973);
+      const one = await related(2724973, '?limit=1');
+      assert.equal(full.data.related_works.length, 10);
+      assert.deepEqual(one.data, { ...full.data, related_works: full.data.related_works.slice(0, 1) });
+      assert.equal((await fetchJson('/works/2724973/related?limit=21')).status, 400);
+      assert.equal((await fetchJson('/works/2147483000/related')).status, 404);
+    });
+
+    test('citations by year start at the publication of the work', async () => {
+      for (const [id, firstYear] of [[2724973, 1996], [7539537, 2006]]) {
+        const { data } = assertSuccess(await fetchJson(`/works/${id}/metrics`), `metrics of ${id}`);
+        const series = data.temporal_metrics.citations_by_year;
+        assert.equal(series[0].year, firstYear);
+        assert.equal(data.temporal_metrics.first_citation_year, firstYear);
+        assert.ok(series.every((row, index) => row.count > 0 && (index === 0 || series[index - 1].year < row.year)), 'ascending years with citations');
+        const counted = series.reduce((total, row) => total + row.count, 0);
+        assert.ok(counted <= data.citation_metrics.unique_citing_works && counted > data.citation_metrics.unique_citing_works * 0.9);
+      }
+    });
+  });
+
   describe('Venue and root regressions (2026-12-17)', () => {
     test('GET / reports every corpus total once the background count has run', async () => {
       let stats = null;

@@ -1,13 +1,13 @@
-# Citations — citation graph, references, bibliometrics and network for a work
+# Citations — citation graph, references, bibliometrics, related works and network for a work
 
-This domain exposes the **citation relationships of a single work**: who cites it, what it cites, its bibliometric summary and a bounded citation-network graph. All four operations are nested under `/works/{id}` and backed by the MariaDB `work_references` table (`status` ∈ `PENDING|RESOLVED|FAILED`, `citation_type` ∈ `POSITIVE|NEUTRAL|NEGATIVE|SELF` or `null`) joined to `works`/`publications`/`venues`/`authorships` for hydration. No Manticore is involved. The parent work lives in [./works.md](./works.md); envelope, pagination (default page size 10; an explicit `offset` is served as given and echoed in `meta.pagination_extras.offset`), error codes and rate limiting are in [../00-conventions.md](../00-conventions.md).
+This domain exposes the **citation relationships of a single work**: who cites it, what it cites, its bibliometric summary, the works related to it and a bounded citation-network graph. All five operations are nested under `/works/{id}` and backed by the MariaDB `work_references` table (`status` ∈ `PENDING|RESOLVED|FAILED`, `citation_type` ∈ `POSITIVE|NEUTRAL|NEGATIVE|SELF` or `null`) joined to `works`/`publications`/`venues`/`authorships` for hydration. No Manticore is involved. The parent work lives in [./works.md](./works.md); envelope, pagination (default page size 10; an explicit `offset` is served as given and echoed in `meta.pagination_extras.offset`), error codes and rate limiting are in [../00-conventions.md](../00-conventions.md).
 
 An edge records "citing work cites cited work". It is resolved by a **direct work link** (`cited_work_id` set, status `RESOLVED`: the cited work exists locally) or carries only a **DOI** (`cited_work_id` null, status `PENDING`: the cited work is not yet in the corpus — the normal state, not an error; `FAILED`: resolution gave up).
 
 Shared behaviour:
 
-- All four endpoints are **public**. A non-existent work id returns **404** `NOT_FOUND` (message like `"Citations for work with ID … not found"`); invalid params return **400** `VALIDATION_ERROR` with the express-validator `errors[]`.
-- Failures are surfaced, never masked as empty or zeroed data. On the most cited works, `/metrics` over its budget keeps the total, returns `null` for what it could not compute and names it in `meta.degraded_blocks`; `/citations` reports an inexact total with `meta.pagination_total_exact: false`. Any other budget overrun returns **503** `REQUEST_TIMEOUT`, other failures **500**.
+- All five endpoints are **public**. A non-existent work id returns **404** `NOT_FOUND` (message like `"Citations for work with ID … not found"`); invalid params return **400** `VALIDATION_ERROR` with the express-validator `errors[]`.
+- Failures are surfaced, never masked as empty or zeroed data. On the most cited works, `/metrics` over its budget keeps the total, returns `null` for what it could not compute and names it in `meta.degraded_blocks`; `/related` does the same with its list; `/citations` reports an inexact total with `meta.pagination_total_exact: false`. Any other budget overrun returns **503** `REQUEST_TIMEOUT`, other failures **500**.
 - **Two citation totals can disagree.** `/works` and `/publications` surface the denormalized `works.citation_count` as `cited_by_count`; this domain counts `work_references` rows. Measured 2026-10-14 for `7539537`: `cited_by_count` 21,493 vs 44,750 resolved citing works here. Decide per screen which is authoritative.
 - Row DTO artifacts: every citation row carries both `citing_work_id` and `cited_work_id`, but only one is populated (`citing_work_id` on `/citations`, `cited_work_id` on `/references`); `citation.context` is always `null` (no context text is stored).
 
@@ -174,7 +174,7 @@ The two lists are **page-scoped** while `counts` covers the whole work: drive su
 
 ## `GET /works/{id}/metrics`
 
-Bibliometric summary for one work: citations received, references made, citation-type breakdown, temporal span and impact flags. No query params.
+Bibliometric summary for one work: citations received, references made, citation-type breakdown, citations by year and how recent they are. No query params.
 
 ### Example requests
 
@@ -183,7 +183,7 @@ GET /works/7539537/metrics       # highly cited
 GET /works/22519667/metrics      # zero citations
 ```
 
-### Example response (`/works/7539537/metrics`, measured 2026-10-14)
+### Example response (`/works/7539537/metrics`, measured 2026-12-19; series trimmed)
 
 ```json
 {
@@ -194,24 +194,29 @@ GET /works/22519667/metrics      # zero citations
     "type": "ARTICLE",
     "publication_year": 2006,
     "citation_metrics": {
-      "total_citations_received": 44750,
+      "total_citations_received": 44378,
       "total_references_made": 34,
-      "unique_citing_works": 44750,
-      "citations_per_year": 799.11,
-      "citation_types": { "positive": 0, "neutral": 43875, "negative": 0, "self": 0 }
+      "unique_citing_works": 44378,
+      "citations_per_year": 2218.9,
+      "citation_types": { "positive": 0, "neutral": 42641, "negative": 0, "self": 0 }
     },
-    "temporal_metrics": { "first_citation_year": 1970, "latest_citation_year": 2027, "citation_span_years": 58 },
-    "impact_indicators": { "highly_cited": true, "citation_velocity": "recent" }
+    "temporal_metrics": {
+      "first_citation_year": 2006,
+      "latest_citation_year": 2026,
+      "citation_span_years": 21,
+      "citations_by_year": [ { "year": 2006, "count": 3 }, { "year": 2007, "count": 8 }, { "year": 2026, "count": 8079 } ]
+    },
+    "impact_indicators": { "citation_velocity": "current" }
   },
   "meta": {
-    "query_time_ms": 426,
+    "query_time_ms": 85,
     "source": "bibliometric_analysis",
     "request": { "method": "GET", "path": "/works/7539537/metrics" }
   }
 }
 ```
 
-Zero-citation case (`22519667`): every citation count `0`, `citations_per_year: 0`, the three `temporal_metrics` `null`, `highly_cited: false`, `citation_velocity: "historical"`.
+Zero-citation case (`22519667`): every citation count `0`, `citations_per_year: 0`, `citations_by_year: []`, the other `temporal_metrics` `null`, `citation_velocity: "historical"`.
 
 ### Fields
 
@@ -222,15 +227,91 @@ Zero-citation case (`22519667`): every citation count `0`, `citations_per_year: 
 | `citation_metrics.total_citations_received` | integer | RESOLVED rows with `cited_work_id = id` (DOI-only matches are not counted, unlike `/citations`). |
 | `citation_metrics.total_references_made` | integer | All rows with `citing_work_id = id` (= `counts.total` on `/references`). |
 | `citation_metrics.unique_citing_works` | integer \| null | Distinct citing works among the resolved rows. `null`, like `citation_types`, `citations_per_year`, `citation_velocity` and the `temporal_metrics`, when `meta.degraded_blocks` is present: the work has too many citations to read within the budget, the total is still right, and a retry can be complete. |
-| `citation_metrics.citations_per_year` | number | `total_citations_received ÷ max(1, currentYear − first_citation_year)`, 2 dp; `0` without citations. |
+| `citation_metrics.citations_per_year` | number \| null | `unique_citing_works ÷ max(1, currentYear − publication_year)`, 2 dp: the rate since publication. `0` without citations, `null` when the work has no publication year. |
 | `citation_metrics.citation_types.{positive,neutral,negative,self}` | integer | Counts per `citation_type`; untyped edges are in none of them. |
-| `temporal_metrics.first_citation_year` / `latest_citation_year` | integer \| null | MIN/MAX over citing works of their earliest publication year within 1000..currentYear+1; `null` without citations. |
+| `temporal_metrics.citations_by_year[]` | array \| null | `{ year, count }`, ascending, only years with citations (fill the gaps in the client); `[]` without citations. Each citing work counts once, in the year of its earliest publication. Citing works without a year (1000..currentYear+1) or dated before `publication_year` are left out, so the sum can be below `unique_citing_works`. |
+| `temporal_metrics.first_citation_year` / `latest_citation_year` | integer \| null | First and last year of `citations_by_year`; `null` when it is empty. |
 | `temporal_metrics.citation_span_years` | integer \| null | `latest − first + 1`. |
-| `impact_indicators.highly_cited` | boolean | `total_citations_received > 100`. |
-| `impact_indicators.citation_velocity` | string | `current` (latest citation year = this year), `recent` (≥ this year − 2), else `historical` (also when there are no citations). |
+| `impact_indicators.citation_velocity` | string | `current` (latest citation year = this year or later), `recent` (≥ this year − 2), else `historical` (also when there are no citations). |
 | `meta.source` | string | `"bibliometric_analysis"`. |
 
-Citing-work years come from `publications.year` and contain dirty data (citing works dated before the cited work, future years such as 2027); treat the temporal fields as approximate.
+Citing-work years come from `publications.year`. Records dated before the cited work are left out of the series, but a wrong date after it cannot be told apart, and next year's date is valid (online first). A work without a publication year has no lower bound: its series keeps every dated citing work.
+
+`impact_indicators.highly_cited` was removed on 2026-12-19: it was only `total_citations_received > 100`, whatever the age or field of the work.
+
+---
+
+## `GET /works/{id}/related`
+
+Works a reader of this one is likely to want, drawn from the citation graph. A short ranking, not a listing: no pagination. Two rules are tried in order, and the first that finds **3 works or more** is used alone:
+
+1. **`co_citation`** — works cited together with this one by at least 2 of the same citing works, among its 500 newest citing works. The number in common is divided by the square root of the candidate's own citations, so that works cited everywhere do not head every list. The order is therefore not the order of `shared_count`.
+2. **`shared_references`** — works that cite at least 2 of the same works as this one, most in common first. References cited more than 500 times are ignored. It serves recent and uncited works.
+
+A work that cites itself (a data error) does not count as evidence in either rule.
+
+### Query parameters
+
+| param | type | default | bounds | effect |
+|---|---|---|---|---|
+| `limit` | integer | 10 | 1..20 | Works returned; out of range → 400. It cuts the list and never changes `basis`. |
+
+### Example requests
+
+```
+GET /works/2724973/related            # co_citation
+GET /works/24333048/related?limit=5   # uncited work: shared_references
+GET /works/7144245/related            # neither rule finds 3 works
+```
+
+### Example response (`/works/2724973/related?limit=1`, measured 2026-12-19)
+
+```json
+{
+  "status": "success",
+  "data": {
+    "work_id": 2724973,
+    "basis": "co_citation",
+    "related_works": [
+      {
+        "work_id": 2724970,
+        "title": "O dois e seu múltiplo",
+        "type": "ARTICLE",
+        "publication_year": 1996,
+        "venue_name": "Mana",
+        "venue_abbreviated_name": "Mana",
+        "doi": "10.1590/s0104-93131996000200002",
+        "authors": "Tânia Stolze Lima",
+        "authors_count": 1,
+        "open_access": true,
+        "shared_count": 91
+      }
+    ]
+  },
+  "meta": {
+    "query_time_ms": 17,
+    "source": "related_works",
+    "request": { "method": "GET", "path": "/works/2724973/related?limit=1" }
+  }
+}
+```
+
+### Fields
+
+| field (dot-path) | type | notes |
+|---|---|---|
+| `data.work_id` | integer | Path id. |
+| `data.basis` | string \| null | `co_citation` or `shared_references`; `null` when the list is empty or degraded. |
+| `data.related_works[]` | array \| null | Best match first. `[]` = neither rule found 3 works (about 60% of the corpus). `null` = not computed, see below. |
+| `.work_id` | integer | Link to `/works/{work_id}`. Never the work itself, never repeated. |
+| `.title` / `.type` / `.publication_year` / `.venue_name` / `.venue_abbreviated_name` / `.doi` / `.open_access` | mixed | From the related work's latest publication, as on `/citations`. |
+| `.authors` | string \| null | First 3 contributors, joined by `"; "`, as in the `citations` rows of `/works/{id}`. |
+| `.authors_count` | integer | Distinct contributors (persons), so a client can tell that `authors` is cut. |
+| `.shared_count` | integer | `co_citation`: citing works that cite both. `shared_references`: references in common. At least 2. |
+| `meta.source` | string | `"related_works"`. |
+| `meta.degraded_blocks` | string[] | `["related_works"]` when a rule exceeded its budget: `related_works` and `basis` are `null`, the response is not cached, and a retry can be complete. Do not show it as "no related works". |
+
+Typical latency is a few milliseconds; ~0.15 s for the most cited works (measured 2026-12-19, warm).
 
 ---
 

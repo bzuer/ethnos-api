@@ -654,9 +654,117 @@ describe('Bounded listings and degraded answers', () => {
     const result = await citationsService.getWorkMetrics(1);
     expect(result.data.citation_metrics.total_citations_received).toBe(30000);
     expect(result.data.citation_metrics.unique_citing_works).toBeNull();
-    expect(result.data.impact_indicators.highly_cited).toBe(true);
+    expect(result.data.citation_metrics.citations_per_year).toBeNull();
+    expect(result.data.temporal_metrics.citations_by_year).toBeNull();
     expect(result.meta.degraded_blocks).toContain('temporal_metrics');
     expect(writes).toEqual([]);
+  });
+
+  const fakeCitingYears = (publicationYear, years) => stubMethod(sequelize, 'query', async (sql) => {
+    if (sql.includes('incoming')) {
+      return years.map(([year, citingWorks, edges = citingWorks]) => ({
+        year, total: edges, unique_citing_works: citingWorks, positive: '0', neutral: String(edges), negative: '0', self: '0'
+      }));
+    }
+    if (sql.includes('FROM works WHERE')) return [{ id: 1, title: 'Cited' }];
+    return [{ type: 'BOOK', year: publicationYear, references_made: 2 }];
+  });
+
+  test('citations by year leave out undated citing works and those older than the work', async () => {
+    trackCache();
+    const currentYear = new Date().getFullYear();
+    const publicationYear = currentYear - 10;
+    fakeCitingYears(publicationYear, [[null, 3], [1970, 1], [publicationYear, 2, 4], [currentYear + 1, 14]]);
+    const { data } = await citationsService.getWorkMetrics(1);
+    expect(data.temporal_metrics).toEqual({
+      first_citation_year: publicationYear,
+      latest_citation_year: currentYear + 1,
+      citation_span_years: 12,
+      citations_by_year: [{ year: publicationYear, count: 2 }, { year: currentYear + 1, count: 14 }]
+    });
+    expect(data.citation_metrics.total_citations_received).toBe(22);
+    expect(data.citation_metrics.unique_citing_works).toBe(20);
+    expect(data.citation_metrics.citation_types.neutral).toBe(22);
+    expect(data.citation_metrics.citations_per_year).toBe(2);
+    expect(data.impact_indicators).toEqual({ citation_velocity: 'current' });
+  });
+
+  test('a work without a year keeps its citation series and has no yearly rate', async () => {
+    trackCache();
+    fakeCitingYears(null, [[1970, 1], [1980, 2]]);
+    const { data } = await citationsService.getWorkMetrics(1);
+    expect(data.temporal_metrics.citations_by_year).toEqual([{ year: 1970, count: 1 }, { year: 1980, count: 2 }]);
+    expect(data.citation_metrics.citations_per_year).toBeNull();
+    restoreStubs();
+
+    trackCache();
+    fakeCitingYears(2020, []);
+    const uncited = (await citationsService.getWorkMetrics(1)).data;
+    expect(uncited.temporal_metrics.citations_by_year).toEqual([]);
+    expect(uncited.temporal_metrics.first_citation_year).toBeNull();
+    expect(uncited.citation_metrics.citations_per_year).toBe(0);
+  });
+
+  const fakeRelated = ({ coCitation = [], sharedReferences = [], fail = null, unpublished = [] }) => {
+    const ranked = [];
+    stubMethod(sequelize, 'query', async (sql, { replacements }) => {
+      const basis = sql.includes('SQRT(') ? 'co_citation' : sql.includes(') refs') ? 'shared_references' : null;
+      if (basis) {
+        ranked.push(basis);
+        if (fail === basis) throw statementTimeout();
+        return (basis === 'co_citation' ? coCitation : sharedReferences).map((id) => ({ work_id: id, shared_count: 2 }));
+      }
+      if (sql.includes('SELECT id FROM works')) return [{ id: 1 }];
+      if (sql.includes('INNER JOIN persons')) return [{ work_id: replacements[0], person_id: 1, role: 'AUTHOR', position: 1, preferred_name: 'Ana' }];
+      return replacements.map((id) => ({
+        work_id: id, publication_id: unpublished.includes(id) ? null : id * 10, title: `Work ${id}`, work_type: 'ARTICLE',
+        year: 2001, doi: null, open_access: 1, venue_name: null, venue_abbrev: 'Abbr.', authors_count: '1'
+      }));
+    });
+    return ranked;
+  };
+
+  test('related works use the first rule that finds three works and cache one ranking for every limit', async () => {
+    const stored = new Map();
+    stubMethod(cacheService, 'get', async (key) => stored.get(key) || null);
+    stubMethod(cacheService, 'set', async (key, value) => { stored.set(key, value); return true; });
+    const ranked = fakeRelated({ coCitation: [9, 4, 7] });
+    const first = await citationsService.getRelatedWorks('1', 1);
+    expect(first.data.basis).toBe('co_citation');
+    expect(first.data.related_works).toEqual([{
+      work_id: 9, title: 'Work 9', type: 'ARTICLE', publication_year: 2001, venue_name: 'Abbr.', venue_abbreviated_name: 'Abbr.',
+      doi: null, authors: 'Ana', authors_count: 1, open_access: true, shared_count: 2
+    }]);
+    const all = await citationsService.getRelatedWorks('1');
+    expect(all.data.related_works.map((work) => work.work_id)).toEqual([9, 4, 7]);
+    expect(ranked).toEqual(['co_citation']);
+    expect(Array.from(stored.keys())).toEqual(['work:1:related:v1']);
+  });
+
+  test('related works fall back to shared references and never mix the rules', async () => {
+    trackCache();
+    const ranked = fakeRelated({ coCitation: [9, 4], sharedReferences: [8, 6, 5, 3], unpublished: [6] });
+    const { data } = await citationsService.getRelatedWorks(1);
+    expect(ranked).toEqual(['co_citation', 'shared_references']);
+    expect(data.basis).toBe('shared_references');
+    expect(data.related_works.map((work) => work.work_id)).toEqual([8, 5, 3]);
+    restoreStubs();
+
+    trackCache();
+    fakeRelated({ coCitation: [9, 4], sharedReferences: [8] });
+    expect(await citationsService.getRelatedWorks(1)).toEqual({ data: { work_id: 1, basis: null, related_works: [] } });
+  });
+
+  test('related works over budget are null, flagged and never cached', async () => {
+    for (const fail of ['co_citation', 'shared_references']) {
+      const writes = trackCache();
+      fakeRelated({ fail });
+      const result = await citationsService.getRelatedWorks(1);
+      expect(result.data).toEqual({ work_id: 1, basis: null, related_works: null });
+      expect(result.meta.degraded_blocks).toEqual(['related_works']);
+      expect(writes).toEqual([]);
+      restoreStubs();
+    }
   });
 
   test('a work whose citations failed is served flagged and not cached', async () => {
@@ -712,6 +820,30 @@ describe('Citations', () => {
     await invokeRouter({ router: citationsRouter, method: 'get', path: '/works/:id/citations', req, res });
     expect(res.statusCode).toBe(200);
     expect(Array.isArray(res.body.data.citing_works)).toBe(true);
+  });
+
+  test('GET /works/:id/related answers the ranking, 400 on a bad limit and 404 on an unknown work', async () => {
+    const limits = [];
+    stubMethod(citationsService, 'getRelatedWorks', async (id, limit) => {
+      limits.push(limit);
+      return id === '5' ? { data: { work_id: 5, basis: null, related_works: null }, meta: { degraded_blocks: ['related_works'] } } : null;
+    });
+    const request = async (id, query = {}) => {
+      const req = createMockReq({ method: 'GET', path: `/works/${id}/related`, params: { id }, query });
+      const res = withResponseFormatter(req, createMockRes());
+      await invokeRouter({ router: citationsRouter, method: 'get', path: '/works/:id/related', req, res });
+      return res;
+    };
+    const ok = await request('5', { limit: '3' });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.body.data.related_works).toBeNull();
+    expect(ok.body.meta.source).toBe('related_works');
+    expect(ok.body.meta.degraded_blocks).toEqual(['related_works']);
+    expect((await request('6')).statusCode).toBe(404);
+    expect(limits).toEqual([3, undefined]);
+    for (const limit of ['0', '21', 'x']) expect((await request('5', { limit })).statusCode).toBe(400);
+    expect((await request('x')).statusCode).toBe(400);
+    expect(limits).toHaveLength(2);
   });
 });
 

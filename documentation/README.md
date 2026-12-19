@@ -16,7 +16,7 @@ Two forms of documentation live here, plus the machine-readable OpenAPI spec:
 | Chapter | Endpoints |
 |---|---|
 | [works](./domains/works.md) | `/works`, `/works/showcase`, `/works/{id}`, `/works/{id}/bibliographies` |
-| [citations](./domains/citations.md) | `/works/{id}/citations`, `/references`, `/metrics`, `/network` |
+| [citations](./domains/citations.md) | `/works/{id}/citations`, `/references`, `/metrics`, `/related`, `/network` |
 | [publications](./domains/publications.md) | `/publications`, `/publications/{id}`, DOI resolver `/{doi}` |
 | [persons](./domains/persons.md) | `/persons`, `/persons/{id}`, `/persons/{id}/works`, `/persons/{id}/signatures` |
 | [collaborations](./domains/collaborations.md) | `/collaborations/top`, `/persons/{id}/collaborators`, `/persons/{id}/network` |
@@ -33,7 +33,7 @@ Two forms of documentation live here, plus the machine-readable OpenAPI spec:
 | [security](./domains/security.md) | `/security/stats`, `/headers`, `/audit`, `POST /security/unblock/{ip}` (auth) |
 | [system](./domains/system.md) | `GET /`, `/health/liveness`, `/health/readiness`, `/health/metrics` |
 
-**78 operations** across 78 paths. All examples were captured against the live API and validated field-for-field against the OpenAPI spec.
+**79 operations** across 79 paths. All examples were captured against the live API and validated field-for-field against the OpenAPI spec.
 
 ## Where the API listens
 

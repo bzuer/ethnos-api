@@ -34,6 +34,13 @@ const validateCitationType = [
     .withMessage('Type must be one of: all, POSITIVE, NEUTRAL, NEGATIVE, SELF')
 ];
 
+const validateRelatedLimit = [
+  query('limit')
+    .optional({ values: 'falsy' })
+    .isInt({ min: 1, max: 20 })
+    .withMessage('Limit must be between 1 and 20')
+];
+
 const validateNetworkDepth = [
   query('depth')
     .optional({ values: 'falsy' })
@@ -174,8 +181,9 @@ router.get('/works/:id/references', [...validateWorkId, ...validatePagination], 
  *       Citation/reference counts, citation-type breakdown, temporal span and impact indicators for a
  *       work. `total_citations_received` counts RESOLVED `work_references` rows by `cited_work_id` and can
  *       differ from the denormalized `works.citation_count` surfaced as `cited_by_count` on `/works`.
- *       `temporal_metrics` use citing-work years within 1000..current year + 1. When a heavily cited work
- *       exceeds the budget, the total is kept, the other citation statistics are null and
+ *       `temporal_metrics` date each citing work by its earliest publication and leave out those without
+ *       a year or dated before this work; `citations_by_year` is the resulting series. When a heavily cited
+ *       work exceeds the budget, the total is kept, the other citation statistics are null and
  *       `meta.degraded_blocks` names them; that response is not cached.
  *     parameters:
  *       - name: id
@@ -211,6 +219,63 @@ router.get('/works/:id/references', [...validateWorkId, ...validatePagination], 
  *         $ref: '#/components/responses/RequestTimeout'
  */
 router.get('/works/:id/metrics', validateWorkId, citationsController.getWorkMetrics);
+
+/**
+ * @swagger
+ * /works/{id}/related:
+ *   get:
+ *     summary: Get works related to this work
+ *     tags: [Citations]
+ *     description: >-
+ *       A short ranking drawn from the citation graph under one of two rules, named in `basis`.
+ *       `co_citation`: works cited together with this one by at least 2 of its 500 newest citing works,
+ *       weighted against works that are cited everywhere. `shared_references`: works that cite at least 2 of
+ *       the same works, ignoring references cited more than 500 times. The second rule runs only when the
+ *       first finds fewer than 3 works; the two are never mixed, and `basis` is null with an empty list when
+ *       neither finds 3. There is no pagination. Over the statement budget `related_works` is null,
+ *       `meta.degraded_blocks` names it and the response is not cached.
+ *     parameters:
+ *       - name: id
+ *         in: path
+ *         required: true
+ *         description: Work ID
+ *         schema:
+ *           type: integer
+ *           example: 2724973
+ *       - name: limit
+ *         in: query
+ *         description: Maximum works to return (400 outside 1-20). It never changes `basis`.
+ *         schema:
+ *           type: integer
+ *           minimum: 1
+ *           maximum: 20
+ *           default: 10
+ *     responses:
+ *       200:
+ *         description: Related works retrieved successfully, best match first.
+ *         content:
+ *           application/json:
+ *             schema:
+ *               allOf:
+ *                 - $ref: '#/components/schemas/SuccessEnvelope'
+ *                 - type: object
+ *                   properties:
+ *                     data:
+ *                       $ref: '#/components/schemas/RelatedWorks'
+ *                     meta:
+ *                       type: object
+ *       400:
+ *         $ref: '#/components/responses/BadRequest'
+ *       404:
+ *         $ref: '#/components/responses/NotFound'
+ *       429:
+ *         $ref: '#/components/responses/RateLimitExceeded'
+ *       500:
+ *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/RequestTimeout'
+ */
+router.get('/works/:id/related', [...validateWorkId, ...validateRelatedLimit], citationsController.getRelatedWorks);
 
 /**
  * @swagger

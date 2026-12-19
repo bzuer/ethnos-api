@@ -4,7 +4,9 @@ const { logger } = require('../middleware/errorHandler');
 const { createPagination } = require('../utils/pagination');
 const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
 const { fetchCitingRows, countCitingWorks } = require('../utils/citations');
-const { formatCitationWork } = require('../dto/citations.dto');
+const { hydrateAuthorsForWorks } = require('../utils/hydration');
+const { contributorNames } = require('../dto/helpers');
+const { formatCitationWork, formatRelatedWork } = require('../dto/citations.dto');
 
 const fetchWorkSummaryByIds = async (workIds) => {
   if (!workIds || workIds.length === 0) return {};
@@ -13,9 +15,11 @@ const fetchWorkSummaryByIds = async (workIds) => {
     withTimeout(`SELECT
        w.id AS work_id,
        w.title,
+       p.id AS publication_id,
        p.type AS work_type,
        p.year,
        p.doi,
+       p.open_access,
        v.name AS venue_name,
        v.abbreviated_name AS venue_abbrev,
        (SELECT COUNT(DISTINCT a.person_id) FROM authorships a WHERE a.work_id = w.id) AS authors_count
@@ -27,12 +31,14 @@ const fetchWorkSummaryByIds = async (workIds) => {
   );
   return rows.reduce((acc, row) => {
     acc[row.work_id] = {
+      publication_id: row.publication_id || null,
       title: row.title || null,
       year: row.year || null,
       work_type: row.work_type || null,
       venue_name: row.venue_name || null,
       venue_abbrev: row.venue_abbrev || null,
       doi: row.doi || null,
+      open_access: row.open_access,
       authors_count: parseInt(row.authors_count, 10) || 0
     };
     return acc;
@@ -41,6 +47,62 @@ const fetchWorkSummaryByIds = async (workIds) => {
 
 const CITATION_STATS_BUDGET_MS = 3500;
 const CITATION_TYPES = ['POSITIVE', 'NEUTRAL', 'NEGATIVE', 'SELF'];
+
+const RELATED_WORKS_DEFAULT = 10;
+const RELATED_WORKS_MAX = 20;
+const RELATED_WORKS_MIN = 3;
+const RELATED_WORKS_RULES = [
+  {
+    basis: 'co_citation',
+    budgetMs: 2000,
+    sql: `
+      SELECT pairs.work_id, pairs.shared_count
+      FROM (
+        SELECT r.cited_work_id AS work_id, COUNT(DISTINCT r.citing_work_id) AS shared_count
+        FROM (
+          SELECT DISTINCT wr.citing_work_id
+          FROM work_references wr
+          WHERE wr.cited_work_id = :workId AND wr.citing_work_id <> :workId
+          ORDER BY wr.citing_work_id DESC
+          LIMIT 500
+        ) citing
+        INNER JOIN work_references r ON r.citing_work_id = citing.citing_work_id
+        WHERE r.cited_work_id IS NOT NULL
+          AND r.cited_work_id NOT IN (:workId, r.citing_work_id)
+        GROUP BY r.cited_work_id
+        HAVING shared_count >= 2
+        ORDER BY shared_count DESC, work_id DESC
+        LIMIT 100
+      ) pairs
+      ORDER BY
+        pairs.shared_count / SQRT((SELECT COUNT(*) FROM work_references t WHERE t.cited_work_id = pairs.work_id)) DESC,
+        pairs.work_id DESC
+      LIMIT ${RELATED_WORKS_MAX}
+    `
+  },
+  {
+    basis: 'shared_references',
+    budgetMs: 1500,
+    sql: `
+      SELECT r.citing_work_id AS work_id, COUNT(DISTINCT r.cited_work_id) AS shared_count
+      FROM (
+        SELECT own.cited_work_id
+        FROM (
+          SELECT DISTINCT wr.cited_work_id
+          FROM work_references wr
+          WHERE wr.citing_work_id = :workId AND wr.cited_work_id <> :workId
+        ) own
+        WHERE (SELECT COUNT(*) FROM work_references t WHERE t.cited_work_id = own.cited_work_id) <= 500
+      ) refs
+      INNER JOIN work_references r ON r.cited_work_id = refs.cited_work_id
+      WHERE r.citing_work_id NOT IN (:workId, r.cited_work_id)
+      GROUP BY r.citing_work_id
+      HAVING shared_count >= 2
+      ORDER BY shared_count DESC, work_id DESC
+      LIMIT ${RELATED_WORKS_MAX}
+    `
+  }
+];
 
 class CitationsService {
   async getWorkCitations(workId, filters = {}) {
@@ -224,7 +286,7 @@ class CitationsService {
   }
 
   async getWorkMetrics(workId) {
-    const cacheKey = `metrics:work:v2:${workId}`;
+    const cacheKey = `metrics:work:v3:${workId}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -255,10 +317,15 @@ class CitationsService {
 
       const currentYear = new Date().getFullYear();
       const { total, degraded } = incoming;
-      const firstYear = incoming.first_year;
-      const latestYear = incoming.latest_year;
-      const yearsCited = work.year && firstYear ? Math.max(1, currentYear - firstYear) : 1;
-      const velocity = latestYear === currentYear
+      const citationsByYear = degraded
+        ? null
+        : incoming.by_year.filter(({ year }) => !work.year || year >= work.year);
+      const firstYear = citationsByYear?.[0]?.year ?? null;
+      const latestYear = citationsByYear?.at(-1)?.year ?? null;
+      const citationsPerYear = degraded || !work.year
+        ? null
+        : parseFloat((incoming.unique_citing_works / Math.max(1, currentYear - work.year)).toFixed(2));
+      const velocity = latestYear >= currentYear
         ? 'current'
         : latestYear >= currentYear - 2 ? 'recent' : 'historical';
 
@@ -271,16 +338,16 @@ class CitationsService {
           total_citations_received: total,
           total_references_made: parseInt(work.references_made, 10) || 0,
           unique_citing_works: incoming.unique_citing_works,
-          citations_per_year: degraded ? null : parseFloat((total / yearsCited).toFixed(2)),
+          citations_per_year: citationsPerYear,
           citation_types: incoming.citation_types
         },
         temporal_metrics: {
           first_citation_year: firstYear,
           latest_citation_year: latestYear,
-          citation_span_years: firstYear && latestYear ? latestYear - firstYear + 1 : null
+          citation_span_years: firstYear && latestYear ? latestYear - firstYear + 1 : null,
+          citations_by_year: citationsByYear
         },
         impact_indicators: {
-          highly_cited: total > 100,
           citation_velocity: degraded ? null : velocity
         }
       };
@@ -301,16 +368,15 @@ class CitationsService {
 
   async _loadIncomingCitationStats(workId) {
     try {
-      const [row] = await sequelize.query(withTimeout(`
+      const rows = await sequelize.query(withTimeout(`
         SELECT
+          incoming.citing_year AS year,
           COUNT(*) AS total,
           COUNT(DISTINCT incoming.citing_work_id) AS unique_citing_works,
           COALESCE(SUM(incoming.citation_type = 'POSITIVE'), 0) AS positive,
           COALESCE(SUM(incoming.citation_type = 'NEUTRAL'), 0) AS neutral,
           COALESCE(SUM(incoming.citation_type = 'NEGATIVE'), 0) AS negative,
-          COALESCE(SUM(incoming.citation_type = 'SELF'), 0) AS self,
-          MIN(incoming.citing_year) AS first_year,
-          MAX(incoming.citing_year) AS latest_year
+          COALESCE(SUM(incoming.citation_type = 'SELF'), 0) AS self
         FROM (
           SELECT wr.citing_work_id, wr.citation_type, MIN(p.year) AS citing_year
           FROM work_references wr
@@ -320,19 +386,23 @@ class CitationsService {
             AND wr.status = 'RESOLVED'
           GROUP BY wr.id
         ) incoming
+        GROUP BY incoming.citing_year
+        ORDER BY incoming.citing_year
       `, CITATION_STATS_BUDGET_MS), { replacements: { workId }, type: sequelize.QueryTypes.SELECT });
       const toCount = (value) => parseInt(value, 10) || 0;
+      const sum = (column) => rows.reduce((acc, row) => acc + toCount(row[column]), 0);
       return {
-        total: toCount(row.total),
-        unique_citing_works: toCount(row.unique_citing_works),
+        total: sum('total'),
+        unique_citing_works: sum('unique_citing_works'),
         citation_types: {
-          positive: toCount(row.positive),
-          neutral: toCount(row.neutral),
-          negative: toCount(row.negative),
-          self: toCount(row.self)
+          positive: sum('positive'),
+          neutral: sum('neutral'),
+          negative: sum('negative'),
+          self: sum('self')
         },
-        first_year: row.first_year,
-        latest_year: row.latest_year,
+        by_year: rows
+          .filter((row) => row.year !== null)
+          .map((row) => ({ year: toCount(row.year), count: toCount(row.unique_citing_works) })),
         degraded: false
       };
     } catch (error) {
@@ -346,11 +416,76 @@ class CitationsService {
         total: parseInt(row?.total, 10) || 0,
         unique_citing_works: null,
         citation_types: null,
-        first_year: null,
-        latest_year: null,
+        by_year: null,
         degraded: true
       };
     }
+  }
+
+  async getRelatedWorks(workId, limit = RELATED_WORKS_DEFAULT) {
+    const id = parseInt(workId, 10);
+    const cacheKey = `work:${id}:related:v1`;
+    const serve = (ranking) => ({
+      data: { ...ranking, related_works: ranking.related_works.slice(0, limit) }
+    });
+
+    try {
+      const cached = await cacheService.get(cacheKey);
+      if (cached) {
+        logger.info(`Related works for work ${id} retrieved from cache`);
+        return serve(cached);
+      }
+
+      const [workExists] = await sequelize.query(
+        'SELECT id FROM works WHERE id = ? LIMIT 1',
+        { replacements: [id], type: sequelize.QueryTypes.SELECT }
+      );
+      if (!workExists) return null;
+
+      const { basis, rows } = await this._rankRelatedWorks(id);
+      const relatedIds = rows.map((row) => row.work_id);
+      const [summaryMap, authorsMap] = await Promise.all([
+        fetchWorkSummaryByIds(relatedIds),
+        hydrateAuthorsForWorks(relatedIds, 3)
+      ]);
+      const ranking = {
+        work_id: id,
+        basis,
+        related_works: rows
+          .filter((row) => summaryMap[row.work_id]?.publication_id)
+          .map((row) => formatRelatedWork({
+            ...summaryMap[row.work_id],
+            ...row,
+            authors: contributorNames(authorsMap.get(row.work_id)).join('; ')
+          }))
+      };
+
+      await cacheService.set(cacheKey, ranking, 'relationships');
+      logger.info(`Related works for work ${id} cached: ${ranking.related_works.length} works`);
+
+      return serve(ranking);
+    } catch (error) {
+      if (isStatementTimeout(error)) {
+        logger.warn('Related works exceeded the budget', { work_id: id });
+        return {
+          data: { work_id: id, basis: null, related_works: null },
+          meta: { degraded_blocks: ['related_works'] }
+        };
+      }
+      logger.error(`Error fetching related works for work ${id}`, { error: error.message });
+      throw error;
+    }
+  }
+
+  async _rankRelatedWorks(workId) {
+    for (const { basis, budgetMs, sql } of RELATED_WORKS_RULES) {
+      const rows = await sequelize.query(
+        withTimeout(sql, budgetMs),
+        { replacements: { workId }, type: sequelize.QueryTypes.SELECT }
+      );
+      if (rows.length >= RELATED_WORKS_MIN) return { basis, rows };
+    }
+    return { basis: null, rows: [] };
   }
 
   async getCitationNetwork(workId, depth = 1) {

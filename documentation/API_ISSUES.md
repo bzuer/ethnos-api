@@ -8,7 +8,7 @@ Estado da auditoria: 92 endpoints `ok`, 9 `ok_empty` (válidos, dados ausentes p
 
 Legenda: 🟢 corrigido+validado · 📋 operador (fora do alcance da API).
 
-Revisão integral de 2026-10-14 (código, scripts e documentação): ver **Bloco H**. Ela substitui as soluções de P2 (fonte do `/search/popular`) e P4 (fast path de `has_files`). Tolerância a erros de digitação na busca (2026-10-18): ver **Bloco I** (P46, 2026-11-01: revisão que falha não é mais cacheada). Raiz sem totais em produção e `/venues` contando publicações como obras (2026-12-17): ver **Bloco J**, que também traz os 503 de instituições e citações (P51–P53, 2026-12-18).
+Revisão integral de 2026-10-14 (código, scripts e documentação): ver **Bloco H**. Ela substitui as soluções de P2 (fonte do `/search/popular`) e P4 (fast path de `has_files`). Tolerância a erros de digitação na busca (2026-10-18): ver **Bloco I** (P46, 2026-11-01: revisão que falha não é mais cacheada). Raiz sem totais em produção e `/venues` contando publicações como obras (2026-12-17): ver **Bloco J**, que também traz os 503 de instituições e citações (P51–P53, 2026-12-18) e as métricas de citação por ano (P54, 2026-12-19).
 
 Arquivos alterados nesta fase: `src/services/{metrics,autocomplete,subjects,publications,collaborations,instructors}.service.js`, `src/controllers/{metrics,persons,works}.controller.js`, `src/dto/{course,dashboard}.dto.js`, `src/routes/{dashboard,persons}.js`, `src/services/citations.service.js`, `src/app.js`, `database/required_objects.sql`.
 
@@ -390,6 +390,13 @@ Validação comum a todo o bloco: instância temporária em `PORT=1210` com o c�
 - **Problema:** cada execução dos testes (e cada deploy) gravava cerca de 20 erros simulados nos logs do serviço; os totais estimados de `/works` e `/publications` eram constantes no código e já estavam 108 mil acima do real; o alerta de memória disparava com 100 MB de heap, nível normal do processo.
 - **Solução:** testes não gravam em arquivo e ficam silenciosos (`TEST_LOG_LEVEL=info` mostra as mensagens); as estimativas usam os totais apurados de hora em hora; limites de memória em 512/1024 MB, o padrão do código.
 - **Validação:** 129 testes unitários e 66 de smoke, sem nenhum aviso na saída.
+
+### P54 · 🟢 `/works/{id}/metrics` datava as citações pelo registro mais errado (2026-12-19)
+- **Problema:** a obra 2724973, de 1996, respondia `first_citation_year: 1970`, `citation_span_years: 57` e `citations_per_year: 7.05` (cerca de 13 desde a publicação). A 7539537 respondia `citation_velocity: "recent"` quando havia citação datada do ano seguinte. `highly_cited` era só `total_citations_received > 100`, sem considerar idade nem área.
+- **Causa raiz:** o primeiro ano era o mínimo entre as obras citantes, de modo que um único registro mal datado o definia, e a taxa dividia pelos anos desde essa primeira citação, não desde a publicação. `current` exigia que o último ano fosse igual ao corrente.
+- **Solução** (`src/services/citations.service.js`): a mesma consulta passa a agrupar por ano e alimenta `temporal_metrics.citations_by_year`; primeiro ano, último ano e intervalo saem dessa série, que exclui obras citantes sem ano ou anteriores à obra citada. A taxa divide as obras citantes pelos anos desde a publicação (`null` se a obra não tem ano). `current` inclui o ano seguinte; `highly_cited` foi removido. Chave `metrics:work:v3`.
+- **Validação:** 2724973 começa em 1996 (13,17 por ano); 7539537 começa em 2006 e soma 44 373 obras citantes em 21 anos, com o mesmo custo de antes (~75 ms). Em 2 500 obras sorteadas, nenhuma série fora de ordem, anterior à publicação ou maior que o total.
+- **Acréscimo do mesmo pedido:** `GET /works/{id}/related` (obras relacionadas por cocitação ou por referências em comum), descrito em [`domains/citations.md`](./domains/citations.md).
 
 ---
 

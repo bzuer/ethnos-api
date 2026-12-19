@@ -1854,7 +1854,7 @@ module.exports = {
           "citations_per_year": {
             "type": "number",
             "format": "float",
-            "description": "total_citations_received / max(1, currentYear - first_citation_year), 2 decimals. Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
+            "description": "unique_citing_works / max(1, currentYear - publication_year), 2 decimals; null when the work has no publication year. Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
             "nullable": true
           },
           "citation_types": {
@@ -1880,32 +1880,47 @@ module.exports = {
       },
       "temporal_metrics": {
         "type": "object",
-        "description": "Citation year span. Years are clamped to a valid range (1000..current year+1); null when there are no citations.",
+        "description": "When the work was cited. Each citing work counts in the year of its earliest publication; those without a year (1000..current year+1) or dated before publication_year are left out.",
         "properties": {
           "first_citation_year": {
             "type": "integer",
             "nullable": true,
-            "description": "Earliest publication year across citing works (clamped)."
+            "description": "First year of citations_by_year; null when the series is empty."
           },
           "latest_citation_year": {
             "type": "integer",
             "nullable": true,
-            "description": "Latest publication year across citing works (clamped)."
+            "description": "Last year of citations_by_year; null when the series is empty."
           },
           "citation_span_years": {
             "type": "integer",
             "nullable": true,
             "description": "latest - first + 1; null when either bound is null."
+          },
+          "citations_by_year": {
+            "type": "array",
+            "nullable": true,
+            "description": "Citing works per year, ascending, only years with citations; [] when there are none. Its sum can be below unique_citing_works (works left out of the series). Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "year": {
+                  "type": "integer",
+                  "example": 1996
+                },
+                "count": {
+                  "type": "integer",
+                  "description": "Distinct citing works dated that year.",
+                  "example": 1
+                }
+              }
+            }
           }
         }
       },
       "impact_indicators": {
         "type": "object",
         "properties": {
-          "highly_cited": {
-            "type": "boolean",
-            "description": "True when total_citations_received > 100."
-          },
           "citation_velocity": {
             "type": "string",
             "enum": [
@@ -1913,10 +1928,106 @@ module.exports = {
               "recent",
               "historical"
             ],
-            "description": "current = latest citation is this year; recent = within the last 2 years; historical = older. Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
+            "description": "current = latest citation is this year or later; recent = within the last 2 years; historical = older or no citations. Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
             "nullable": true
           }
         }
+      }
+    }
+  },
+  "RelatedWorks": {
+    "type": "object",
+    "description": "Works related to a work through the citation graph (/works/{id}/related data).",
+    "properties": {
+      "work_id": {
+        "type": "integer",
+        "description": "Echoes the path id."
+      },
+      "basis": {
+        "type": "string",
+        "nullable": true,
+        "enum": [
+          "co_citation",
+          "shared_references"
+        ],
+        "description": "Rule that produced the list: co_citation = cited together with this work; shared_references = cites the same works. Null when the list is empty or degraded."
+      },
+      "related_works": {
+        "type": "array",
+        "nullable": true,
+        "description": "Best match first; empty when neither rule finds 3 works. Null when meta.degraded_blocks names related_works (statement budget exceeded; not cached, a retry can be complete).",
+        "items": {
+          "$ref": "#/components/schemas/RelatedWorkRow"
+        }
+      }
+    }
+  },
+  "RelatedWorkRow": {
+    "type": "object",
+    "description": "One related work (one entry of /works/{id}/related data.related_works).",
+    "properties": {
+      "work_id": {
+        "type": "integer"
+      },
+      "title": {
+        "type": "string",
+        "nullable": true
+      },
+      "type": {
+        "type": "string",
+        "nullable": true,
+        "enum": [
+          "ARTICLE",
+          "BOOK",
+          "CHAPTER",
+          "THESIS",
+          "CONFERENCE",
+          "CONFERENCE_PAPER",
+          "REPORT",
+          "DATASET",
+          "PREPRINT",
+          "REVIEW",
+          "EDITORIAL",
+          "OTHER"
+        ],
+        "description": "Type of the work's latest publication."
+      },
+      "publication_year": {
+        "type": "integer",
+        "nullable": true,
+        "description": "Year of that publication."
+      },
+      "venue_name": {
+        "type": "string",
+        "nullable": true,
+        "description": "Venue name (falls back to the abbreviated name when the full name is null)."
+      },
+      "venue_abbreviated_name": {
+        "type": "string",
+        "nullable": true
+      },
+      "doi": {
+        "type": "string",
+        "nullable": true,
+        "description": "DOI of that publication."
+      },
+      "authors": {
+        "type": "string",
+        "nullable": true,
+        "description": "Names of the first 3 contributors, joined by \"; \"."
+      },
+      "authors_count": {
+        "type": "integer",
+        "description": "Distinct contributors (persons) of the work."
+      },
+      "open_access": {
+        "type": "boolean",
+        "nullable": true
+      },
+      "shared_count": {
+        "type": "integer",
+        "minimum": 2,
+        "description": "co_citation: citing works that cite both, among the 500 newest citing works. shared_references: references in common, leaving out those cited more than 500 times."
       }
     }
   },

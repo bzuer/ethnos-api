@@ -155,6 +155,51 @@ class CitationsController {
   }
 
   
+  async getRelatedWorks(req, res) {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) {
+        logger.warn('Related works validation failed:', errors.array());
+        return res.fail('Validation failed', {
+          statusCode: 400,
+          code: ERROR_CODES.VALIDATION,
+          errors: errors.array()
+        });
+      }
+
+      const workId = req.params.id;
+      const limit = parseInt(req.query.limit, 10) || undefined;
+
+      const startTime = Date.now();
+      const result = await citationsService.getRelatedWorks(workId, limit);
+      const queryTime = Date.now() - startTime;
+
+      if (!result) {
+        logger.warn(`Related works not found for work ${workId}`);
+        return res.fail(`Related works for work with ID ${workId} not found`, {
+          statusCode: 404,
+          code: ERROR_CODES.NOT_FOUND
+        });
+      }
+
+      logger.info(`Work ${workId} related works retrieved: ${result.data.related_works?.length ?? 0} in ${queryTime}ms`);
+
+      const meta = {
+        query_time_ms: queryTime,
+        source: 'related_works',
+        ...result.meta
+      };
+
+      return res.success(result.data, {
+        meta
+      });
+    } catch (error) {
+      logger.error('Error in related works controller:', error);
+      return res.error(error);
+    }
+  }
+
+
   async getCitationNetwork(req, res) {
     try {
       const errors = validationResult(req);
