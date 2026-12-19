@@ -444,6 +444,7 @@ CREATE TABLE `publications` (
   KEY `idx_citation` (`citation_count`),
   KEY `idx_reference` (`reference_count`),
   KEY `idx_pub_reviewed_id` (`reviewed_id`),
+  KEY `idx_publications_work_type` (`work_id`,`type`),
   CONSTRAINT `fk_pub_reviewed` FOREIGN KEY (`reviewed_id`) REFERENCES `works` (`id`) ON DELETE SET NULL,
   CONSTRAINT `publications_ibfk_1` FOREIGN KEY (`work_id`) REFERENCES `works` (`id`) ON DELETE CASCADE,
   CONSTRAINT `publications_ibfk_2` FOREIGN KEY (`venue_id`) REFERENCES `venues` (`id`) ON DELETE SET NULL,
@@ -764,7 +765,7 @@ CREATE TABLE `work_references` (
   UNIQUE KEY `uq_reference` (`citing_work_id`,`cited_doi`),
   KEY `idx_cited_doi` (`cited_doi`),
   KEY `idx_status` (`status`),
-  KEY `fk_ref_cited_work` (`cited_work_id`),
+  KEY `idx_ref_cited_cover` (`cited_work_id`,`citing_work_id`,`status`,`citation_type`),
   CONSTRAINT `fk_ref_cited_work` FOREIGN KEY (`cited_work_id`) REFERENCES `works` (`id`) ON DELETE SET NULL,
   CONSTRAINT `fk_ref_citing_work` FOREIGN KEY (`citing_work_id`) REFERENCES `works` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB AUTO_INCREMENT=177851800 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;

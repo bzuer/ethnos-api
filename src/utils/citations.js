@@ -40,7 +40,25 @@ const buildIncomingTarget = ({ workId, dois = [], citationType = null }) => {
   }
   const typeSql = citationType ? ' AND wr.citation_type = ?' : '';
   const typeParams = citationType ? [citationType] : [];
+  const doiPlaceholders = doiCandidates.map(() => '?').join(',');
+  const citingBranches = [[
+    `SELECT wr.citing_work_id FROM work_references wr WHERE wr.cited_work_id = ?${typeSql}`,
+    [workId, ...typeParams]
+  ]];
+  if (doiCandidates.length) {
+    citingBranches.push([`
+      SELECT wr.citing_work_id
+      FROM (
+        SELECT d.id FROM work_references d WHERE d.cited_doi IN (${doiPlaceholders})
+        EXCEPT
+        SELECT l.id FROM work_references l WHERE l.cited_work_id = ?
+      ) unlinked
+      INNER JOIN work_references wr ON wr.id = unlinked.id${typeSql}
+    `, [...doiCandidates, workId, ...typeParams]]);
+  }
   return {
+    citingSql: citingBranches.map(([sql]) => sql).join(' UNION '),
+    citingParams: citingBranches.flatMap(([, params]) => params),
     idsSql: conditions
       .map(([sql]) => `SELECT wr.id FROM work_references wr WHERE ${sql}${typeSql}`)
       .join(' UNION '),
@@ -97,13 +115,11 @@ const fetchCitingRows = async ({ limit = 100, offset = 0, ...request }) => {
 };
 
 const countCitingWorks = async (request) => {
-  const { idsSql, idsParams } = buildIncomingTarget(request);
+  const { citingSql, citingParams, idsSql, idsParams } = buildIncomingTarget(request);
   try {
     const [row] = await sequelize.query(withTimeout(`
-      SELECT COUNT(DISTINCT wr.citing_work_id) AS total
-      FROM (${idsSql}) refs
-      INNER JOIN work_references wr ON wr.id = refs.id
-    `, COUNT_BUDGET_MS), { replacements: idsParams, type: sequelize.QueryTypes.SELECT });
+      SELECT COUNT(*) AS total FROM (${citingSql}) citing
+    `, COUNT_BUDGET_MS), { replacements: citingParams, type: sequelize.QueryTypes.SELECT });
     return { total: parseInt(row?.total, 10) || 0, exact: true };
   } catch (error) {
     if (!isStatementTimeout(error)) throw error;

@@ -18,6 +18,14 @@
 --
 -- Statements are idempotent. Empty a section once the operator confirms it is
 -- applied.
+--
+-- Before any ALTER TABLE: stop the pipeline (execute.sh) and check that no
+-- transaction is open:
+--   SELECT trx_mysql_thread_id, trx_started FROM information_schema.INNODB_TRX;
+-- An ALTER that waits for a metadata lock blocks every new query on the table,
+-- so the API answers 503 until it gets the lock; lock_wait_timeout allows 24 h.
+-- Write it as ALTER TABLE <name> WAIT 10 ... so it gives up instead (seen
+-- 2026-12-18: 33 minutes behind an idle pipeline read transaction).
 -- =============================================================================
 
 -- -----------------------------------------------------------------------------
@@ -42,26 +50,6 @@
 --   CREATE USER 'ethnos_api_ro'@'localhost' IDENTIFIED BY '<secret>';
 --   GRANT SELECT ON data.* TO 'ethnos_api_ro'@'localhost';
 
--- -----------------------------------------------------------------------------
--- PENDING (2026-12-18): covering indexes for two reads that stay row-bound.
--- RECOMMENDED. The API works without them and degrades with a flag when the
--- cache is cold. Measured on production: one uncached row read costs ~0.5 ms.
---   * work_references: /works/{id}/metrics and the exact total of
---     /works/{id}/citations read every reference row of the cited work (21,493+
---     rows for 7539537, 4.5 s and a 503 on 2026-12-18). With the index below both
---     are index-only. It also serves the foreign key, so it replaces
---     fk_ref_cited_work. The table has ~94M rows: build it off-peak.
---   * publications: the `type` filter of /institutions/{id}/works and
---     production_summary.by_work_type read the publication row of every
---     affiliated work (up to 27,000) only to learn its type.
--- -----------------------------------------------------------------------------
-
-ALTER TABLE work_references
-  ADD INDEX IF NOT EXISTS idx_ref_cited_cover (cited_work_id, citing_work_id, status, citation_type);
-ALTER TABLE work_references DROP INDEX IF EXISTS fk_ref_cited_work;
-ALTER TABLE publications
-  ADD INDEX IF NOT EXISTS idx_publications_work_type (work_id, type);
-
 -- Audit result of 2026-10-14, for the next reader: no endpoint needed a new index.
 -- Every slow path found in the 2026-10-14 review (venue detail 4.9 s, works and
 -- publications filter+sort 503s, collaboration rankings, signature search,
@@ -71,6 +59,10 @@ ALTER TABLE publications
 -- listing, so it is not requested.
 
 -- Previously applied (recorded in backups/data.schema.<date>.sql):
+--   * Covering indexes, applied 2026-12-18: work_references.idx_ref_cited_cover
+--     (cited_work_id, citing_work_id, status, citation_type), which replaced
+--     fk_ref_cited_work, and publications.idx_publications_work_type
+--     (work_id, type).
 --   * Venue counters, applied and run 2026-12-18: sp_update_all_venue_stats now
 --     aggregates per (venue_id, work_id) through sp_stage_venue_works and resets
 --     venues without publications (LEFT JOIN + COALESCE);

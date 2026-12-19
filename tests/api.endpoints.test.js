@@ -637,7 +637,7 @@ describe('Bounded listings and degraded answers', () => {
 
   test('a citing-works count over budget reports the indexed total as inexact', async () => {
     stubMethod(sequelize, 'query', async (sql) => {
-      if (sql.includes('COUNT(DISTINCT')) throw statementTimeout();
+      if (sql.includes(') citing')) throw statementTimeout();
       return [{ total: 30000 }];
     });
     expect(await countCitingWorks({ workId: 1, dois: ['10.1/x'] })).toEqual({ total: 30000, exact: false });
