@@ -247,9 +247,9 @@ router.get('/:id', [
  *       when at least one of its publications satisfies all of them, and the row then shows the latest such
  *       publication; without them the row shows the work's latest publication. `language` and the citation
  *       bounds filter on `works`. Standard work sort contract (cited_by_count, references_count,
- *       publication_year, id). Rows carry `grant_number` and `grant_numbers` keys that are `null` on this
- *       affiliation surface (populated on `/institutions/{id}/funded-works`). 404 when the organization id
- *       does not exist.
+ *       publication_year, id); equal citation or reference counts are ordered by work id. `grant_number` and
+ *       `grant_numbers` appear only on `/institutions/{id}/funded-works`. A page that exceeds its time budget
+ *       is empty with `meta.page_degraded = true`. 404 when the organization id does not exist.
  *     tags: [Institutions]
  *     parameters:
  *       - in: path

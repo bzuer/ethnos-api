@@ -42,7 +42,27 @@
 --   CREATE USER 'ethnos_api_ro'@'localhost' IDENTIFIED BY '<secret>';
 --   GRANT SELECT ON data.* TO 'ethnos_api_ro'@'localhost';
 
--- Audit result recorded for the next reader: no API endpoint needs a new index.
+-- -----------------------------------------------------------------------------
+-- PENDING (2026-12-18): covering indexes for two reads that stay row-bound.
+-- RECOMMENDED. The API works without them and degrades with a flag when the
+-- cache is cold. Measured on production: one uncached row read costs ~0.5 ms.
+--   * work_references: /works/{id}/metrics and the exact total of
+--     /works/{id}/citations read every reference row of the cited work (21,493+
+--     rows for 7539537, 4.5 s and a 503 on 2026-12-18). With the index below both
+--     are index-only. It also serves the foreign key, so it replaces
+--     fk_ref_cited_work. The table has ~94M rows: build it off-peak.
+--   * publications: the `type` filter of /institutions/{id}/works and
+--     production_summary.by_work_type read the publication row of every
+--     affiliated work (up to 27,000) only to learn its type.
+-- -----------------------------------------------------------------------------
+
+ALTER TABLE work_references
+  ADD INDEX IF NOT EXISTS idx_ref_cited_cover (cited_work_id, citing_work_id, status, citation_type);
+ALTER TABLE work_references DROP INDEX IF EXISTS fk_ref_cited_work;
+ALTER TABLE publications
+  ADD INDEX IF NOT EXISTS idx_publications_work_type (work_id, type);
+
+-- Audit result of 2026-10-14, for the next reader: no endpoint needed a new index.
 -- Every slow path found in the 2026-10-14 review (venue detail 4.9 s, works and
 -- publications filter+sort 503s, collaboration rankings, signature search,
 -- subject works) was a query-shape defect fixed API-side. A (total_score DESC,

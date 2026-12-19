@@ -41,13 +41,14 @@ class CitationsController {
 
       logger.info(`Work ${workId} citations retrieved: ${result.citing_works.length} citations in ${queryTime}ms`);
 
+      const { pagination: resultPagination, meta: resultMeta, ...data } = result;
       const meta = {
         query_time_ms: queryTime,
         source: 'citations_analysis',
-        filters: result.filters
+        filters: result.filters,
+        ...resultMeta
       };
 
-      const { pagination: resultPagination, ...data } = result;
       return res.success(data, {
         pagination: resultPagination,
         meta
@@ -136,14 +137,15 @@ class CitationsController {
         });
       }
 
-      logger.info(`Work ${workId} metrics retrieved: ${result.citation_metrics.total_citations_received} citations in ${queryTime}ms`);
+      logger.info(`Work ${workId} metrics retrieved: ${result.data.citation_metrics.total_citations_received} citations in ${queryTime}ms`);
 
       const meta = {
         query_time_ms: queryTime,
-        source: 'bibliometric_analysis'
+        source: 'bibliometric_analysis',
+        ...result.meta
       };
 
-      return res.success(result, {
+      return res.success(result.data, {
         meta
       });
     } catch (error) {

@@ -151,7 +151,7 @@ const validateWorksQuery = [
  *       Totals: exact (`meta.pagination_total_exact: true`) on the full-text
  *       path and when the filtered count finishes inside its 2 s budget;
  *       otherwise, and on the unfiltered browse, `total` is the whole-corpus
- *       estimate (7,530,657) with `pagination_total_exact: false` — not an
+ *       total counted hourly, with `pagination_total_exact: false` — not an
  *       approximation of the filtered set. If the page query exceeds its
  *       statement budget the response is 200 with `data: []`,
  *       `meta.page_degraded: true`, `meta.note` and
@@ -362,8 +362,8 @@ const validateWorksQuery = [
  *       card displays the latest matching publication. This endpoint reads
  *       only the structured filters below; `q` / `search` / `author` /
  *       `subject` / `venue_name` are ignored (`q` / `search` are still
- *       length-validated). Totals, the corpus-estimate fallback (7,530,657
- *       with `pagination_total_exact: false`) and degraded pages
+ *       length-validated). Totals, the corpus-estimate fallback
+ *       (`pagination_total_exact: false`) and degraded pages
  *       (`meta.page_degraded`) behave exactly as on `GET /works`.
  *     tags: [Works]
  *     parameters:

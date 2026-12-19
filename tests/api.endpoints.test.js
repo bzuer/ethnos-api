@@ -2,6 +2,7 @@
 
 process.env.NODE_ENV = 'test';
 process.env.TEST_FAST = '1';
+process.env.LOG_LEVEL = process.env.TEST_LOG_LEVEL || 'silent';
 process.env.INTERNAL_ACCESS_KEY = process.env.INTERNAL_ACCESS_KEY || 'test-internal-key';
 process.env.SECURITY_ACCESS_KEY = process.env.SECURITY_ACCESS_KEY || 'test-security-key';
 
@@ -103,13 +104,14 @@ describe('Works', () => {
   });
 
   test('GET /works/:id returns work object', async () => {
-    stubResolved(worksService, 'getWorkById', { id: 123, title: 'Work 123' });
+    stubResolved(worksService, 'getWorkById', { data: { id: 123, title: 'Work 123' }, meta: { degraded_blocks: ['citations'] } });
     const req = createMockReq({ method: 'GET', path: '/works/123', params: { id: '123' } });
     const res = withResponseFormatter(req, createMockRes());
     await invokeRouter({ router: worksRouter, method: 'get', path: '/:id', req, res });
     expect(res.statusCode).toBe(200);
     expect(res.body.status).toBe('success');
     expect(res.body.data).toHaveProperty('id', 123);
+    expect(res.body.meta.degraded_blocks).toEqual(['citations']);
   });
 });
 
@@ -162,7 +164,7 @@ describe('Publications', () => {
   });
 
   test('GET /publications/:id returns the publication payload with siblings', async () => {
-    stubResolved(publicationsService, 'getPublicationById', {
+    stubResolved(publicationsService, 'getPublicationById', { data: {
       id: 42,
       identifiers: { doi: '10.5678/x' },
       publication_year: 2022,
@@ -171,7 +173,7 @@ describe('Publications', () => {
         { id: 41, doi: '10.5678/x-prev', publication_year: 2018, _links: { self: '/publications/41' } }
       ],
       files: []
-    });
+    } });
 
     const req = createMockReq({
       method: 'GET',
@@ -222,7 +224,7 @@ describe('Publications', () => {
     let captured = null;
     stubMethod(publicationsService, 'getPublicationByDoi', async (doi, options) => {
       captured = { doi, options };
-      return { id: 4242, identifiers: { doi }, work: { id: 7, title: 'Parent' } };
+      return { data: { id: 4242, identifiers: { doi }, work: { id: 7, title: 'Parent' } } };
     });
 
     const req = createMockReq({
@@ -307,7 +309,7 @@ describe('Organizations', () => {
   });
 
   test('GET /institutions/:id returns details', async () => {
-    stubResolved(orgsService, 'getOrganizationById', { id: 1, name: 'Test University', metrics: { works_count: 10 } });
+    stubResolved(orgsService, 'getOrganizationById', { data: { id: 1, name: 'Test University', metrics: { works_count: 10 } } });
     const req = createMockReq({ method: 'GET', path: '/institutions/1', params: { id: '1' } });
     const res = withResponseFormatter(req, createMockRes());
     await invokeRouter({ router: orgsRouter, method: 'get', path: '/:id', req, res });
@@ -525,6 +527,159 @@ describe('Homepage stats snapshot', () => {
     const service = new HomepageStatsService();
     await service._restore();
     expect(service.getSnapshot().collected_at).toBe('2026-12-17T00:00:00.000Z');
+  });
+});
+
+describe('Bounded listings and degraded answers', () => {
+  const { sequelize } = require('../src/models');
+  const cacheService = require('../src/services/cache.service');
+  const homepageStats = require('../src/services/homepageStats.service');
+  const { fetchCitingRows, countCitingWorks } = require('../src/utils/citations');
+
+  const statementTimeout = () => Object.assign(
+    new Error('Query execution was interrupted (max_statement_time exceeded)'),
+    { errno: 1969 }
+  );
+
+  const trackCache = () => {
+    const writes = [];
+    stubMethod(cacheService, 'get', async () => null);
+    stubMethod(cacheService, 'set', async (key) => { writes.push(key); return true; });
+    return writes;
+  };
+
+  const fakeCorpus = ({ corpusSize, failPage = false, failFilteredCount = false }) => {
+    const statements = [];
+    stubMethod(sequelize, 'query', async (sql, { replacements } = {}) => {
+      statements.push({ sql, replacements });
+      if (sql.includes('FROM organizations')) return [{ 1: 1 }];
+      if (sql.includes('COUNT(*) AS total FROM (SELECT DISTINCT')) return [{ total: corpusSize }];
+      if (sql.includes('COUNT(DISTINCT corpus.work_id)')) {
+        if (failFilteredCount) throw statementTimeout();
+        return [{ total: 40 }];
+      }
+      if (sql.includes('LIMIT :limit OFFSET :offset')) {
+        if (failPage) throw statementTimeout();
+        return [{ work_id: 9, publication_id: 90 }, { work_id: 4, publication_id: 40 }];
+      }
+      if (sql.includes('w.id IN (:workIds)')) return [{ id: 4, title: 'Four' }, { id: 9, title: 'Nine' }];
+      return [];
+    });
+    return statements;
+  };
+
+  const pageStatement = (statements) => statements.find(({ sql }) => sql.includes('LIMIT :limit OFFSET :offset')).sql;
+
+  test('institution works select the page from indexes before loading any row', async () => {
+    trackCache();
+    const statements = fakeCorpus({ corpusSize: 18487 });
+    const result = await orgsService.getOrganizationWorks(1, { limit: 25 });
+    const page = pageStatement(statements);
+    expect(page).not.toContain('JOIN works');
+    expect(page).not.toContain('venues');
+    expect(result.data.map((work) => work.id)).toEqual([9, 4]);
+    expect(result.pagination.total).toBe(18487);
+    expect(result.meta.pagination_total_exact).toBe(true);
+    expect('grant_number' in result.data[0]).toBe(false);
+  });
+
+  test('a citation sort walks the works index only when that reads less than the corpus', async () => {
+    const pageSql = async (corpusSize, options) => {
+      trackCache();
+      const statements = fakeCorpus({ corpusSize });
+      await orgsService.getOrganizationWorks(1, { sort_by: 'cited_by_count', ...options });
+      const sql = pageStatement(statements);
+      restoreStubs();
+      return sql;
+    };
+    expect(await pageSql(18487, { cited_by_min: 1 })).toContain('STRAIGHT_JOIN');
+    expect(await pageSql(50, {})).not.toContain('STRAIGHT_JOIN');
+    expect(await pageSql(18487, { offset: 15000 })).not.toContain('STRAIGHT_JOIN');
+    expect(await pageSql(18487, { type: 'BOOK' })).not.toContain('STRAIGHT_JOIN');
+    expect(await pageSql(18487, { language: 'pt' })).not.toContain('STRAIGHT_JOIN');
+  });
+
+  test('a page over budget is a flagged empty page that is never cached', async () => {
+    const writes = trackCache();
+    fakeCorpus({ corpusSize: 18487, failPage: true });
+    const result = await orgsService.getOrganizationWorks(1, { type: 'ARTICLE' });
+    expect(result.data).toEqual([]);
+    expect(result.meta.page_degraded).toBe(true);
+    expect(result.meta.pagination_total_exact).toBe(false);
+    expect(writes.filter((key) => key.startsWith('organization:1:'))).toEqual([]);
+  });
+
+  test('a filtered count over budget falls back to the size of the corpus', async () => {
+    trackCache();
+    fakeCorpus({ corpusSize: 18487, failFilteredCount: true });
+    const result = await orgsService.getOrganizationWorks(1, { cited_by_min: 1 });
+    expect(result.pagination.total).toBe(18487);
+    expect(result.meta.pagination_total_exact).toBe(false);
+  });
+
+  test('citing works widen the window past repeated references and keep their order', async () => {
+    const references = [8, 8, 8, 7, 7, 6, 5, 4];
+    const windows = [];
+    stubMethod(sequelize, 'query', async (sql, { replacements }) => {
+      if (sql.includes('LIMIT ?')) {
+        const size = replacements.at(-1);
+        windows.push(size);
+        const repeated = Array.from({ length: 60 }, () => 9);
+        return [...repeated, ...references].slice(0, size).map((id) => ({ citing_work_id: id }));
+      }
+      return replacements.slice(0, -1).reverse()
+        .map((id) => ({ citing_work_id: id, citation_type: 'NEUTRAL', citation_status: 'RESOLVED' }));
+    });
+    const rows = await fetchCitingRows({ workId: 1, limit: 3, offset: 1 });
+    expect(rows.map((row) => row.citing_work_id)).toEqual([8, 7, 6]);
+    expect(windows).toEqual([30, 60, 120]);
+  });
+
+  test('a citing-works count over budget reports the indexed total as inexact', async () => {
+    stubMethod(sequelize, 'query', async (sql) => {
+      if (sql.includes('COUNT(DISTINCT')) throw statementTimeout();
+      return [{ total: 30000 }];
+    });
+    expect(await countCitingWorks({ workId: 1, dois: ['10.1/x'] })).toEqual({ total: 30000, exact: false });
+  });
+
+  test('work metrics over budget keep the total, flag the missing blocks and skip the cache', async () => {
+    const writes = trackCache();
+    stubMethod(sequelize, 'query', async (sql) => {
+      if (sql.includes('incoming')) throw statementTimeout();
+      if (sql.includes('FROM works WHERE')) return [{ id: 1, title: 'Cited' }];
+      if (sql.includes('AS references_made')) return [{ type: 'BOOK', year: 1990, references_made: 2 }];
+      return [{ total: 30000 }];
+    });
+    const result = await citationsService.getWorkMetrics(1);
+    expect(result.data.citation_metrics.total_citations_received).toBe(30000);
+    expect(result.data.citation_metrics.unique_citing_works).toBeNull();
+    expect(result.data.impact_indicators.highly_cited).toBe(true);
+    expect(result.meta.degraded_blocks).toContain('temporal_metrics');
+    expect(writes).toEqual([]);
+  });
+
+  test('a work whose citations failed is served flagged and not cached', async () => {
+    const writes = trackCache();
+    stubMethod(worksService, '_getCompleteWorkData', async (id, { degradedBlocks }) => {
+      degradedBlocks.push('citations');
+      return { id };
+    });
+    expect(await worksService.getWorkById(5)).toEqual({ data: { id: 5 }, meta: { degraded_blocks: ['citations'] } });
+    expect(writes).toEqual([]);
+    restoreStubs();
+
+    const healthyWrites = trackCache();
+    stubMethod(worksService, '_getCompleteWorkData', async (id) => ({ id }));
+    expect(await worksService.getWorkById(5)).toEqual({ data: { id: 5 } });
+    expect(healthyWrites).toHaveLength(1);
+  });
+
+  test('corpus estimates follow the hourly totals', () => {
+    const service = new homepageStats.HomepageStatsService();
+    expect(service.getTotal('total_works', 5)).toBe(5);
+    service.snapshot = { totals: { total_works: 7 } };
+    expect(service.getTotal('total_works', 5)).toBe(7);
   });
 });
 

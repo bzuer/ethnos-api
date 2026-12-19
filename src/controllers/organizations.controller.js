@@ -92,8 +92,8 @@ class OrganizationsController {
         include_relationships: clean(req.query.include_relationships)
       };
 
-      const organization = await organizationsService.getOrganizationById(id, options);
-      if (!organization) {
+      const result = await organizationsService.getOrganizationById(id, options);
+      if (!result) {
         return res.fail(`Institution with ID ${id} not found`, {
           statusCode: 404,
           code: ERROR_CODES.NOT_FOUND,
@@ -102,7 +102,7 @@ class OrganizationsController {
       }
 
       logger.info(`Institution ${id} retrieved successfully`);
-      return res.success(organization);
+      return res.success(result.data, { meta: result.meta });
     } catch (error) {
       logger.error(`Error retrieving institution ${req.params.id}:`, error);
       return res.error(error);

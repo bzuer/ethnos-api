@@ -71,7 +71,7 @@ const validateNetworkDepth = [
  *       - $ref: '#/components/parameters/offsetParam'
  *     responses:
  *       200:
- *         description: Citing works retrieved successfully. `total` is an exact `COUNT(DISTINCT citing_work_id)`.
+ *         description: Citing works retrieved successfully. `total` counts distinct citing works; `meta.pagination_total_exact` is false when the count exceeded its budget.
  *         content:
  *           application/json:
  *             schema:
@@ -174,8 +174,9 @@ router.get('/works/:id/references', [...validateWorkId, ...validatePagination], 
  *       Citation/reference counts, citation-type breakdown, temporal span and impact indicators for a
  *       work. `total_citations_received` counts RESOLVED `work_references` rows by `cited_work_id` and can
  *       differ from the denormalized `works.citation_count` surfaced as `cited_by_count` on `/works`.
- *       `temporal_metrics` use citing-work years within 1000..current year + 1. Failures are not masked:
- *       a statement-budget overrun returns 503 `REQUEST_TIMEOUT`, other errors 500.
+ *       `temporal_metrics` use citing-work years within 1000..current year + 1. When a heavily cited work
+ *       exceeds the budget, the total is kept, the other citation statistics are null and
+ *       `meta.degraded_blocks` names them; that response is not cached.
  *     parameters:
  *       - name: id
  *         in: path

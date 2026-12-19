@@ -1,5 +1,5 @@
 const { createClient } = require('redis');
-try { require('dotenv').config({ path: '/etc/node-backend.env' }); } catch (_) {}
+try { require('dotenv').config({ path: '/etc/node-backend.env', quiet: true }); } catch (_) {}
 
 const redisConfig = {
   host: process.env.REDIS_HOST || 'localhost',

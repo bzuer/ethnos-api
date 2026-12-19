@@ -4,7 +4,7 @@ const { logger } = require('./errorHandler');
 const { ERROR_CODES, buildErrorResponse } = require('../utils/responseBuilder');
 const { hasValidAccessKey } = require('./accessKey');
 
-try { require('dotenv').config({ path: '/etc/node-backend.env' }); } catch (_) {}
+try { require('dotenv').config({ path: '/etc/node-backend.env', quiet: true }); } catch (_) {}
 
 const parseIntSafe = (val, def) => {
   const n = parseInt(val, 10);

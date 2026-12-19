@@ -148,6 +148,11 @@ class HomepageStatsService {
   getSnapshot() {
     return this.snapshot;
   }
+
+  getTotal(key, fallback) {
+    const total = this.snapshot?.totals?.[key];
+    return Number.isFinite(total) ? total : fallback;
+  }
 }
 
 const service = new HomepageStatsService();

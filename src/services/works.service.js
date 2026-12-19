@@ -17,7 +17,9 @@ const { AppError } = require('../middleware/errorHandler');
 const { ERROR_CODES } = require('../utils/responseBuilder');
 const { hydrateAuthorsForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
 const { fetchReviewRelations } = require('../utils/reviewRelations');
+const { fetchCitingRows } = require('../utils/citations');
 const searchEngine = require('./searchEngine.service');
+const homepageStats = require('./homepageStats.service');
 const { isAutocorrectEnabled } = require('../utils/spelling');
 
 const WORK_LEVEL_FILE_CAP = 50;
@@ -38,34 +40,6 @@ const toBoolFlag = (value) => {
   if (['1', 'true', 'yes', 'y'].includes(normalized)) return 1;
   if (['0', 'false', 'no', 'n'].includes(normalized)) return 0;
   return null;
-};
-
-const normalizeDoiValue = (value) => {
-  if (!value) return null;
-  const normalized = String(value)
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\/doi\.org\//, '')
-    .replace(/^doi:/, '')
-    .replace(/\/+$/, '');
-  return normalized || null;
-};
-
-const buildDoiCandidates = (dois = []) => {
-  const candidates = new Set();
-  for (const doi of dois) {
-    if (!doi) continue;
-    const raw = String(doi).trim();
-    const normalized = normalizeDoiValue(raw);
-    if (!normalized) continue;
-    candidates.add(raw);
-    candidates.add(normalized);
-    candidates.add(`https://doi.org/${normalized}`);
-    candidates.add(`http://doi.org/${normalized}`);
-    candidates.add(`doi:${normalized}`);
-    candidates.add(`DOI:${normalized}`);
-  }
-  return Array.from(candidates);
 };
 
 const resolveWorksOrderClause = (sortBy, sortOrder) => {
@@ -90,7 +64,8 @@ const resolveWorksOrderClause = (sortBy, sortOrder) => {
   }
 };
 
-const ESTIMATED_WORKS_TOTAL = 7530657;
+const FALLBACK_WORKS_TOTAL = 7422574;
+const estimatedWorksTotal = () => homepageStats.getTotal('total_works', FALLBACK_WORKS_TOTAL);
 const WORKS_COUNT_BUDGET_MS = 2000;
 const PUBLICATION_DRIVEN_SORT_MAX = 250000;
 
@@ -374,7 +349,7 @@ class WorksService {
   async _countWorks(worksConds, worksParams, f) {
     const match = buildPublicationMatch(f, 'p');
     if (worksConds.length === 0 && match.conds.length === 0) {
-      return { total: ESTIMATED_WORKS_TOTAL, exact: false };
+      return { total: estimatedWorksTotal(), exact: false };
     }
 
     let sql;
@@ -400,7 +375,7 @@ class WorksService {
       } catch (error) {
         if (!isStatementTimeout(error)) throw error;
         logger.warn('Works count exceeded its budget; serving the corpus estimate', { budget_ms: WORKS_COUNT_BUDGET_MS });
-        return { total: ESTIMATED_WORKS_TOTAL, exact: false };
+        return { total: estimatedWorksTotal(), exact: false };
       }
     });
   }
@@ -606,13 +581,17 @@ class WorksService {
 
     try {
       const cached = await cacheService.get(cacheKey);
-      if (cached) return cached;
+      if (cached) return { data: cached };
 
-      const work = await this._getCompleteWorkData(id, { includeCitations, includeReferences });
+      const degradedBlocks = [];
+      const work = await this._getCompleteWorkData(id, { includeCitations, includeReferences, degradedBlocks });
       if (!work) return null;
 
+      if (degradedBlocks.length) {
+        return { data: work, meta: { degraded_blocks: degradedBlocks.sort() } };
+      }
       await cacheService.set(cacheKey, work, 7200);
-      return work;
+      return { data: work };
     } catch (error) {
       logger.error(`Error fetching complete work ${id}:`, error.message);
       throw error;
@@ -622,6 +601,7 @@ class WorksService {
   async _getCompleteWorkData(id, options = {}) {
     const includeCitations = options.includeCitations !== false;
     const includeReferences = options.includeReferences !== false;
+    const degradedBlocks = options.degradedBlocks || [];
     const startTime = process.hrtime.bigint();
 
     const [workData] = await sequelize.query(`
@@ -689,7 +669,7 @@ class WorksService {
         FROM work_subjects ws
         INNER JOIN subjects s ON s.id = ws.subject_id
         WHERE ws.work_id = ?
-        ORDER BY ws.relevance_score DESC, s.vocabulary, s.term
+        ORDER BY ws.relevance_score DESC, s.vocabulary, s.term, s.id
       `, { replacements: [id], type: sequelize.QueryTypes.SELECT }),
 
       sequelize.query(`
@@ -719,6 +699,8 @@ class WorksService {
       fetchReviewRelations({ workId: id })
     ]);
 
+    if (reviewRelations.degraded) degradedBlocks.push('review_relations');
+
     const publicationsHasMore = publicationRows.length > 50;
     const cappedPublicationRows = publicationsHasMore
       ? publicationRows.slice(0, 50)
@@ -740,6 +722,7 @@ class WorksService {
     try {
       liveFilesByPub = await hydrateFilesForPublications(pubIdsForFiles, 500);
     } catch (filesError) {
+      degradedBlocks.push('files');
       logger.warn('Live files JOIN for work failed; continuing without files', {
         work_id: id,
         error: filesError.message
@@ -947,6 +930,7 @@ class WorksService {
       includeReferences
     }).catch(err => {
       logger.warn('Work citations fetch failed', { id, error: err.message });
+      degradedBlocks.push('citations');
       return { cited_by: [], references: [], unresolved_references: [] };
     });
 
@@ -1027,31 +1011,10 @@ class WorksService {
   async _fetchCitationsForWork(workId, primaryDois, options = {}) {
     const includeCitations = options.includeCitations !== false;
     const includeReferences = options.includeReferences !== false;
-    const doiCandidates = buildDoiCandidates(Array.isArray(primaryDois) ? primaryDois : (primaryDois ? [primaryDois] : []));
-
-    const incomingConditions = ['wr.cited_work_id = ?'];
-    const incomingReplacements = [workId];
-    if (doiCandidates.length) {
-      incomingConditions.push(`wr.cited_doi IN (${doiCandidates.map(() => '?').join(',')})`);
-      incomingReplacements.push(...doiCandidates);
-    }
+    const dois = Array.isArray(primaryDois) ? primaryDois : [primaryDois];
 
     const incomingRows = includeCitations
-      ? await sequelize.query(`
-          SELECT
-            wr.citing_work_id,
-            MIN(wr.citation_type) AS citation_type,
-            CASE
-              WHEN SUM(CASE WHEN wr.status = 'RESOLVED' THEN 1 ELSE 0 END) > 0 THEN 'RESOLVED'
-              WHEN SUM(CASE WHEN wr.status = 'PENDING' THEN 1 ELSE 0 END) > 0 THEN 'PENDING'
-              ELSE 'FAILED'
-            END AS citation_status
-          FROM work_references wr
-          WHERE ${incomingConditions.map(cond => `(${cond})`).join(' OR ')}
-          GROUP BY wr.citing_work_id
-          ORDER BY MAX(wr.id) DESC
-          LIMIT 100
-        `, { replacements: incomingReplacements, type: sequelize.QueryTypes.SELECT })
+      ? await fetchCitingRows({ workId, dois, limit: 100 })
       : [];
 
     const outgoingResolvedRows = includeReferences

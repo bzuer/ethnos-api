@@ -21,9 +21,9 @@ class WorksController {
       const isDisabled = (value) => ['false', '0', 'no'].includes(String(value ?? '').trim().toLowerCase());
       const includeCitations = !isDisabled(req.query.include_citations);
       const includeReferences = !isDisabled(req.query.include_references);
-      const work = await worksService.getWorkById(id, { includeCitations, includeReferences });
+      const result = await worksService.getWorkById(id, { includeCitations, includeReferences });
       
-      if (!work) {
+      if (!result) {
         return res.fail(`Work with ID ${id} not found`, {
           statusCode: 404,
           code: ERROR_CODES.NOT_FOUND,
@@ -31,7 +31,7 @@ class WorksController {
         });
       }
 
-      return res.success(work);
+      return res.success(result.data, { meta: result.meta });
     } catch (error) {
       logger.error('Error retrieving work', {
         id: req.params.id,

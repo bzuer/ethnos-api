@@ -214,10 +214,10 @@ function formatAffiliatedWork(work = {}) {
       author_string: authorNames.length ? authorNames.join('; ') : null,
       authors_preview: authorNames.slice(0, 3)
     },
-    grant_number: work.grant_number !== undefined ? normalizeString(work.grant_number) : undefined,
-    grant_numbers: work.grant_numbers !== undefined
-      ? String(work.grant_numbers || '').split('\u001f').map(normalizeString).filter(Boolean)
-      : undefined,
+    ...(work.grant_numbers !== undefined ? {
+      grant_number: normalizeString(work.grant_number),
+      grant_numbers: String(work.grant_numbers || '').split('\u001f').map(normalizeString).filter(Boolean)
+    } : {}),
     _links: { self: toOptionalInteger(work.id) === null ? null : `/works/${toOptionalInteger(work.id)}` }
   };
 }

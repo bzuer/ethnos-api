@@ -8,7 +8,7 @@ Estado da auditoria: 92 endpoints `ok`, 9 `ok_empty` (válidos, dados ausentes p
 
 Legenda: 🟢 corrigido+validado · 📋 operador (fora do alcance da API).
 
-Revisão integral de 2026-10-14 (código, scripts e documentação): ver **Bloco H**. Ela substitui as soluções de P2 (fonte do `/search/popular`) e P4 (fast path de `has_files`). Tolerância a erros de digitação na busca (2026-10-18): ver **Bloco I** (P46, 2026-11-01: revisão que falha não é mais cacheada). Raiz sem totais em produção e `/venues` contando publicações como obras (2026-12-17): ver **Bloco J**.
+Revisão integral de 2026-10-14 (código, scripts e documentação): ver **Bloco H**. Ela substitui as soluções de P2 (fonte do `/search/popular`) e P4 (fast path de `has_files`). Tolerância a erros de digitação na busca (2026-10-18): ver **Bloco I** (P46, 2026-11-01: revisão que falha não é mais cacheada). Raiz sem totais em produção e `/venues` contando publicações como obras (2026-12-17): ver **Bloco J**, que também traz os 503 de instituições e citações (P51–P53, 2026-12-18).
 
 Arquivos alterados nesta fase: `src/services/{metrics,autocomplete,subjects,publications,collaborations,instructors}.service.js`, `src/controllers/{metrics,persons,works}.controller.js`, `src/dto/{course,dashboard}.dto.js`, `src/routes/{dashboard,persons}.js`, `src/services/citations.service.js`, `src/app.js`, `database/required_objects.sql`.
 
@@ -374,10 +374,22 @@ Validação comum a todo o bloco: instância temporária em `PORT=1210` com o c�
 - **Observações de dados para o operador:** publicação datada de 2098 (venue 1633540, *Stamped from the Beginning*, cobertura 2098–2098); venue 1377281 sem nome; `impact_factor` é a razão local de 10 anos de `fn_calculate_10yr_impact_factor`, que num `SOURCE_BOOK` de uma obra equivale às citações do ano (até 696).
 - **Validação (2026-12-18):** o operador substituiu e executou `sp_update_all_venue_stats`; restam 0 venues com `works_count > 0` sem publicação, o 1012121 tem 52 447 citações e a navegação lista 414 453 venues. O `impact_factor` passou a existir só para `JOURNAL`, `CONFERENCE`, `REPOSITORY` e `BOOK_SERIES` com pelo menos 50 obras citáveis (7 445 venues); o venue 1633540 está datado de 2008 e o 1377281 não existe mais.
 
-### P51 · 📋 `/institutions/{id}/works` responde 503 em instituições grandes (2026-12-18, em aberto)
-- **Problema:** 12 respostas 503 em produção entre 20h30 e 21h30 (p. ex. 4550655, University of Cambridge, 18 487 obras; 4576073) e outras 46 acima de 1 s. No servidor de desenvolvimento, a mesma URL levou 3,9 s a frio e 0,27 s a quente.
-- **Causa raiz:** `getOrganizationWorks` junta a publicação mais recente e o venue de todas as obras afiliadas antes de ordenar e aplicar o `LIMIT`, com a contagem repetindo a mesma junção em paralelo; com o buffer pool frio, passa do orçamento de 4,5 s.
-- **Encaminhamento:** selecionar primeiro a página de ids e só então hidratar, como em `/publications` e `/venues/{id}/works`.
+### P51 · 🟢 `/institutions/{id}/works` respondia 503 em instituições grandes (2026-12-18)
+- **Problema:** 12 respostas 503 em produção entre 20h30 e 21h30 (p. ex. 4550655, University of Cambridge, 18 487 obras; 4576073) e outras 46 acima de 1 s.
+- **Causa raiz:** a consulta juntava publicação, venue e contagem de autores de todas as obras afiliadas antes de ordenar e aplicar o `LIMIT`; com o cache frio, passava do orçamento de 4,5 s.
+- **Solução:** a página de ids é escolhida primeiro, só com índices, e depois hidratada. Ordenações por citações e referências percorrem o índice de `works` e param ao completar a página, quando isso lê menos que ordenar o conjunto. Vale também para `/funded-works` e para `recent_works`. Página que ainda estoure o orçamento volta vazia com `meta.page_degraded`, sem cache.
+- **Validação:** em produção, só leitura, em instituições de porte semelhante (16 a 24 mil obras): por ano, 8 293 ms com a consulta antiga e 678 ms com a nova, ambas a frio; por citações, 6 814 ms a frio ordenando o conjunto e 24–34 ms pelo índice. Respostas idênticas às do código anterior em ano, id e filtros; em citações e referências muda apenas o desempate (agora por id, como em `/works`). Os dois planos coincidem em 112 páginas.
+
+### P52 · 🟢 Citações de obras muito citadas: lentidão e lista vazia em cache (2026-12-18)
+- **Problema:** `/works/7539537` (21 493 citações) levava 4,5 s e `/works/{id}/metrics` respondia 503. Quando a leitura de citações falhava, `/works/{id}` guardava em cache por 2 h uma lista vazia, como se a obra não tivesse citações.
+- **Causa raiz:** para mostrar 100 obras citantes, a consulta agrupava todas as referências recebidas (uma leitura de linha por citação); a mesma consulta estava copiada em três serviços.
+- **Solução:** `src/utils/citations.js` lê só as referências mais recentes necessárias à página. Bloco que falha é nomeado em `meta.degraded_blocks` e a resposta não vai para o cache (`/works/{id}`, `/publications/{id}`, `/works/{id}/metrics`, `/institutions/{id}`). `/works/{id}/citations` informa `meta.pagination_total_exact`.
+- **Validação:** mesmas respostas do código anterior nas URLs comparadas de obras, publicações e citações, incluindo obras citantes com referências repetidas. Índice de cobertura para `metrics` pedido em `database/required_objects.sql`.
+
+### P53 · 🟢 Avisos de teste nos logs de produção, estimativas fixas e limite de memória (2026-12-18)
+- **Problema:** cada execução dos testes (e cada deploy) gravava cerca de 20 erros simulados nos logs do serviço; os totais estimados de `/works` e `/publications` eram constantes no código e já estavam 108 mil acima do real; o alerta de memória disparava com 100 MB de heap, nível normal do processo.
+- **Solução:** testes não gravam em arquivo e ficam silenciosos (`TEST_LOG_LEVEL=info` mostra as mensagens); as estimativas usam os totais apurados de hora em hora; limites de memória em 512/1024 MB, o padrão do código.
+- **Validação:** 129 testes unitários e 66 de smoke, sem nenhum aviso na saída.
 
 ---
 

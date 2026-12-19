@@ -1848,16 +1848,18 @@ module.exports = {
           },
           "unique_citing_works": {
             "type": "integer",
-            "description": "COUNT(DISTINCT citing_work_id)."
+            "description": "COUNT(DISTINCT citing_work_id). Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
+            "nullable": true
           },
           "citations_per_year": {
             "type": "number",
             "format": "float",
-            "description": "total_citations_received / max(1, currentYear - first_citation_year), 2 decimals."
+            "description": "total_citations_received / max(1, currentYear - first_citation_year), 2 decimals. Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
+            "nullable": true
           },
           "citation_types": {
             "type": "object",
-            "description": "Breakdown of citing edges by citation type.",
+            "description": "Breakdown of citing edges by citation type. Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
             "properties": {
               "positive": {
                 "type": "integer"
@@ -1871,7 +1873,8 @@ module.exports = {
               "self": {
                 "type": "integer"
               }
-            }
+            },
+            "nullable": true
           }
         }
       },
@@ -1910,7 +1913,8 @@ module.exports = {
               "recent",
               "historical"
             ],
-            "description": "current = latest citation is this year; recent = within the last 2 years; historical = older."
+            "description": "current = latest citation is this year; recent = within the last 2 years; historical = older. Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
+            "nullable": true
           }
         }
       }
@@ -5073,15 +5077,14 @@ module.exports = {
       "grant_number": {
         "type": "string",
         "nullable": true,
-        "description": "Lowest grant number of this funder on the work (null when none); null on the affiliation surface."
+        "description": "Only on /institutions/{id}/funded-works: lowest grant number of this funder on the work (null when none)."
       },
       "grant_numbers": {
         "type": "array",
-        "nullable": true,
         "items": {
           "type": "string"
         },
-        "description": "Every distinct grant number of this funder on the work, sorted; [] when none recorded; null on /institutions/{id}/works and recent_works."
+        "description": "Only on /institutions/{id}/funded-works: every distinct grant number of this funder on the work, sorted; [] when none recorded."
       },
       "_links": {
         "type": "object",

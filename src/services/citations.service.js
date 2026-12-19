@@ -2,7 +2,8 @@ const { sequelize } = require('../models');
 const cacheService = require('./cache.service');
 const { logger } = require('../middleware/errorHandler');
 const { createPagination } = require('../utils/pagination');
-const { withTimeout, latestPublicationJoin } = require('../utils/db');
+const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
+const { fetchCitingRows, countCitingWorks } = require('../utils/citations');
 const { formatCitationWork } = require('../dto/citations.dto');
 
 const fetchWorkSummaryByIds = async (workIds) => {
@@ -38,40 +39,15 @@ const fetchWorkSummaryByIds = async (workIds) => {
   }, {});
 };
 
-const normalizeDoiValue = (value) => {
-  if (!value) return null;
-  const normalized = String(value)
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\/doi\.org\//, '')
-    .replace(/^doi:/, '')
-    .replace(/\/+$/, '');
-  return normalized || null;
-};
-
-const buildDoiCandidates = (dois = []) => {
-  const candidates = new Set();
-  for (const doi of dois) {
-    if (!doi) continue;
-    const raw = String(doi).trim();
-    const normalized = normalizeDoiValue(raw);
-    if (!normalized) continue;
-    candidates.add(raw);
-    candidates.add(normalized);
-    candidates.add(`https://doi.org/${normalized}`);
-    candidates.add(`http://doi.org/${normalized}`);
-    candidates.add(`doi:${normalized}`);
-    candidates.add(`DOI:${normalized}`);
-  }
-  return Array.from(candidates);
-};
+const CITATION_STATS_BUDGET_MS = 3500;
+const CITATION_TYPES = ['POSITIVE', 'NEUTRAL', 'NEGATIVE', 'SELF'];
 
 class CitationsService {
   async getWorkCitations(workId, filters = {}) {
     const { page = 1, limit = 20, type = 'all' } = filters;
     const offset = Number.isFinite(parseInt(filters.offset, 10)) ? Math.max(0, parseInt(filters.offset, 10)) : (page - 1) * limit;
     
-    const cacheKey = `citations:${workId}:${JSON.stringify(filters)}`;
+    const cacheKey = `citations:v2:${workId}:${JSON.stringify(filters)}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -86,53 +62,26 @@ class CitationsService {
         { replacements: [workIdInt], type: sequelize.QueryTypes.SELECT }
       );
       if (!workExists) return null;
-      const [targetDoiRows] = await Promise.all([
-        sequelize.query(
-          `SELECT doi
-           FROM publications
-           WHERE work_id = :workId
-             AND doi IS NOT NULL
-             AND TRIM(doi) <> ''`,
-          { replacements: { workId: workIdInt }, type: sequelize.QueryTypes.SELECT }
-        )
+      const doiRows = await sequelize.query(
+        `SELECT doi
+         FROM publications
+         WHERE work_id = :workId
+           AND doi IS NOT NULL
+           AND TRIM(doi) <> ''`,
+        { replacements: { workId: workIdInt }, type: sequelize.QueryTypes.SELECT }
+      );
+      const requestedType = String(type).toUpperCase();
+      const target = {
+        workId: workIdInt,
+        dois: doiRows.map(row => row.doi),
+        citationType: CITATION_TYPES.includes(requestedType) ? requestedType : null
+      };
+
+      const [citingRows, count] = await Promise.all([
+        fetchCitingRows({ ...target, limit: parseInt(limit, 10), offset }),
+        cacheService.rememberCount('citations:count:v1', 'citing-works', target, () => countCitingWorks(target))
       ]);
-      const doiCandidates = buildDoiCandidates((targetDoiRows || []).map(row => row.doi));
-      const targetConditions = ['wr.cited_work_id = ?'];
-      const targetReplacements = [workIdInt];
-      if (doiCandidates.length) {
-        targetConditions.push(`wr.cited_doi IN (${doiCandidates.map(() => '?').join(',')})`);
-        targetReplacements.push(...doiCandidates);
-      }
-      const typeFilterEnabled = type !== 'all' && ['POSITIVE', 'NEUTRAL', 'NEGATIVE', 'SELF'].includes(String(type).toUpperCase());
-      if (typeFilterEnabled) {
-        targetConditions.push('wr.citation_type = ?');
-        targetReplacements.push(String(type).toUpperCase());
-      }
-      const whereClause = `(${targetConditions.slice(0, doiCandidates.length ? 2 : 1).map(cond => `(${cond})`).join(' OR ')})${typeFilterEnabled ? ` AND (${targetConditions[targetConditions.length - 1]})` : ''}`;
-      const queryReplacements = [...targetReplacements, parseInt(limit), parseInt(offset)];
-
-      const citingRows = await sequelize.query(withTimeout(`
-        SELECT
-          wr.citing_work_id,
-          MIN(wr.citation_type) AS citation_type,
-          CASE
-            WHEN SUM(CASE WHEN wr.status = 'RESOLVED' THEN 1 ELSE 0 END) > 0 THEN 'RESOLVED'
-            WHEN SUM(CASE WHEN wr.status = 'PENDING' THEN 1 ELSE 0 END) > 0 THEN 'PENDING'
-            ELSE 'FAILED'
-          END AS citation_status
-        FROM work_references wr
-        WHERE ${whereClause}
-        GROUP BY wr.citing_work_id
-        ORDER BY MAX(wr.id) DESC
-        LIMIT ? OFFSET ?
-      `), { replacements: queryReplacements, type: sequelize.QueryTypes.SELECT });
-
-      const [countRow] = await sequelize.query(withTimeout(`
-        SELECT COUNT(DISTINCT wr.citing_work_id) AS total
-        FROM work_references wr
-        WHERE ${whereClause}
-      `), { replacements: targetReplacements, type: sequelize.QueryTypes.SELECT });
-      const total = parseInt(countRow?.total || 0);
+      const total = count.total;
 
       const ids = citingRows.map(r => r.citing_work_id);
       const summaryMap = await fetchWorkSummaryByIds(ids);
@@ -154,10 +103,11 @@ class CitationsService {
       const result = {
         work_id: parseInt(workId),
         citing_works: citingWorks,
-        pagination: createPagination(parseInt(page), parseInt(limit), parseInt(total)),
+        pagination: createPagination(parseInt(page), parseInt(limit), total),
         filters: {
           type: type
-        }
+        },
+        meta: { pagination_total_exact: count.exact }
       };
 
       await cacheService.set(cacheKey, result, 300);
@@ -274,7 +224,7 @@ class CitationsService {
   }
 
   async getWorkMetrics(workId) {
-    const cacheKey = `metrics:work:${workId}`;
+    const cacheKey = `metrics:work:v2:${workId}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -292,101 +242,114 @@ class CitationsService {
         return null;
       }
 
-      const [metricsData] = await Promise.all([
+      const id = parseInt(workId, 10);
+      const [[work], incoming] = await Promise.all([
         sequelize.query(withTimeout(`
           SELECT
-            w.id as work_id,
-            w.title,
-            (SELECT p3.type FROM publications p3 WHERE p3.work_id = w.id ORDER BY p3.year DESC, p3.id DESC LIMIT 1) AS work_type,
-            (SELECT MIN(p.year) FROM publications p WHERE p.work_id = w.id) AS year,
-            COALESCE(cite_stats.total_citations_received, 0) as total_citations_received,
-            COALESCE(ref_stats.total_references_made, 0) as total_references_made,
-            COALESCE(cite_stats.unique_citing_works, 0) as unique_citing_works,
-            COALESCE(cite_stats.positive_citations, 0) as positive_citations,
-            COALESCE(cite_stats.neutral_citations, 0) as neutral_citations,
-            COALESCE(cite_stats.negative_citations, 0) as negative_citations,
-            COALESCE(cite_stats.self_citations, 0) as self_citations,
-            cite_stats.first_citation_year,
-            cite_stats.latest_citation_year
-
-          FROM works w
-          LEFT JOIN (
-            SELECT
-              wr.cited_work_id,
-              COUNT(*) as total_citations_received,
-              COUNT(DISTINCT wr.citing_work_id) as unique_citing_works,
-              SUM(CASE WHEN wr.citation_type = 'POSITIVE' THEN 1 ELSE 0 END) as positive_citations,
-              SUM(CASE WHEN wr.citation_type = 'NEUTRAL' THEN 1 ELSE 0 END) as neutral_citations,
-              SUM(CASE WHEN wr.citation_type = 'NEGATIVE' THEN 1 ELSE 0 END) as negative_citations,
-              SUM(CASE WHEN wr.citation_type = 'SELF' THEN 1 ELSE 0 END) as self_citations,
-              MIN((SELECT MIN(p.year) FROM publications p WHERE p.work_id = wr.citing_work_id AND p.year BETWEEN 1000 AND YEAR(CURDATE())+1)) as first_citation_year,
-              MAX((SELECT MIN(p.year) FROM publications p WHERE p.work_id = wr.citing_work_id AND p.year BETWEEN 1000 AND YEAR(CURDATE())+1)) as latest_citation_year
-            FROM work_references wr
-            WHERE wr.cited_work_id = :workId
-              AND wr.status = 'RESOLVED'
-            GROUP BY wr.cited_work_id
-          ) cite_stats ON w.id = cite_stats.cited_work_id
-          LEFT JOIN (
-            SELECT
-              wr.citing_work_id,
-              COUNT(*) as total_references_made
-            FROM work_references wr
-            WHERE wr.citing_work_id = :workId
-            GROUP BY wr.citing_work_id
-          ) ref_stats ON w.id = ref_stats.citing_work_id
-          WHERE w.id = :workId
-        `), {
-          replacements: { workId: parseInt(workId) },
-          type: sequelize.QueryTypes.SELECT
-        })
+            (SELECT p.type FROM publications p WHERE p.work_id = :id ORDER BY p.year DESC, p.id DESC LIMIT 1) AS type,
+            (SELECT MIN(p.year) FROM publications p WHERE p.work_id = :id) AS year,
+            (SELECT COUNT(*) FROM work_references wr WHERE wr.citing_work_id = :id) AS references_made
+        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }),
+        this._loadIncomingCitationStats(id)
       ]);
 
-      if (!metricsData || metricsData.length === 0) {
-        return null;
-      }
+      const currentYear = new Date().getFullYear();
+      const { total, degraded } = incoming;
+      const firstYear = incoming.first_year;
+      const latestYear = incoming.latest_year;
+      const yearsCited = work.year && firstYear ? Math.max(1, currentYear - firstYear) : 1;
+      const velocity = latestYear === currentYear
+        ? 'current'
+        : latestYear >= currentYear - 2 ? 'recent' : 'historical';
 
-      const metrics = metricsData[0];
-      
-      const citationsPerYear = metrics.year && metrics.first_citation_year ? 
-        Math.max(1, new Date().getFullYear() - metrics.first_citation_year) : 1;
-      
       const result = {
-        work_id: parseInt(workId),
-        title: metrics.title,
-        type: metrics.work_type,
-        publication_year: metrics.year,
+        work_id: id,
+        title: workExists[0].title,
+        type: work.type,
+        publication_year: work.year,
         citation_metrics: {
-          total_citations_received: parseInt(metrics.total_citations_received) || 0,
-          total_references_made: parseInt(metrics.total_references_made) || 0,
-          unique_citing_works: parseInt(metrics.unique_citing_works) || 0,
-          citations_per_year: parseFloat((metrics.total_citations_received / citationsPerYear).toFixed(2)),
-          citation_types: {
-            positive: parseInt(metrics.positive_citations) || 0,
-            neutral: parseInt(metrics.neutral_citations) || 0,
-            negative: parseInt(metrics.negative_citations) || 0,
-            self: parseInt(metrics.self_citations) || 0
-          }
+          total_citations_received: total,
+          total_references_made: parseInt(work.references_made, 10) || 0,
+          unique_citing_works: incoming.unique_citing_works,
+          citations_per_year: degraded ? null : parseFloat((total / yearsCited).toFixed(2)),
+          citation_types: incoming.citation_types
         },
         temporal_metrics: {
-          first_citation_year: metrics.first_citation_year,
-          latest_citation_year: metrics.latest_citation_year,
-          citation_span_years: metrics.first_citation_year && metrics.latest_citation_year ? 
-            metrics.latest_citation_year - metrics.first_citation_year + 1 : null
+          first_citation_year: firstYear,
+          latest_citation_year: latestYear,
+          citation_span_years: firstYear && latestYear ? latestYear - firstYear + 1 : null
         },
         impact_indicators: {
-          highly_cited: (metrics.total_citations_received || 0) > 100,
-          citation_velocity: metrics.latest_citation_year === new Date().getFullYear() ? 'current' : 
-                            metrics.latest_citation_year >= new Date().getFullYear() - 2 ? 'recent' : 'historical'
+          highly_cited: total > 100,
+          citation_velocity: degraded ? null : velocity
         }
       };
 
-      await cacheService.set(cacheKey, result, 600);
+      if (degraded) {
+        return { data: result, meta: { degraded_blocks: ['citation_types', 'temporal_metrics', 'unique_citing_works'] } };
+      }
+
+      await cacheService.set(cacheKey, { data: result }, 600);
       logger.info(`Metrics for work ${workId} cached`);
-      
-      return result;
+
+      return { data: result };
     } catch (error) {
       logger.error(`Error fetching metrics for work ${workId}`, { error: error.message });
       throw error;
+    }
+  }
+
+  async _loadIncomingCitationStats(workId) {
+    try {
+      const [row] = await sequelize.query(withTimeout(`
+        SELECT
+          COUNT(*) AS total,
+          COUNT(DISTINCT incoming.citing_work_id) AS unique_citing_works,
+          COALESCE(SUM(incoming.citation_type = 'POSITIVE'), 0) AS positive,
+          COALESCE(SUM(incoming.citation_type = 'NEUTRAL'), 0) AS neutral,
+          COALESCE(SUM(incoming.citation_type = 'NEGATIVE'), 0) AS negative,
+          COALESCE(SUM(incoming.citation_type = 'SELF'), 0) AS self,
+          MIN(incoming.citing_year) AS first_year,
+          MAX(incoming.citing_year) AS latest_year
+        FROM (
+          SELECT wr.citing_work_id, wr.citation_type, MIN(p.year) AS citing_year
+          FROM work_references wr
+          LEFT JOIN publications p
+            ON p.work_id = wr.citing_work_id AND p.year BETWEEN 1000 AND YEAR(CURDATE()) + 1
+          WHERE wr.cited_work_id = :workId
+            AND wr.status = 'RESOLVED'
+          GROUP BY wr.id
+        ) incoming
+      `, CITATION_STATS_BUDGET_MS), { replacements: { workId }, type: sequelize.QueryTypes.SELECT });
+      const toCount = (value) => parseInt(value, 10) || 0;
+      return {
+        total: toCount(row.total),
+        unique_citing_works: toCount(row.unique_citing_works),
+        citation_types: {
+          positive: toCount(row.positive),
+          neutral: toCount(row.neutral),
+          negative: toCount(row.negative),
+          self: toCount(row.self)
+        },
+        first_year: row.first_year,
+        latest_year: row.latest_year,
+        degraded: false
+      };
+    } catch (error) {
+      if (!isStatementTimeout(error)) throw error;
+      logger.warn('Citation statistics exceeded the budget; serving the indexed total only', { work_id: workId });
+      const [row] = await sequelize.query(withTimeout(
+        'SELECT COUNT(*) AS total FROM work_references WHERE cited_work_id = :workId',
+        1000
+      ), { replacements: { workId }, type: sequelize.QueryTypes.SELECT });
+      return {
+        total: parseInt(row?.total, 10) || 0,
+        unique_citing_works: null,
+        citation_types: null,
+        first_year: null,
+        latest_year: null,
+        degraded: true
+      };
     }
   }
 

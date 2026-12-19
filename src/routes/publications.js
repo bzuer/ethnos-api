@@ -170,7 +170,7 @@ const validatePublicationsQuery = [
  *
  *       `pagination.total` is exact when its count finishes inside a 2 s budget
  *       (`type=ARTICLE` → 7,055,450). Otherwise, and on the unfiltered listing, it is
- *       the whole-corpus estimate (7,615,582) with `pagination_total_exact=false` —
+ *       the whole-corpus total counted hourly, with `pagination_total_exact=false` —
  *       NOT the filtered subset; use `data.length < limit` as the last-page
  *       terminator. If the id selection exceeds its statement budget the page
  *       degrades to `data: []` with `meta.page_degraded=true` and a `meta.note`.

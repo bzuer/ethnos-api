@@ -3,7 +3,7 @@ const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const compression = require('compression');
-try { require('dotenv').config({ path: '/etc/node-backend.env' }); } catch (_) {}
+try { require('dotenv').config({ path: '/etc/node-backend.env', quiet: true }); } catch (_) {}
 
 const { globalErrorHandler, notFoundHandler, logger } = require('./middleware/errorHandler');
 const { responseFormatter } = require('./middleware/responseFormatter');

@@ -7,7 +7,7 @@ An edge records "citing work cites cited work". It is resolved by a **direct wor
 Shared behaviour:
 
 - All four endpoints are **public**. A non-existent work id returns **404** `NOT_FOUND` (message like `"Citations for work with ID … not found"`); invalid params return **400** `VALIDATION_ERROR` with the express-validator `errors[]`.
-- Failures are surfaced, never masked as empty or zeroed data: a statement-budget overrun returns **503** `REQUEST_TIMEOUT`, other failures **500**.
+- Failures are surfaced, never masked as empty or zeroed data. On the most cited works, `/metrics` over its budget keeps the total, returns `null` for what it could not compute and names it in `meta.degraded_blocks`; `/citations` reports an inexact total with `meta.pagination_total_exact: false`. Any other budget overrun returns **503** `REQUEST_TIMEOUT`, other failures **500**.
 - **Two citation totals can disagree.** `/works` and `/publications` surface the denormalized `works.citation_count` as `cited_by_count`; this domain counts `work_references` rows. Measured 2026-10-14 for `7539537`: `cited_by_count` 21,493 vs 44,750 resolved citing works here. Decide per screen which is authoritative.
 - Row DTO artifacts: every citation row carries both `citing_work_id` and `cited_work_id`, but only one is populated (`citing_work_id` on `/citations`, `cited_work_id` on `/references`); `citation.context` is always `null` (no context text is stored).
 
@@ -90,6 +90,7 @@ With no citations (`22519667`) the envelope is identical with `citing_works: []`
 | `data.filters.type` / `meta.filters.type` | string | Effective filter, upper-cased (`all` when unset). |
 | `pagination.total` | integer | Exact `COUNT(DISTINCT citing_work_id)` over the same match. |
 | `meta.source` | string | `"citations_analysis"`. |
+| `meta.pagination_total_exact` | boolean | `false` → `pagination.total` counts reference rows, slightly above the number of distinct citing works. |
 
 Latency grows with the citation count: ~0.2 s for 44,750 citations (measured 2026-10-14).
 
@@ -220,7 +221,7 @@ Zero-citation case (`22519667`): every citation count `0`, `citations_per_year: 
 | `data.publication_year` | integer \| null | **Earliest** publication year of the work. |
 | `citation_metrics.total_citations_received` | integer | RESOLVED rows with `cited_work_id = id` (DOI-only matches are not counted, unlike `/citations`). |
 | `citation_metrics.total_references_made` | integer | All rows with `citing_work_id = id` (= `counts.total` on `/references`). |
-| `citation_metrics.unique_citing_works` | integer | Distinct citing works among the resolved rows. |
+| `citation_metrics.unique_citing_works` | integer \| null | Distinct citing works among the resolved rows. `null`, like `citation_types`, `citations_per_year`, `citation_velocity` and the `temporal_metrics`, when `meta.degraded_blocks` is present: the work has too many citations to read within the budget, the total is still right, and a retry can be complete. |
 | `citation_metrics.citations_per_year` | number | `total_citations_received ÷ max(1, currentYear − first_citation_year)`, 2 dp; `0` without citations. |
 | `citation_metrics.citation_types.{positive,neutral,negative,self}` | integer | Counts per `citation_type`; untyped edges are in none of them. |
 | `temporal_metrics.first_citation_year` / `latest_citation_year` | integer \| null | MIN/MAX over citing works of their earliest publication year within 1000..currentYear+1; `null` without citations. |

@@ -7,13 +7,25 @@ const {
   formatOrganizationDetails,
   formatAffiliatedWork
 } = require('../dto/organization.dto');
-const { withTimeout, latestPublicationJoin } = require('../utils/db');
-const { hydrateAuthorNamesForWorks } = require('../utils/hydration');
-const { authorshipRoleOrderSql, contributorNames } = require('../dto/helpers');
+const { withTimeout, isStatementTimeout } = require('../utils/db');
+const { hydrateAuthorNamesForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
+const homepageStats = require('./homepageStats.service');
 
 const ORG_TYPES = new Set(['UNIVERSITY', 'INSTITUTE', 'PUBLISHER', 'FUNDER', 'COMPANY', 'OTHER']);
 const ORG_STATUSES = new Set(['active', 'inactive', 'withdrawn']);
 const TREND_YEARS = 15;
+const TOP_AUTHORS_LIMIT = 10;
+const RECENT_WORKS_LIMIT = 10;
+const GRANT_SEPARATOR = '\u001f';
+const FALLBACK_WORKS_TOTAL = 7422574;
+const INDEX_ENTRIES_PER_ROW_READ = 500;
+const INDEX_WALK_MAX_ENTRIES = 3000000;
+const PAGE_BUDGET_MS = 3500;
+const PAGE_DEGRADED_NOTE = 'The page exceeded its time budget; narrow the filters or request a shallower page.';
+
+const AFFILIATED_CORPUS = 'SELECT DISTINCT a.work_id FROM authorships a WHERE a.affiliation_id = :organizationId';
+const FUNDED_CORPUS = 'SELECT DISTINCT f.work_id FROM funding f WHERE f.funder_id = :organizationId';
+const LATEST_PUBLICATION_YEAR = 'MAX(p.id * 100000 + COALESCE(p.year, 0)) % 100000';
 
 const LIST_SORT_COLUMNS = {
   works_count: 'o.publication_count',
@@ -271,7 +283,7 @@ class OrganizationsService {
     const includeWorks = toBooleanFlag(options.include_works, true);
     const includeRelationships = toBooleanFlag(options.include_relationships, true);
 
-    const cacheKey = `organization:v7:${id}:${[
+    const cacheKey = `organization:v8:${id}:${[
       includeProduction ? 1 : 0,
       includeAuthors ? 1 : 0,
       includeWorks ? 1 : 0,
@@ -305,126 +317,116 @@ class OrganizationsService {
       }
       const organization = orgRows[0];
 
-      const enrichment = await Promise.allSettled([
-        sequelize.query(withTimeout(`
-          SELECT MIN(pub.year) AS first_publication_year, MAX(pub.year) AS latest_publication_year
-          FROM authorships a
-          JOIN publications pub ON pub.work_id = a.work_id
-          WHERE a.affiliation_id = :id AND pub.year IS NOT NULL
-        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }),
+      const degradedBlocks = [];
+      const guarded = (block, promise, fallback) => promise.catch((blockError) => {
+        logger.warn(`Organization ${id} block ${block} failed: ${blockError.message}`);
+        degradedBlocks.push(block);
+        return fallback;
+      });
 
-        includeProduction ? sequelize.query(withTimeout(`
-          SELECT pub.type AS type, COUNT(DISTINCT a.work_id) AS works_count
-          FROM authorships a
-          JOIN publications pub ON pub.work_id = a.work_id
-          WHERE a.affiliation_id = :id
-          GROUP BY pub.type
-          ORDER BY works_count DESC
-        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }) : Promise.resolve([]),
-
-        includeProduction ? sequelize.query(withTimeout(`
-          SELECT pub.year, COUNT(DISTINCT a.work_id) AS works_count
-          FROM authorships a
-          JOIN publications pub ON pub.work_id = a.work_id
-          WHERE a.affiliation_id = :id AND pub.year IS NOT NULL
-          GROUP BY pub.year
-          ORDER BY pub.year DESC
-          LIMIT :years
-        `), { replacements: { id, years: TREND_YEARS }, type: sequelize.QueryTypes.SELECT }) : Promise.resolve([]),
-
-        includeAuthors ? sequelize.query(withTimeout(`
-          SELECT p.id AS person_id, p.preferred_name,
-                 COUNT(DISTINCT a.work_id) AS works_count,
-                 MAX(pub.year) AS latest_publication_year
-          FROM authorships a
-          JOIN persons p ON p.id = a.person_id
-          LEFT JOIN publications pub ON pub.work_id = a.work_id
-          WHERE a.affiliation_id = :id
-          GROUP BY p.id, p.preferred_name
-          ORDER BY works_count DESC, p.preferred_name ASC
-          LIMIT 10
-        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }) : Promise.resolve([]),
-
-        includeWorks ? sequelize.query(withTimeout(`
-          SELECT
-            w.id, w.title, w.subtitle, pub.type AS work_type, w.language,
-            w.citation_count, w.reference_count,
-            pub.id AS publication_id, pub.year, pub.doi, pub.volume, pub.issue, pub.pages,
-            pub.open_access, pub.peer_reviewed,
-            v.id AS venue_id, v.name AS venue_name, v.abbreviated_name AS venue_abbreviated_name, v.type AS venue_type,
-            (SELECT COUNT(DISTINCT a2.person_id) FROM authorships a2 WHERE a2.work_id = w.id) AS author_count
-          FROM works w
-          JOIN authorships a ON a.work_id = w.id
-          ${latestPublicationJoin('pub', 'LEFT')}
-          LEFT JOIN venues v ON v.id = pub.venue_id
-          WHERE a.affiliation_id = :id
-          GROUP BY w.id
-          ORDER BY COALESCE(pub.year, 0) DESC, w.id DESC
-          LIMIT 10
-        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }) : Promise.resolve([]),
-
-        sequelize.query(withTimeout(`
-          SELECT COUNT(DISTINCT work_id) AS funded_works_count, COUNT(DISTINCT grant_number) AS grants_count
-          FROM funding WHERE funder_id = :id
-        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }),
-
-        includeRelationships ? this.getRelationships(id) : Promise.resolve({})
+      const [yearlyWorks, productionByType, topAuthors, recentWorks, fundingRow, relationships] = await Promise.all([
+        guarded('publication_years', this.loadYearlyWorks(id), []),
+        includeProduction ? guarded('production_by_type', this.loadProductionByType(id), []) : [],
+        includeAuthors ? guarded('top_authors', this.loadTopAuthors(id), []) : [],
+        includeWorks ? guarded('recent_works', this.loadRecentWorks(id), []) : [],
+        guarded('funding_role', this.loadFundingRole(id), {}),
+        includeRelationships ? guarded('relationships', this.getRelationships(id), {}) : {}
       ]);
-
-      const value = (idx, fallback) => (enrichment[idx].status === 'fulfilled' ? enrichment[idx].value : fallback);
-      const corpusRow = value(0, [])[0] || {};
-      const productionByType = value(1, []);
-      const publicationTrend = value(2, []);
-      const topAuthors = value(3, []);
-      const recentWorks = value(4, []);
-      const fundingRow = value(5, [])[0] || {};
-      const relationships = value(6, {});
-
-      if (recentWorks.length) {
-        const rwIds = recentWorks.map(w => w.id).filter(Number.isFinite);
-        if (rwIds.length) {
-          try {
-            const ph = rwIds.map(() => '?').join(',');
-            const authorRows = await sequelize.query(
-              withTimeout(`SELECT a.work_id, a.person_id, a.role, a.position, p.preferred_name
-                           FROM authorships a JOIN persons p ON p.id = a.person_id
-                           WHERE a.work_id IN (${ph})
-                           ORDER BY a.work_id, ${authorshipRoleOrderSql('a')}, a.position, a.person_id`),
-              { replacements: rwIds, type: sequelize.QueryTypes.SELECT }
-            );
-            const contributorsByWork = Object.create(null);
-            for (const r of authorRows) {
-              (contributorsByWork[r.work_id] = contributorsByWork[r.work_id] || []).push(r);
-            }
-            const namesByWork = Object.create(null);
-            for (const [workId, contributors] of Object.entries(contributorsByWork)) {
-              namesByWork[workId] = contributorNames(contributors);
-            }
-            for (const w of recentWorks) {
-              w.author_names = namesByWork[w.id] || [];
-            }
-          } catch (_) { /* leave authors unhydrated on error */ }
-        }
-      }
 
       const shaped = formatOrganizationDetails({
         ...organization,
-        corpus: corpusRow,
+        corpus: {
+          first_publication_year: yearlyWorks.at(-1)?.year,
+          latest_publication_year: yearlyWorks[0]?.year
+        },
         funded_works_count: fundingRow.funded_works_count,
         grants_count: fundingRow.grants_count,
-        production_summary: { by_work_type: productionByType, publication_trend: publicationTrend },
+        production_summary: { by_work_type: productionByType, publication_trend: includeProduction ? yearlyWorks.slice(0, TREND_YEARS) : [] },
         top_authors: topAuthors,
         recent_works: recentWorks,
         relationships
       });
 
-      await cacheService.set(cacheKey, shaped, 600);
+      if (degradedBlocks.length) {
+        return { data: shaped, meta: { degraded_blocks: degradedBlocks.sort() } };
+      }
+
+      const response = { data: shaped };
+      await cacheService.set(cacheKey, response, 600);
       logger.info(`Organization ${id} cached for 10 minutes`);
-      return shaped;
+      return response;
     } catch (error) {
       logger.error('Error fetching organization by ID:', error);
       throw error;
     }
+  }
+
+  async loadYearlyWorks(id) {
+    return sequelize.query(withTimeout(`
+      SELECT pub.year, COUNT(DISTINCT a.work_id) AS works_count
+      FROM authorships a
+      JOIN publications pub ON pub.work_id = a.work_id
+      WHERE a.affiliation_id = :id AND pub.year IS NOT NULL
+      GROUP BY pub.year
+      ORDER BY pub.year DESC
+    `), { replacements: { id }, type: sequelize.QueryTypes.SELECT });
+  }
+
+  async loadProductionByType(id) {
+    return sequelize.query(withTimeout(`
+      SELECT pub.type AS type, COUNT(DISTINCT a.work_id) AS works_count
+      FROM authorships a
+      JOIN publications pub ON pub.work_id = a.work_id
+      WHERE a.affiliation_id = :id
+      GROUP BY pub.type
+      ORDER BY works_count DESC
+    `), { replacements: { id }, type: sequelize.QueryTypes.SELECT });
+  }
+
+  async loadTopAuthors(id) {
+    return sequelize.query(withTimeout(`
+      SELECT
+        ranked.person_id,
+        p.preferred_name,
+        ranked.works_count,
+        (
+          SELECT MAX(pub.year)
+          FROM authorships a2
+          JOIN publications pub ON pub.work_id = a2.work_id
+          WHERE a2.person_id = ranked.person_id AND a2.affiliation_id = :id
+        ) AS latest_publication_year
+      FROM (
+        SELECT a.person_id, COUNT(DISTINCT a.work_id) AS works_count
+        FROM authorships a
+        WHERE a.affiliation_id = :id
+        GROUP BY a.person_id
+        ORDER BY works_count DESC, a.person_id ASC
+        LIMIT ${TOP_AUTHORS_LIMIT}
+      ) ranked
+      JOIN persons p ON p.id = ranked.person_id
+      ORDER BY ranked.works_count DESC, ranked.person_id ASC
+    `), { replacements: { id }, type: sequelize.QueryTypes.SELECT });
+  }
+
+  async loadRecentWorks(id) {
+    const pageRows = await this.selectCorpusPage({
+      corpusSql: AFFILIATED_CORPUS,
+      organizationId: id,
+      sort: this.buildWorksSort(),
+      filters: this.buildWorkFilters(),
+      limit: RECENT_WORKS_LIMIT,
+      offset: 0,
+      corpusSize: Infinity
+    });
+    return this.hydrateCorpusRows(pageRows);
+  }
+
+  async loadFundingRole(id) {
+    const [row] = await sequelize.query(withTimeout(`
+      SELECT COUNT(DISTINCT work_id) AS funded_works_count, COUNT(DISTINCT grant_number) AS grants_count
+      FROM funding WHERE funder_id = :id
+    `), { replacements: { id }, type: sequelize.QueryTypes.SELECT });
+    return row || {};
   }
 
   async getRelationships(id) {
@@ -472,17 +474,35 @@ class OrganizationsService {
       case 'cited_by_count':
       case 'citation_count':
       case 'citations':
-        return { clause: `COALESCE(w.citation_count, 0) ${sortDir}, COALESCE(pub.year, 0) DESC, w.id DESC`, by: 'cited_by_count', order: sortDir };
+        return {
+          clause: `w.citation_count ${sortDir}, w.id ${sortDir === 'ASC' ? 'DESC' : 'ASC'}`,
+          worksColumn: 'w.citation_count',
+          by: 'cited_by_count',
+          order: sortDir
+        };
       case 'references_count':
       case 'reference_count':
-        return { clause: `COALESCE(w.reference_count, 0) ${sortDir}, COALESCE(pub.year, 0) DESC, w.id DESC`, by: 'references_count', order: sortDir };
+        return {
+          clause: `w.reference_count ${sortDir}, w.id ${sortDir}`,
+          worksColumn: 'w.reference_count',
+          by: 'references_count',
+          order: sortDir
+        };
       case 'publication_year':
       case 'year':
-        return { clause: `COALESCE(pub.year, 0) ${sortDir}, w.id DESC`, by: 'publication_year', order: sortDir };
+        return {
+          clause: `${LATEST_PUBLICATION_YEAR} ${sortDir}, corpus.work_id DESC`,
+          by: 'publication_year',
+          order: sortDir
+        };
       case 'id':
-        return { clause: `w.id ${sortDir}`, by: 'id', order: sortDir };
+        return { clause: `corpus.work_id ${sortDir}`, by: 'id', order: sortDir };
       default:
-        return { clause: 'COALESCE(pub.year, 0) DESC, w.id DESC', by: 'publication_year', order: 'DESC' };
+        return {
+          clause: `${LATEST_PUBLICATION_YEAR} DESC, corpus.work_id DESC`,
+          by: 'publication_year',
+          order: 'DESC'
+        };
     }
   }
 
@@ -493,7 +513,7 @@ class OrganizationsService {
 
     const type = (options.type || '').trim();
     if (type) {
-      publicationMatch.push('p2.type = :type');
+      publicationMatch.push('p.type = :type');
       replacements.type = type.toUpperCase();
     }
     const language = (options.language || '').trim();
@@ -503,12 +523,12 @@ class OrganizationsService {
     }
     const yearFrom = toNonNegativeInt(options.year_from);
     if (yearFrom !== null) {
-      publicationMatch.push('p2.year >= :yearFrom');
+      publicationMatch.push('p.year >= :yearFrom');
       replacements.yearFrom = yearFrom;
     }
     const yearTo = toNonNegativeInt(options.year_to);
     if (yearTo !== null) {
-      publicationMatch.push('p2.year <= :yearTo');
+      publicationMatch.push('p.year <= :yearTo');
       replacements.yearTo = yearTo;
     }
     const citedByMin = toNonNegativeInt(options.cited_by_min ?? options.citation_count_min);
@@ -523,201 +543,223 @@ class OrganizationsService {
     }
     const openAccess = toBooleanFlag(options.open_access, null);
     if (openAccess !== null) {
-      publicationMatch.push('p2.open_access = :openAccess');
+      publicationMatch.push('p.open_access = :openAccess');
       replacements.openAccess = openAccess ? 1 : 0;
     }
     const peerReviewed = toBooleanFlag(options.peer_reviewed, null);
     if (peerReviewed !== null) {
-      publicationMatch.push('p2.peer_reviewed = :peerReviewed');
+      publicationMatch.push('p.peer_reviewed = :peerReviewed');
       replacements.peerReviewed = peerReviewed ? 1 : 0;
     }
 
-    const matchSql = publicationMatch.join(' AND ');
-    const publicationJoin = latestPublicationJoin('pub', matchSql ? 'INNER' : 'LEFT', matchSql);
-    return { where, replacements, publicationJoin };
+    return { where, publicationMatch, replacements };
   }
 
-  async hydrateAuthors(workIds) {
-    if (!workIds.length) return {};
-    return hydrateAuthorNamesForWorks(workIds);
+  async countCorpusWorks(corpusSql, organizationId) {
+    const [row] = await sequelize.query(
+      withTimeout(`SELECT COUNT(*) AS total FROM (${corpusSql}) corpus`),
+      { replacements: { organizationId }, type: sequelize.QueryTypes.SELECT }
+    );
+    return parseInt(row?.total, 10) || 0;
   }
 
-  async getOrganizationWorks(organizationId, filters = {}) {
-    const pagination = normalizePagination(filters);
-    const { page, limit, offset } = pagination;
+  prefersIndexWalk({ sort, filters, limit, offset, corpusSize }) {
+    if (!sort.worksColumn || filters.publicationMatch.length) return false;
+    if (!filters.where.every((condition) => condition.startsWith(`${sort.worksColumn} `))) return false;
+    const worksTotal = homepageStats.getTotal('total_works', FALLBACK_WORKS_TOTAL);
+    const expectedEntries = ((offset + limit) / corpusSize) * worksTotal;
+    return expectedEntries <= Math.min(INDEX_WALK_MAX_ENTRIES, corpusSize * INDEX_ENTRIES_PER_ROW_READ);
+  }
 
-    const sort = this.buildWorksSort(filters);
-    const { where, replacements, publicationJoin } = this.buildWorkFilters(filters);
+  buildIndexWalkSql({ corpusSql, sort, filters }) {
+    return `
+      SELECT page.work_id, (SELECT MAX(p.id) FROM publications p WHERE p.work_id = page.work_id) AS publication_id
+      FROM (
+        SELECT STRAIGHT_JOIN w.id AS work_id, ${sort.worksColumn} AS metric
+        FROM works w
+        INNER JOIN (${corpusSql}) corpus ON corpus.work_id = w.id
+        ${filters.where.length ? `WHERE ${filters.where.join(' AND ')}` : ''}
+        ORDER BY ${sort.clause}
+        LIMIT :limit OFFSET :offset
+      ) page
+      ORDER BY ${sort.clause.replace(sort.worksColumn, 'page.metric').replace('w.id', 'page.work_id')}
+    `;
+  }
 
-    const cacheKey = `organization:${organizationId}:works:v3:${JSON.stringify({ page, limit, offset, filters })}`;
+  buildCorpusSortSql({ corpusSql, sort, filters }) {
+    const { where, publicationMatch } = filters;
+    return `
+      SELECT corpus.work_id, MAX(p.id) AS publication_id
+      FROM (${corpusSql}) corpus
+      ${sort.worksColumn || where.length ? 'INNER JOIN works w ON w.id = corpus.work_id' : ''}
+      ${publicationMatch.length ? 'INNER' : 'LEFT'} JOIN publications p
+        ON ${['p.work_id = corpus.work_id', ...publicationMatch].join(' AND ')}
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      GROUP BY corpus.work_id
+      ORDER BY ${sort.clause}
+      LIMIT :limit OFFSET :offset
+    `;
+  }
+
+  async selectCorpusPage(request) {
+    const { organizationId, filters, limit, offset, corpusSize } = request;
+    if (offset >= corpusSize) return [];
+    const sql = this.prefersIndexWalk(request)
+      ? this.buildIndexWalkSql(request)
+      : this.buildCorpusSortSql(request);
+    return sequelize.query(withTimeout(sql, PAGE_BUDGET_MS), {
+      replacements: { ...filters.replacements, organizationId, limit, offset },
+      type: sequelize.QueryTypes.SELECT
+    });
+  }
+
+  async countCorpusMatches({ corpusSql, organizationId, filters, corpusSize }) {
+    const { where, publicationMatch, replacements } = filters;
+    if (!where.length && !publicationMatch.length) return { total: corpusSize, exact: true };
+
+    const sql = `
+      SELECT COUNT(DISTINCT corpus.work_id) AS total
+      FROM (${corpusSql}) corpus
+      ${where.length ? 'INNER JOIN works w ON w.id = corpus.work_id' : ''}
+      ${publicationMatch.length
+    ? `INNER JOIN publications p ON ${['p.work_id = corpus.work_id', ...publicationMatch].join(' AND ')}`
+    : ''}
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+    `;
+    const params = { ...replacements, organizationId };
+    return cacheService.rememberCount('organization:count:v1', sql, params, async () => {
+      const count = await this.countWithBudget(sql, params);
+      return count.exact ? count : { total: corpusSize, exact: false };
+    });
+  }
+
+  async hydrateCorpusRows(pageRows) {
+    if (!pageRows.length) return [];
+    const workIds = pageRows.map((row) => row.work_id);
+    const publicationIds = pageRows.map((row) => row.publication_id).filter((id) => id !== null);
+    const [rows, authorNames, authorCounts] = await Promise.all([
+      sequelize.query(withTimeout(`
+        SELECT
+          w.id, w.title, w.subtitle, pub.type AS work_type, w.language,
+          w.citation_count, w.reference_count,
+          pub.id AS publication_id, pub.year, pub.doi, pub.volume, pub.issue, pub.pages,
+          pub.open_access, pub.peer_reviewed,
+          v.id AS venue_id, v.name AS venue_name, v.abbreviated_name AS venue_abbreviated_name, v.type AS venue_type
+        FROM works w
+        LEFT JOIN publications pub ON pub.work_id = w.id AND pub.id IN (:publicationIds)
+        LEFT JOIN venues v ON v.id = pub.venue_id
+        WHERE w.id IN (:workIds)
+      `), {
+        replacements: { workIds, publicationIds: publicationIds.length ? publicationIds : [0] },
+        type: sequelize.QueryTypes.SELECT
+      }),
+      hydrateAuthorNamesForWorks(workIds),
+      hydrateAuthorCountsByWork(workIds)
+    ]);
+    const rowsByWork = new Map(rows.map((row) => [row.id, row]));
+    return workIds.filter((id) => rowsByWork.has(id)).map((id) => ({
+      ...rowsByWork.get(id),
+      author_names: authorNames[id] || [],
+      author_count: authorCounts.get(id) || 0
+    }));
+  }
+
+  async loadGrantNumbers(funderId, workIds) {
+    if (!workIds.length) return new Map();
+    const rows = await sequelize.query(withTimeout(`
+      SELECT
+        f.work_id,
+        MIN(f.grant_number) AS grant_number,
+        GROUP_CONCAT(DISTINCT f.grant_number ORDER BY f.grant_number SEPARATOR '${GRANT_SEPARATOR}') AS grant_numbers
+      FROM funding f
+      WHERE f.funder_id = :funderId AND f.work_id IN (:workIds)
+      GROUP BY f.work_id
+    `), { replacements: { funderId, workIds }, type: sequelize.QueryTypes.SELECT });
+    return new Map(rows.map(({ work_id: workId, ...grants }) => [workId, grants]));
+  }
+
+  async listCorpusWorks({ organizationId, options, corpusSql, cacheScope, label, matchMode, queryType, decorate }) {
+    const { page, limit, offset } = normalizePagination(options);
+    const sort = this.buildWorksSort(options);
+    const filters = this.buildWorkFilters(options);
+    const cacheKey = `organization:${organizationId}:${cacheScope}:${JSON.stringify({ page, limit, offset, filters: options })}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
       if (cached) {
-        logger.info(`Organization ${organizationId} works retrieved from cache`);
+        logger.info(`Organization ${organizationId} ${label} retrieved from cache`);
         return cached;
       }
 
-      const orgExists = await sequelize.query(`
-        SELECT 1 FROM organizations WHERE id = :organizationId LIMIT 1
-      `, { replacements: { organizationId }, type: sequelize.QueryTypes.SELECT });
-      if (!orgExists || orgExists.length === 0) {
-        return null;
-      }
+      const [organization] = await sequelize.query(
+        'SELECT 1 FROM organizations WHERE id = :organizationId LIMIT 1',
+        { replacements: { organizationId }, type: sequelize.QueryTypes.SELECT }
+      );
+      if (!organization) return null;
 
-      const whereClause = ['a.affiliation_id = :organizationId', ...where].join(' AND ');
-      const listReplacements = { ...replacements, organizationId, limit: parseInt(limit, 10), offset: parseInt(offset, 10) };
-      const countReplacements = { ...replacements, organizationId };
-
-      const [works, count] = await Promise.all([
-        sequelize.query(`
-          SELECT
-            w.id, w.title, w.subtitle, pub.type AS work_type, w.language,
-            w.citation_count, w.reference_count,
-            pub.id AS publication_id, pub.year, pub.doi, pub.volume, pub.issue, pub.pages,
-            pub.open_access, pub.peer_reviewed,
-            v.id AS venue_id, v.name AS venue_name, v.abbreviated_name AS venue_abbreviated_name, v.type AS venue_type,
-            (SELECT COUNT(DISTINCT a2.person_id) FROM authorships a2 WHERE a2.work_id = w.id) AS author_count
-          FROM works w
-          INNER JOIN authorships a ON a.work_id = w.id
-          ${publicationJoin}
-          LEFT JOIN venues v ON v.id = pub.venue_id
-          WHERE ${whereClause}
-          GROUP BY w.id
-          ORDER BY ${sort.clause}
-          LIMIT :limit OFFSET :offset
-        `, { replacements: listReplacements, type: sequelize.QueryTypes.SELECT }),
-        this.countWithBudget(`
-          SELECT COUNT(DISTINCT w.id) AS total
-          FROM works w
-          INNER JOIN authorships a ON a.work_id = w.id
-          ${publicationJoin}
-          WHERE ${whereClause}
-        `, countReplacements)
+      const corpusSize = await this.countCorpusWorks(corpusSql, organizationId);
+      const request = { corpusSql, organizationId, sort, filters, limit, offset, corpusSize };
+      let pageDegraded = false;
+      const [pageRows, count] = await Promise.all([
+        this.selectCorpusPage(request).catch((pageError) => {
+          if (!isStatementTimeout(pageError)) throw pageError;
+          logger.warn(`Organization ${organizationId} ${label} page exceeded its budget; serving an empty page`);
+          pageDegraded = true;
+          return [];
+        }),
+        this.countCorpusMatches(request)
       ]);
-
-      const workIds = Array.from(new Set(works.map(w => w.id).filter(Number.isFinite)));
-      const authorsByWork = await this.hydrateAuthors(workIds);
-
-      const data = works.map(work => formatAffiliatedWork({
-        ...work,
-        author_names: authorsByWork[work.id] || []
-      }));
-
-      let total = count.total;
-      let totalExact = count.exact;
-      if (total === null) {
-        total = offset + data.length + (data.length === limit ? limit : 0);
-      }
+      const rows = await this.hydrateCorpusRows(pageRows);
+      const data = (decorate ? await decorate(rows) : rows).map(formatAffiliatedWork);
 
       const result = {
         data,
-        pagination: createPagination(page, limit, total),
-        performance: { engine: 'MariaDB', query_type: 'organization_works' },
+        pagination: createPagination(page, limit, count.total),
+        performance: { engine: 'MariaDB', query_type: queryType },
         meta: {
-          match_mode: 'affiliation',
+          match_mode: matchMode,
           sort: { by: sort.by, order: sort.order },
-          pagination_total_exact: totalExact
+          pagination_total_exact: count.exact && !pageDegraded,
+          ...(pageDegraded ? { page_degraded: true, note: PAGE_DEGRADED_NOTE } : {})
         }
       };
+      if (!cacheService.isCacheableResult(result.meta)) return result;
 
       await cacheService.set(cacheKey, result, 600);
-      logger.info(`Organization ${organizationId} works cached for 10 minutes`);
+      logger.info(`Organization ${organizationId} ${label} cached for 10 minutes`);
       return result;
     } catch (error) {
-      logger.error(`Error fetching works for organization ${organizationId}:`, error);
+      logger.error(`Error fetching ${label} for organization ${organizationId}:`, error);
       throw error;
     }
   }
 
-  async getOrganizationFundedWorks(organizationId, filters = {}) {
-    const pagination = normalizePagination(filters);
-    const { page, limit, offset } = pagination;
+  async getOrganizationWorks(organizationId, options = {}) {
+    return this.listCorpusWorks({
+      organizationId,
+      options,
+      corpusSql: AFFILIATED_CORPUS,
+      cacheScope: 'works:v4',
+      label: 'works',
+      matchMode: 'affiliation',
+      queryType: 'organization_works'
+    });
+  }
 
-    const sort = this.buildWorksSort(filters);
-    const { where, replacements, publicationJoin } = this.buildWorkFilters(filters);
-
-    const cacheKey = `organization:${organizationId}:funded:v3:${JSON.stringify({ page, limit, offset, filters })}`;
-
-    try {
-      const cached = await cacheService.get(cacheKey);
-      if (cached) {
-        logger.info(`Organization ${organizationId} funded works retrieved from cache`);
-        return cached;
+  async getOrganizationFundedWorks(organizationId, options = {}) {
+    return this.listCorpusWorks({
+      organizationId,
+      options,
+      corpusSql: FUNDED_CORPUS,
+      cacheScope: 'funded:v4',
+      label: 'funded works',
+      matchMode: 'funder',
+      queryType: 'organization_funded_works',
+      decorate: async (rows) => {
+        const grants = await this.loadGrantNumbers(organizationId, rows.map((row) => row.id));
+        return rows.map((row) => ({ ...row, ...grants.get(row.id) }));
       }
-
-      const orgExists = await sequelize.query(`
-        SELECT 1 FROM organizations WHERE id = :organizationId LIMIT 1
-      `, { replacements: { organizationId }, type: sequelize.QueryTypes.SELECT });
-      if (!orgExists || orgExists.length === 0) {
-        return null;
-      }
-
-      const whereClause = ['f.funder_id = :organizationId', ...where].join(' AND ');
-      const listReplacements = { ...replacements, organizationId, limit: parseInt(limit, 10), offset: parseInt(offset, 10) };
-      const countReplacements = { ...replacements, organizationId };
-
-      const [works, count] = await Promise.all([
-        sequelize.query(`
-          SELECT
-            w.id, w.title, w.subtitle, pub.type AS work_type, w.language,
-            w.citation_count, w.reference_count,
-            MIN(f.grant_number) AS grant_number,
-            GROUP_CONCAT(DISTINCT f.grant_number ORDER BY f.grant_number SEPARATOR '\u001f') AS grant_numbers,
-            pub.id AS publication_id, pub.year, pub.doi, pub.volume, pub.issue, pub.pages,
-            pub.open_access, pub.peer_reviewed,
-            v.id AS venue_id, v.name AS venue_name, v.abbreviated_name AS venue_abbreviated_name, v.type AS venue_type,
-            (SELECT COUNT(DISTINCT a2.person_id) FROM authorships a2 WHERE a2.work_id = w.id) AS author_count
-          FROM funding f
-          INNER JOIN works w ON w.id = f.work_id
-          ${publicationJoin}
-          LEFT JOIN venues v ON v.id = pub.venue_id
-          WHERE ${whereClause}
-          GROUP BY w.id
-          ORDER BY ${sort.clause}
-          LIMIT :limit OFFSET :offset
-        `, { replacements: listReplacements, type: sequelize.QueryTypes.SELECT }),
-        this.countWithBudget(`
-          SELECT COUNT(DISTINCT w.id) AS total
-          FROM funding f
-          INNER JOIN works w ON w.id = f.work_id
-          ${publicationJoin}
-          WHERE ${whereClause}
-        `, countReplacements)
-      ]);
-
-      const workIds = Array.from(new Set(works.map(w => w.id).filter(Number.isFinite)));
-      const authorsByWork = await this.hydrateAuthors(workIds);
-
-      const data = works.map(work => formatAffiliatedWork({
-        ...work,
-        author_names: authorsByWork[work.id] || []
-      }));
-
-      let total = count.total;
-      let totalExact = count.exact;
-      if (total === null) {
-        total = offset + data.length + (data.length === limit ? limit : 0);
-      }
-
-      const result = {
-        data,
-        pagination: createPagination(page, limit, total),
-        performance: { engine: 'MariaDB', query_type: 'organization_funded_works' },
-        meta: {
-          match_mode: 'funder',
-          sort: { by: sort.by, order: sort.order },
-          pagination_total_exact: totalExact
-        }
-      };
-
-      await cacheService.set(cacheKey, result, 600);
-      logger.info(`Organization ${organizationId} funded works cached for 10 minutes`);
-      return result;
-    } catch (error) {
-      logger.error(`Error fetching funded works for organization ${organizationId}:`, error);
-      throw error;
-    }
+    });
   }
 }
 

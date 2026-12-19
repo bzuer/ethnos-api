@@ -10,14 +10,14 @@ The companion document [`API_ISSUES.md`](./API_ISSUES.md) records the behaviour 
 
 A public, **read-only** RESTful API over an academic bibliographic corpus:
 
-| Entity | Scale (2026-12-17) | Endpoints |
+| Entity | Scale (2026-12-18) | Endpoints |
 |---|---|---|
-| Works (multi-manifestation records) | 7,530,657 | `/works`, `/search/works` |
-| Publications (one per published instance of a work) | 7,615,582 | `/publications` |
-| Persons (researchers) | 4,781,408 | `/persons`, `/search/persons` |
-| Venues (journals, book series, repositories…) | 416,688 | `/venues` |
-| Organizations (institutions, publishers, funders) | 1,066,092 | `/institutions` |
-| Subjects (controlled vocabulary) | 443,069 | `/subjects/*` |
+| Works (multi-manifestation records) | 7,422,574 | `/works`, `/search/works` |
+| Publications (one per published instance of a work) | 7,507,204 | `/publications` |
+| Persons (researchers) | 4,770,180 | `/persons`, `/search/persons` |
+| Venues (journals, book series, repositories…) | 416,578 | `/venues` |
+| Organizations (institutions, publishers, funders) | 1,059,352 | `/institutions` |
+| Subjects (controlled vocabulary) | 442,245 | `/subjects/*` |
 | Signatures (normalized author name forms) | 3,173,239 | `/signatures/*` |
 | Courses / Instructors / Bibliographies | 1 / 1 / 0 rows | `/courses`, `/instructors`, `/bibliographies` |
 
@@ -188,7 +188,8 @@ In OpenAPI the security scheme `XAccessKey` is declared globally as **optional**
 | `fulltext_truncated` / `fulltext_work_cap` | `/publications` with full-text | the full-text work-id set was capped (default 5000) |
 | `query_revision` | full-text works/persons/publications listings and search (`data.works`/`data.persons` on `/search/global`, `data` on autocomplete) | the literal query matched nothing and a corrected or relaxed query was served (`applied: true`), or a revision is only suggested (`applied: false`). See [search › Query revision](./domains/search.md#query-revision-typo-tolerance) |
 | `query_revision_degraded` | wherever `query_revision` can appear, except autocomplete | `true` → the revision could not complete (Manticore error or timeout); the rows are the literal query's, the response is not cached, and a retry may be corrected. See [search › `query_revision_degraded`](./domains/search.md#query_revision_degraded) |
-| `page_degraded` (+ `note`) | `/works`, `/works/showcase`, `/search/works`, `/search/advanced` (browse path), `/publications`, `/persons`, `/subjects/{id}/works` | the page query hit the statement budget and returned empty; narrow the filter or ask for a shallower page. A degraded response is never cached |
+| `page_degraded` (+ `note`) | `/works`, `/works/showcase`, `/search/works`, `/search/advanced` (browse path), `/publications`, `/persons`, `/subjects/{id}/works`, `/institutions/{id}/works`, `/institutions/{id}/funded-works` | the page query hit the statement budget and returned empty; narrow the filter or ask for a shallower page. A degraded response is never cached |
+| `degraded_blocks` | `/works/{id}`, `/publications/{id}` and the DOI resolver, `/works/{id}/metrics`, `/institutions/{id}`, `/venues/{id}` | names the blocks that failed and were served empty or `null`; the response is not cached, so a retry can be complete. Do not render a named block as a real zero |
 | `degraded` | collaboration rankings | the ranking exceeded its budget; the empty page is not a real zero |
 | `has_files_source` | `/publications?has_files=true` | `"files_index"` when the fast path served the page (`has_files=true` alone, default sort) |
 | `sort` / `sort.{by,order}` | venues, institutions | the effective sort applied |

@@ -15,35 +15,12 @@ const {
 const { withTimeout, latestPublicationJoin, isStatementTimeout } = require('../utils/db');
 const { hydrateAuthorsForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
 const { fetchReviewRelations } = require('../utils/reviewRelations');
+const { normalizeDoiValue, buildDoiCandidates, fetchCitingRows } = require('../utils/citations');
 const searchEngine = require('./searchEngine.service');
+const homepageStats = require('./homepageStats.service');
 
-const normalizeDoiValue = (value) => {
-  if (!value) return null;
-  const normalized = String(value)
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\/doi\.org\//, '')
-    .replace(/^doi:/, '')
-    .replace(/\/+$/, '');
-  return normalized || null;
-};
-
-const buildDoiCandidates = (dois = []) => {
-  const candidates = new Set();
-  for (const doi of dois) {
-    if (!doi) continue;
-    const raw = String(doi).trim();
-    const normalized = normalizeDoiValue(raw);
-    if (!normalized) continue;
-    candidates.add(raw);
-    candidates.add(normalized);
-    candidates.add(`https://doi.org/${normalized}`);
-    candidates.add(`http://doi.org/${normalized}`);
-    candidates.add(`doi:${normalized}`);
-    candidates.add(`DOI:${normalized}`);
-  }
-  return Array.from(candidates);
-};
+const FALLBACK_PUBLICATIONS_TOTAL = 7507204;
+const estimatedPublicationsTotal = () => homepageStats.getTotal('total_publications', FALLBACK_PUBLICATIONS_TOTAL);
 
 const toBoolFlag = (value) => {
   if (value === undefined || value === null || value === '') return null;
@@ -190,7 +167,7 @@ const hydrateSubjectsForWorks = async (workIds) => {
     FROM work_subjects ws
     INNER JOIN subjects s ON s.id = ws.subject_id
     WHERE ws.work_id IN (${placeholders})
-    ORDER BY ws.work_id, ws.relevance_score DESC, s.term ASC
+    ORDER BY ws.work_id, ws.relevance_score DESC, s.term ASC, s.id ASC
   `, { replacements: workIds, type: sequelize.QueryTypes.SELECT });
   for (const row of rows) {
     const bucket = map.get(row.work_id) || [];
@@ -237,7 +214,7 @@ class PublicationsService {
 
     try {
       const cached = await cacheService.get(cacheKey);
-      if (cached) return cached;
+      if (cached) return { data: cached };
     } catch (cacheError) {
       logger.warn('Publication cache read failed', { id, error: cacheError.message });
     }
@@ -256,6 +233,7 @@ class PublicationsService {
 
     if (!row) return null;
 
+    const degradedBlocks = [];
     try {
       const filesMap = await hydrateFilesForPublications([id], 200);
       const liveFiles = filesMap.get(parseInt(id, 10)) || [];
@@ -264,6 +242,7 @@ class PublicationsService {
       row.has_scimag_file = liveFiles.some(f => f.scimag_id !== null && f.scimag_id !== undefined) ? 1 : 0;
       row.has_libgen_file = liveFiles.some(f => f.libgen_id !== null && f.libgen_id !== undefined) ? 1 : 0;
     } catch (filesError) {
+      degradedBlocks.push('files');
       logger.warn('Live files JOIN for publication failed; continuing without files', {
         publication_id: id,
         error: filesError.message
@@ -279,6 +258,7 @@ class PublicationsService {
       hydrateSubjectsForWorks([row.work_id]),
       fetchReviewRelations({ workId: row.work_id, publicationId: row.publication_id })
     ]);
+    if (reviewRelations.degraded) degradedBlocks.push('review_relations');
     row.authors_json = authorsMap.get(row.work_id) || [];
     row.subjects_json = subjectsMap.get(row.work_id) || [];
 
@@ -306,7 +286,13 @@ class PublicationsService {
     `, { replacements: [row.work_id, id], type: sequelize.QueryTypes.SELECT });
 
     const siblingIds = siblings.map(s => parseInt(s.publication_id, 10)).filter(Number.isFinite);
-    const siblingFilesMap = siblingIds.length ? await hydrateFilesForPublications(siblingIds, 500).catch(() => new Map()) : new Map();
+    const siblingFilesMap = siblingIds.length
+      ? await hydrateFilesForPublications(siblingIds, 500).catch((siblingFilesError) => {
+        degradedBlocks.push('siblings');
+        logger.warn('Sibling files fetch failed; continuing without them', { id, error: siblingFilesError.message });
+        return new Map();
+      })
+      : new Map();
     for (const sibling of siblings) {
       const files = siblingFilesMap.get(parseInt(sibling.publication_id, 10)) || [];
       sibling.has_files = files.length > 0 ? 1 : 0;
@@ -325,6 +311,7 @@ class PublicationsService {
           ? { resolved: citationData.references, unresolved: citationData.unresolved_references }
           : null;
       } catch (citationError) {
+        degradedBlocks.push('citations');
         logger.warn('Publication citations fetch failed', {
           id,
           work_id: row.work_id,
@@ -363,6 +350,9 @@ class PublicationsService {
     };
 
     const result = formatPublicationDetails(hydrated, extras);
+    if (degradedBlocks.length) {
+      return { data: result, meta: { degraded_blocks: degradedBlocks.sort() } };
+    }
 
     try {
       await cacheService.set(cacheKey, result, 7200);
@@ -370,7 +360,7 @@ class PublicationsService {
       logger.warn('Publication cache write failed', { id, error: cacheError.message });
     }
 
-    return result;
+    return { data: result };
   }
 
   async getPublicationByDoi(doi, options = {}) {
@@ -512,7 +502,6 @@ class PublicationsService {
     }
 
     const COUNT_BUDGET_MS = 2000;
-    const ESTIMATED_PUBLICATIONS_TOTAL = 7615582;
 
     const useFilesFastPath = filesFlag === 1 && where.length === 0 && orderClause === 'p.id DESC';
     if (filesFlag !== null && !useFilesFastPath) {
@@ -531,10 +520,10 @@ class PublicationsService {
         .then(([countRow]) => ({ total: parseInt(countRow?.total, 10) || 0, exact: true }))
         .catch((countError) => {
           if (!isStatementTimeout(countError)) throw countError;
-          return { total: ESTIMATED_PUBLICATIONS_TOTAL, exact: false };
+          return { total: estimatedPublicationsTotal(), exact: false };
         });
     } else if (effectiveWhere.length === 0) {
-      countPromise = Promise.resolve({ total: ESTIMATED_PUBLICATIONS_TOTAL, exact: false });
+      countPromise = Promise.resolve({ total: estimatedPublicationsTotal(), exact: false });
     } else {
       const countSql = `
         SELECT COUNT(*) AS total
@@ -550,7 +539,7 @@ class PublicationsService {
         .catch((countError) => {
           if (!isStatementTimeout(countError)) throw countError;
           logger.warn('Publications list count exceeded its budget; serving the corpus estimate', { budget_ms: COUNT_BUDGET_MS });
-          return { total: ESTIMATED_PUBLICATIONS_TOTAL, exact: false };
+          return { total: estimatedPublicationsTotal(), exact: false };
         }));
     }
 
@@ -660,30 +649,8 @@ class PublicationsService {
     const includeCitations = options.includeCitations !== false;
     const includeReferences = options.includeReferences !== false;
 
-    const doiCandidates = buildDoiCandidates(primaryDoi ? [primaryDoi] : []);
-    const incomingConditions = ['wr.cited_work_id = ?'];
-    const incomingReplacements = [workId];
-    if (doiCandidates.length) {
-      incomingConditions.push(`wr.cited_doi IN (${doiCandidates.map(() => '?').join(',')})`);
-      incomingReplacements.push(...doiCandidates);
-    }
-
     const incomingRows = includeCitations
-      ? await sequelize.query(`
-          SELECT
-            wr.citing_work_id,
-            MIN(wr.citation_type) AS citation_type,
-            CASE
-              WHEN SUM(CASE WHEN wr.status = 'RESOLVED' THEN 1 ELSE 0 END) > 0 THEN 'RESOLVED'
-              WHEN SUM(CASE WHEN wr.status = 'PENDING' THEN 1 ELSE 0 END) > 0 THEN 'PENDING'
-              ELSE 'FAILED'
-            END AS citation_status
-          FROM work_references wr
-          WHERE ${incomingConditions.map(cond => `(${cond})`).join(' OR ')}
-          GROUP BY wr.citing_work_id
-          ORDER BY MAX(wr.id) DESC
-          LIMIT 100
-        `, { replacements: incomingReplacements, type: sequelize.QueryTypes.SELECT })
+      ? await fetchCitingRows({ workId, dois: [primaryDoi], limit: 100 })
       : [];
 
     const outgoingResolvedRows = includeReferences

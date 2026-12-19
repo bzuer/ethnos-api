@@ -1,7 +1,7 @@
 const { Sequelize } = require('sequelize');
 const fs = require('fs');
 const path = require('path');
-try { require('dotenv').config({ path: '/etc/node-backend.env' }); } catch (_) {}
+try { require('dotenv').config({ path: '/etc/node-backend.env', quiet: true }); } catch (_) {}
 const { DEFAULT_MS } = require('../utils/db');
 
 const SESSION_STATEMENT_BUDGET = `SET SESSION max_statement_time = ${(DEFAULT_MS / 1000).toFixed(1)}`;

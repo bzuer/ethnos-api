@@ -787,6 +787,46 @@ describe('Integration smoke (real DB)', () => {
     });
   });
 
+  describe('Bounded institution and citation reads (2026-12-18)', () => {
+    const institutionId = 4550655;
+
+    test('large institutions page through every sort without repeating works', async () => {
+      for (const query of ['', 'sort_by=publication_year&sort_order=asc', 'sort_by=cited_by_count&sort_order=desc&cited_by_min=1', 'sort_by=references_count']) {
+        const seen = new Set();
+        for (const page of [1, 2]) {
+          const body = assertSuccess(await fetchJson(`/institutions/${institutionId}/works?limit=50&page=${page}&${query}`), `institution works ${query} page ${page}`);
+          assert.equal(body.meta.page_degraded, undefined, `page ${page} of "${query}" is complete`);
+          assert.equal(body.data.length, 50);
+          for (const row of body.data) {
+            assert.ok(!seen.has(row.id), `work ${row.id} repeated under "${query}"`);
+            seen.add(row.id);
+          }
+        }
+      }
+    });
+
+    test('citation order is descending and honours cited_by_min', async () => {
+      const body = assertSuccess(await fetchJson(`/institutions/${institutionId}/works?limit=100&sort_by=cited_by_count&cited_by_min=50`), 'institution works by citations');
+      const counts = body.data.map((row) => row.cited_by_count);
+      assert.ok(counts.every((value, index) => value >= 50 && (index === 0 || counts[index - 1] >= value)), 'cited_by_count descends and respects the bound');
+    });
+
+    test('the most cited work serves its citations, metrics and detail', async () => {
+      const top = assertSuccess(await fetchJson('/works?sort_by=cited_by_count&limit=1'), 'most cited work').data[0];
+      const citations = assertSuccess(await fetchJson(`/works/${top.id}/citations?limit=100`), 'citations');
+      assert.equal(new Set(citations.data.citing_works.map((row) => row.citing_work_id)).size, 100, '100 distinct citing works');
+      assert.equal(typeof citations.meta.pagination_total_exact, 'boolean');
+      const metrics = assertSuccess(await fetchJson(`/works/${top.id}/metrics`), 'metrics');
+      assert.ok(metrics.data.citation_metrics.total_citations_received >= citations.data.citing_works.length);
+      const detail = assertSuccess(await fetchJson(`/works/${top.id}`), 'detail');
+      assert.deepEqual(
+        detail.data.citations.cited_by.map((row) => row.work_id),
+        citations.data.citing_works.map((row) => row.citing_work_id),
+        'detail and /citations list the same newest citing works'
+      );
+    });
+  });
+
   describe('Venue and root regressions (2026-12-17)', () => {
     test('GET / reports every corpus total once the background count has run', async () => {
       let stats = null;

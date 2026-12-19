@@ -31,12 +31,12 @@ class PublicationsController {
       const includeCitations = parseBooleanFlag(req.query.include_citations);
       const includeReferences = parseBooleanFlag(req.query.include_references);
 
-      const publication = await publicationsService.getPublicationById(id, {
+      const result = await publicationsService.getPublicationById(id, {
         includeCitations,
         includeReferences
       });
 
-      if (!publication) {
+      if (!result) {
         return res.fail(`Publication with ID ${id} not found`, {
           statusCode: 404,
           code: ERROR_CODES.NOT_FOUND,
@@ -44,7 +44,7 @@ class PublicationsController {
         });
       }
 
-      return res.success(publication);
+      return res.success(result.data, { meta: result.meta });
     } catch (error) {
       logger.error('Error retrieving publication', {
         id: req.params.id,
@@ -118,12 +118,12 @@ class PublicationsController {
       const includeCitations = parseBooleanFlag(req.query.include_citations);
       const includeReferences = parseBooleanFlag(req.query.include_references);
 
-      const publication = await publicationsService.getPublicationByDoi(doi, {
+      const result = await publicationsService.getPublicationByDoi(doi, {
         includeCitations,
         includeReferences
       });
 
-      if (!publication) {
+      if (!result) {
         return res.fail('Publication not found for the given DOI', {
           statusCode: 404,
           code: ERROR_CODES.NOT_FOUND,
@@ -131,7 +131,7 @@ class PublicationsController {
         });
       }
 
-      return res.success(publication);
+      return res.success(result.data, { meta: result.meta });
     } catch (error) {
       logger.error('Error retrieving publication by DOI', {
         doi: req.params.doi,

@@ -152,40 +152,42 @@ const developmentFormat = winston.format.combine(
 );
 
 const configuredLevel = (process.env.LOG_LEVEL || 'info').toLowerCase();
+const buildFileTransports = () => [
+  new DailyRotateFile({
+    filename: 'logs/error-%DATE%.log',
+    datePattern: 'YYYY-MM-DD',
+    level: 'error',
+    maxSize: '20m',
+    maxFiles: '14d',
+    zippedArchive: true
+  }),
+  new DailyRotateFile({
+    filename: 'logs/combined-%DATE%.log',
+    datePattern: 'YYYY-MM-DD',
+    maxSize: '20m',
+    maxFiles: '7d',
+    zippedArchive: true
+  }),
+  new DailyRotateFile({
+    filename: 'logs/performance-%DATE%.log',
+    datePattern: 'YYYY-MM-DD',
+    level: 'info',
+    maxSize: '10m',
+    maxFiles: '3d',
+    zippedArchive: true,
+    format: winston.format.combine(
+      winston.format((info) => (info.response_time_ms || info.query_time_ms ? info : false))(),
+      winston.format.timestamp(),
+      winston.format.printf(({ timestamp, level, message, ...meta }) => `${timestamp} [${level}] ${message} ${JSON.stringify(sanitizeLogData(meta))}`)
+    )
+  })
+];
+
 const logger = winston.createLogger({
   level: configuredLevel,
   format: process.env.NODE_ENV === 'production' ? productionFormat : developmentFormat,
   defaultMeta: { service: 'ethnos.app' },
-  transports: [
-    new DailyRotateFile({
-      filename: 'logs/error-%DATE%.log',
-      datePattern: 'YYYY-MM-DD',
-      level: 'error',
-      maxSize: '20m',
-      maxFiles: '14d',
-      zippedArchive: true
-    }),
-    new DailyRotateFile({
-      filename: 'logs/combined-%DATE%.log',
-      datePattern: 'YYYY-MM-DD',
-      maxSize: '20m',
-      maxFiles: '7d',
-      zippedArchive: true
-    }),
-    new DailyRotateFile({
-      filename: 'logs/performance-%DATE%.log',
-      datePattern: 'YYYY-MM-DD',
-      level: 'info',
-      maxSize: '10m',
-      maxFiles: '3d',
-      zippedArchive: true,
-      format: winston.format.combine(
-        winston.format((info) => (info.response_time_ms || info.query_time_ms ? info : false))(),
-        winston.format.timestamp(),
-        winston.format.printf(({ timestamp, level, message, ...meta }) => `${timestamp} [${level}] ${message} ${JSON.stringify(sanitizeLogData(meta))}`)
-      )
-    })
-  ],
+  transports: process.env.NODE_ENV === 'test' ? [] : buildFileTransports(),
 });
 
 if (process.env.NODE_ENV !== 'production' && configuredLevel !== 'silent') {

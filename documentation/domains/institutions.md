@@ -237,8 +237,6 @@ GET /institutions/694519            # a FUNDER org (0 publications) — resolves
         "publication": { "id": 1129313489, "year": 2026, "doi": "10.1080/23268743.2026.2720648", "volume": null, "issue": null, "pages": "1-15", "open_access": true, "peer_reviewed": true },
         "venue": { "id": 1024441, "name": "Porn Studies", "abbreviated_name": "Porn Stud.", "type": "JOURNAL" },
         "authors": { "total_count": 6, "author_string": "Harrison Charles; Charlotte Courtois; Ummni Khan; Margaret Y Macdonald; Matthew Wysocki; Jean Ketterling", "authors_preview": ["Harrison Charles", "Charlotte Courtois", "Ummni Khan"] },
-        "grant_number": null,
-        "grant_numbers": null,
         "_links": { "self": "/works/24218470" }
       }
     ],
@@ -270,12 +268,12 @@ Identity, `location`, `identifiers` and the stored `metrics` are as in the list 
 | `production_summary.publication_trend[]` | `{ year, works_count }` | Up to 15 most recent years, newest first. |
 | `relationships.parents[]` / `children[]` / `related[]` | array | `{ id, name, type, country_code, _links.self }` from `organization_relationships` (read under a 200-row cap). |
 | `relationships.parents_count` / `children_count` / `related_count` | integer | Lengths of the arrays. |
-| `top_authors[]` | array | Up to 10 `{ person_id, preferred_name, works_count, latest_publication_year, _links.self }`; `works_count` = distinct works at this org by that person. |
+| `top_authors[]` | array | Up to 10 `{ person_id, preferred_name, works_count, latest_publication_year, _links.self }`; `works_count` = distinct works at this org by that person; ties are ordered by `person_id`. |
 | `recent_works[]` | array | Up to 10 affiliated works, newest latest-publication year first; same shape as the `/institutions/{id}/works` rows. |
 | `created_at` / `updated_at` | string(date-time) \| null | |
 | `_links.self` / `_links.works` / `_links.funded_works` | string | Navigation. |
 
-Each derived block runs under its own statement budget and degrades to empty if it fails. Measured 2026-10-14: `/institutions/4549817` ~1.5 s uncached, `/institutions/694519` ~0.3 s.
+Each derived block runs under its own statement budget. One that fails is served empty and named in `meta.degraded_blocks` (`publication_years`, `production_by_type`, `top_authors`, `recent_works`, `funding_role`, `relationships`), and that response is not cached. Measured 2026-10-14: `/institutions/4549817` ~1.5 s uncached, `/institutions/694519` ~0.3 s.
 
 ---
 
@@ -329,8 +327,6 @@ GET /institutions/4551628/works?open_access=true&cited_by_min=10&limit=20
       "publication": { "id": 4246722, "year": 1994, "doi": "10.1111/j.0033-0124.1994.00080.x", "volume": "46", "issue": "1", "pages": "80-89", "open_access": false, "peer_reviewed": true },
       "venue": { "id": 1014394, "name": "The Professional Geographer", "abbreviated_name": "Prof. Geogr.", "type": "JOURNAL" },
       "authors": { "total_count": 2, "author_string": "Kim England; Kim V L England", "authors_preview": ["Kim England", "Kim V L England"] },
-      "grant_number": null,
-      "grant_numbers": null,
       "_links": { "self": "/works/5774951" }
     }
   ],
@@ -366,8 +362,8 @@ This shape is shared by these rows, `recent_works[]` on the detail and `/funded-
 | `authors.total_count` | integer | Distinct contributors (persons) on the work. |
 | `authors.author_string` | string \| null | `; `-joined names, one per person (distinct person records that spell the same author differently both appear). |
 | `authors.authors_preview` | string[] | First 3 names. |
-| `grant_number` | string \| null | `null` on the affiliation surface and in `recent_works`; on `/funded-works` the lowest grant number of this funder on the work. |
-| `grant_numbers` | string[] \| null | `null` on the affiliation surface and in `recent_works`; on `/funded-works` every distinct grant number, sorted (`[]` when none is recorded). |
+| `grant_number` | string \| null | only on `/funded-works` (absent elsewhere): the lowest grant number of this funder on the work. |
+| `grant_numbers` | string[] \| null | only on `/funded-works` (absent elsewhere): every distinct grant number, sorted (`[]` when none is recorded). |
 | `_links.self` | string | `/works/{id}`. |
 
 `pagination.total` is the number of distinct affiliated works matching the filters (e.g. `4549817` → 24,839, equal to its stored `works_count`); the count runs under a 2.5 s budget and `meta.pagination_total_exact` flips to `false` with an estimated total if it fires. Full work detail is on [./works.md](./works.md) `GET /works/{id}`.

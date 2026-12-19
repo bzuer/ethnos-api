@@ -135,7 +135,7 @@ GET /publications?author=silva&subject=ritual
       "_links": { "self": "/publications/1129319242" }
     }
   ],
-  "pagination": { "page": 1, "limit": 1, "total": 7615582, "totalPages": 7615582, "hasNext": true, "hasPrev": false },
+  "pagination": { "page": 1, "limit": 1, "total": 7507204, "totalPages": 7507204, "hasNext": true, "hasPrev": false },
   "meta": {
     "engine": "MariaDB",
     "pagination_total_exact": false,
@@ -204,7 +204,7 @@ A capped full-text query (`GET /publications?q=ritual`) reports `"meta": { "engi
 ### Totals and degraded pages
 
 - `pagination.total` is exact (`meta.pagination_total_exact: true`) when its count finishes inside a 2 s budget. Measured 2026-10-14: `type=ARTICLE` → 7,055,450, `type=BOOK` → 396,140, `year_from=2015&year_to=2020` → 1,391,184, `language=pt` → 292,206, `venue=journal` → 1,913,840, `cited_by_min=50` → 53,459.
-- It is the fixed corpus estimate **7,615,582** (refreshed 2026-12-17) with `pagination_total_exact: false` on the unfiltered listing and whenever the count exceeds its budget (e.g. `has_files=false` alone). That fallback is the whole-corpus figure, not an approximation of the filtered set; treat `false` as "no usable total" and stop paging when `data.length < limit`.
+- It is the corpus total counted hourly in the background (7,507,204 on 2026-12-18) with `pagination_total_exact: false` on the unfiltered listing and whenever the count exceeds its budget (e.g. `has_files=false` alone). That fallback is the whole-corpus figure, not an approximation of the filtered set; treat `false` as "no usable total" and stop paging when `data.length < limit`.
 - Count outcomes are cached per filter set (an estimate for 10 minutes, an exact count for 1 hour), so only the first request for a filter waits on the count; its other pages and sorts reuse it.
 - **Full-text cap.** `q`/`author`/`subject` keep at most the first 5,000 matching works by relevance (`MANTICORE_PUBLICATIONS_WORK_CAP`). When the cap is hit the response sets `meta.fulltext_truncated: true`, `meta.fulltext_work_cap: 5000` and `pagination_total_exact: false`: the total counts the publications of those 5,000 works only (`q=ritual` → 4,976 publications, while 53,180 works match on `/works?q=ritual`). Below the cap the total is exact.
 - **Query revision.** When `q`/`author`/`subject` match no work, misspelled terms are corrected (and, failing that, the conflicting `q` term dropped) exactly as on [`/works`](./works.md#get-works), and `meta.query_revision` describes the revised query: `q=lkuiz fernando dias duarte` → 54 publications of the 56 works of `luiz fernando dias duarte`. Here `revised_total` counts matching works (capped at 5,000), not publications. Unlike `/works`, there is no first-page suggestion. A revision that could not complete sets `meta.query_revision_degraded: true` and the page is not cached. See [search › Query revision](./search.md#query-revision-typo-tolerance).
@@ -487,7 +487,7 @@ The reviewed book's own publication (`GET /publications/1128490006`, `type: "BOO
 - `citations` and `references` describe the **parent work**, so every manifestation of a work shows the same lists.
 - `files[]` and the `has_*` flags are read live from the `files` table; if that read fails the service logs it and returns an empty file list rather than failing the request.
 - For the work-level file roll-up, the venues roll-up and per-work metrics use [`GET /works/{id}`](./works.md); this endpoint is publication-scoped.
-- Every database statement is bounded (4.5 s); a detail request that exceeds it answers 503 `REQUEST_TIMEOUT` and can be retried. A first, uncached request for a heavily cited publication can take a few seconds.
+- Every database statement is bounded (4.5 s); a detail request that exceeds it answers 503 `REQUEST_TIMEOUT` and can be retried. If one block fails (`citations`, `files`, `review_relations`, `siblings`), the rest is served, the block is empty and named in `meta.degraded_blocks`, and the response is not cached, so a retry can be complete.
 
 ---
 

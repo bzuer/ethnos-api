@@ -113,7 +113,7 @@ const fetchReviewRelations = async ({ workId, publicationId = null }) => {
       publication_id: publicationId,
       error: error.message
     });
-    return emptyReviewRelations();
+    return { ...emptyReviewRelations(), degraded: true };
   }
 };
 
