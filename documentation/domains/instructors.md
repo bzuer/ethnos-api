@@ -317,7 +317,7 @@ Combined teaching and authorship analytics for one instructor. Returns **404 `IN
 | field (dot-path) | element shape / notes |
 |---|---|
 | `signatures[]` | `{ id, signature, works_with_signature }`: the person's signature, with the number of distinct works the person contributed to. |
-| `recent_authored_works[]` | Up to 10 distinct works the person contributed to (any role): `{ id, title, year, work_type, language, open_access, signature_text }`. `year`, `work_type` and `open_access` come from the work's latest publication; works without a year come last. `signature_text` is the person's current signature. |
+| `recent_authored_works[]` | Up to 10 distinct works the person contributed to (any role): `{ id, title, year, work_type, language, open_access, signature_text }`. `year`, `work_type` and `open_access` come from the work's shown publication; works without a year come last. `signature_text` is the person's current signature. |
 | `bibliography_usage_patterns[]` | Per reading type: `{ reading_type, works_count, courses_count }`. |
 | `most_used_authors_in_courses[]` | Top 15 contributors (any role) of the works in the instructor's bibliographies: `{ person_id, author_name, usage_count, courses_count }`. |
 | `subject_expertise[]` | Per vocabulary: `{ vocabulary, subjects_count, works_count, courses_count }`. |
@@ -383,7 +383,7 @@ Works used as bibliography across the instructor's courses, one row per work. Or
 |---|---|---|---|---|
 | `page` / `limit` / `offset` | integer | 1 / 10 / — | page 1..1000, limit 1..100, offset ≥ 0 | Pagination. |
 | `reading_type` | string | — | length 1–50 | Keep only bibliography entries of this type (`REQUIRED`, `RECOMMENDED`, `SUPPLEMENTARY`; case-insensitive). |
-| `year_from` / `year_to` | integer | — | 1900 .. next year | Bounds on the year of the work's latest publication. |
+| `year_from` / `year_to` | integer | — | 1900 .. next year | Keep works with a publication dated in the range; the row then shows one of those publications. |
 
 **Example response** (empty today)
 
@@ -407,10 +407,10 @@ Works used as bibliography across the instructor's courses, one row per work. Or
 |---|---|---|
 | `data[].work_id` | integer | `works.id`; see [works](./works.md). |
 | `data[].title` | string \| null | Work title. |
-| `data[].publication_year` | integer \| null | Year of the work's latest publication (highest `publications.id`). |
+| `data[].publication_year` | integer \| null | Year of the work's [shown publication](../00-conventions.md#publication-shown-for-a-work). |
 | `data[].language` | string \| null | `works.language`. |
-| `data[].document_type` | string \| null | `type` of that latest publication. |
-| `data[].open_access` | boolean | Open-access flag of that latest publication. |
+| `data[].document_type` | string \| null | `type` of that shown publication. |
+| `data[].open_access` | boolean | Open-access flag of that shown publication. |
 | `data[].reading_type` | string \| null | Highest-priority reading type the work has across the instructor's courses (`REQUIRED` > `RECOMMENDED` > `SUPPLEMENTARY`). |
 | `data[].reading_types` | string[] | Every distinct reading type, in the same priority order. |
 | `data[].author_count` | integer | Distinct contributors (people) on the work. |

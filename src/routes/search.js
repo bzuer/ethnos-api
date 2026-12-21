@@ -101,7 +101,8 @@ const validateWorksSearch = [
  *       `_` and whitespace reach the engine (everything else separates words, no operators
  *       or wildcards) and every term is required. The `authors` field holds AUTHOR-role
  *       contributors only. Pages beyond the first 100,000 full-text matches return 400.
- *       Each row shows the latest publication matching the filters. Requests with `q`
+ *       Each row shows one publication among those matching the filters: the one with a DOI
+ *       first, then the latest year, then the highest id. Requests with `q`
  *       are recorded for /search/popular.
  *       When a text query matches nothing, misspelled terms are corrected against the
  *       Manticore dictionary and, failing that, the `q` term that conflicts with the others is

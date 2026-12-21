@@ -10,7 +10,7 @@ module.exports = {
       "publication_id": {
         "type": "integer",
         "nullable": true,
-        "description": "Latest publication matching the filters (highest id among the matching ones; without publication filters, the latest publication)."
+        "description": "Publication shown for the work, among those matching the filters: the one with a DOI first, then the latest year, then the highest id. Without publication filters it equals the work's primary_publication_id."
       },
       "publications_count": {
         "type": "integer",
@@ -46,7 +46,7 @@ module.exports = {
           "EDITORIAL",
           "OTHER"
         ],
-        "description": "Displayed work type from the latest publication."
+        "description": "Displayed work type from the shown publication."
       },
       "language": {
         "type": "string",
@@ -261,7 +261,7 @@ module.exports = {
       "primary_publication_id": {
         "type": "integer",
         "nullable": true,
-        "description": "Primary publication. Picker: latest year, then has files, then highest id; can differ from a list card's publication_id."
+        "description": "Primary publication: the one with a DOI first, then the latest year, then the highest id. A list card without publication filters shows the same one."
       },
       "primary_publication": {
         "type": "object",
@@ -1548,7 +1548,7 @@ module.exports = {
           "EDITORIAL",
           "OTHER"
         ],
-        "description": "Publication type of the citing work's latest publication."
+        "description": "Publication type of the citing work's shown publication."
       },
       "publication_year": {
         "type": "integer",
@@ -1828,7 +1828,7 @@ module.exports = {
           "EDITORIAL",
           "OTHER"
         ],
-        "description": "Latest publication type of the work."
+        "description": "Type of the shown publication of the work."
       },
       "publication_year": {
         "type": "integer",
@@ -1990,7 +1990,7 @@ module.exports = {
           "EDITORIAL",
           "OTHER"
         ],
-        "description": "Type of the work's latest publication."
+        "description": "Type of the work's shown publication."
       },
       "publication_year": {
         "type": "integer",
@@ -2676,7 +2676,7 @@ module.exports = {
       "publication_year": {
         "type": "integer",
         "nullable": true,
-        "description": "Year of the work's latest publication."
+        "description": "Year of the work's shown publication."
       },
       "venue_name": {
         "type": "string",
@@ -3188,7 +3188,7 @@ module.exports = {
       },
       "recent_works": {
         "type": "array",
-        "description": "Up to 10 works, one row per work, latest publication year DESC (NULL last), then id DESC.",
+        "description": "Up to 10 works, one row per work, by year of the shown publication DESC (NULL last), then id DESC.",
         "items": {
           "type": "object",
           "properties": {
@@ -3206,7 +3206,7 @@ module.exports = {
             "type": {
               "type": "string",
               "nullable": true,
-              "description": "Type of the latest publication."
+              "description": "Type of the shown publication."
             },
             "language": {
               "type": "string",
@@ -3340,7 +3340,7 @@ module.exports = {
       "type": {
         "type": "string",
         "nullable": true,
-        "description": "Type of the latest publication."
+        "description": "Type of the shown publication."
       },
       "language": {
         "type": "string",
@@ -4203,7 +4203,7 @@ module.exports = {
           },
           "top_publications": {
             "type": "array",
-            "description": "Most cited works in the venue, one row per work with its latest publication there (always present, possibly empty; no include flag; up to 10).",
+            "description": "Most cited works in the venue, one row per work with one publication of it there (always present, possibly empty; no include flag; up to 10).",
             "items": {
               "type": "object",
               "properties": {
@@ -4347,7 +4347,7 @@ module.exports = {
   },
   "VenueWork": {
     "type": "object",
-    "description": "A work published in a venue, as returned by GET /venues/{id}/works: one row per work, showing its latest publication in the venue that matches the filters. Note the publication year is keyed `year` (not publication_year).",
+    "description": "A work published in a venue, as returned by GET /venues/{id}/works: one row per work, showing one publication in the venue that matches the filters. Note the publication year is keyed `year` (not publication_year).",
     "properties": {
       "id": {
         "type": "integer",
@@ -4355,7 +4355,7 @@ module.exports = {
       },
       "publication_id": {
         "type": "integer",
-        "description": "Representative publication of the work in this venue (highest year, then highest id, among the matching ones)."
+        "description": "Representative publication of the work in this venue (among the matching ones: the one with a DOI first, then the latest year, then the highest id)."
       },
       "venue_publications_count": {
         "type": "integer",
@@ -5048,7 +5048,7 @@ module.exports = {
   },
   "AffiliatedWork": {
     "type": "object",
-    "description": "A work row from /institutions/{id}/works, /institutions/{id}/funded-works, and OrganizationDetail.recent_works. grant_number is always present as a key: null on the affiliation surface, populated (where recorded) on funded-works. The displayed publication is the latest matching publication when publication filters are given, else the latest publication.",
+    "description": "A work row from /institutions/{id}/works, /institutions/{id}/funded-works, and OrganizationDetail.recent_works. grant_number is always present as a key: null on the affiliation surface, populated (where recorded) on funded-works. The displayed publication is, among those matching the publication filters, the one with a DOI first, then the latest year, then the highest id.",
     "properties": {
       "id": {
         "type": "integer",
@@ -5064,7 +5064,7 @@ module.exports = {
       "type": {
         "type": "string",
         "nullable": true,
-        "description": "Work type from the latest publication, e.g. ARTICLE, BOOK, CHAPTER, THESIS, CONFERENCE, PREPRINT, DATASET, OTHER."
+        "description": "Work type from the shown publication, e.g. ARTICLE, BOOK, CHAPTER, THESIS, CONFERENCE, PREPRINT, DATASET, OTHER."
       },
       "language": {
         "type": "string",
@@ -5074,16 +5074,16 @@ module.exports = {
       "doi": {
         "type": "string",
         "nullable": true,
-        "description": "DOI of the latest publication."
+        "description": "DOI of the shown publication."
       },
       "publication_year": {
         "type": "integer",
         "nullable": true,
-        "description": "Latest publication year."
+        "description": "Year of the shown publication."
       },
       "open_access": {
         "type": "boolean",
-        "description": "Open-access flag of the latest publication."
+        "description": "Open-access flag of the shown publication."
       },
       "peer_reviewed": {
         "type": "boolean"
@@ -5099,7 +5099,7 @@ module.exports = {
       "publication": {
         "type": "object",
         "nullable": true,
-        "description": "Latest publication.",
+        "description": "Shown publication.",
         "properties": {
           "id": {
             "type": "integer",
@@ -6289,7 +6289,7 @@ module.exports = {
       "publication_year": {
         "type": "integer",
         "nullable": true,
-        "description": "From the latest publication (highest publications.id)."
+        "description": "From the shown publication (the one with a DOI first, then the latest year, then the highest id)."
       },
       "language": {
         "type": "string",
@@ -6299,11 +6299,11 @@ module.exports = {
       "document_type": {
         "type": "string",
         "nullable": true,
-        "description": "From the latest publication (highest publications.id)."
+        "description": "From the shown publication (the one with a DOI first, then the latest year, then the highest id)."
       },
       "open_access": {
         "type": "boolean",
-        "description": "From the latest publication (highest publications.id)."
+        "description": "From the shown publication (the one with a DOI first, then the latest year, then the highest id)."
       },
       "reading_type": {
         "type": "string",
@@ -6735,7 +6735,7 @@ module.exports = {
       "publication_year": {
         "type": "integer",
         "nullable": true,
-        "description": "From the work's latest publication."
+        "description": "From the work's shown publication."
       },
       "language": {
         "type": "string",
@@ -7000,7 +7000,7 @@ module.exports = {
       },
       "recent_authored_works": {
         "type": "array",
-        "description": "Up to 10 distinct works of any role; year/type/open access from the latest publication; NULL years last.",
+        "description": "Up to 10 distinct works of any role; year/type/open access from the shown publication; NULL years last.",
         "items": {
           "type": "object",
           "properties": {
@@ -7341,7 +7341,7 @@ module.exports = {
       "type": {
         "type": "string",
         "nullable": true,
-        "description": "Publication type of the latest publication (ARTICLE, BOOK, CHAPTER, ...)."
+        "description": "Publication type of the shown publication (ARTICLE, BOOK, CHAPTER, ...)."
       },
       "language": {
         "type": "string",
@@ -7355,7 +7355,7 @@ module.exports = {
       "open_access": {
         "type": "boolean",
         "nullable": true,
-        "description": "Convenience flag from the latest publication."
+        "description": "Convenience flag from the shown publication."
       },
       "authorship": {
         "type": "object",
@@ -7395,7 +7395,7 @@ module.exports = {
           "year": {
             "type": "integer",
             "nullable": true,
-            "description": "Year of the latest publication; works without one sort last."
+            "description": "Year of the shown publication; works without one sort last."
           },
           "journal": {
             "type": "string",
@@ -7509,12 +7509,12 @@ module.exports = {
       "publication_year": {
         "type": "integer",
         "nullable": true,
-        "description": "From the latest publication (highest publications.id)."
+        "description": "From the shown publication (the one with a DOI first, then the latest year, then the highest id)."
       },
       "open_access": {
         "type": "boolean",
         "nullable": true,
-        "description": "From the latest publication (highest publications.id)."
+        "description": "From the shown publication (the one with a DOI first, then the latest year, then the highest id)."
       },
       "language": {
         "type": "string",
@@ -7524,7 +7524,7 @@ module.exports = {
       "document_type": {
         "type": "string",
         "nullable": true,
-        "description": "From the latest publication (highest publications.id).",
+        "description": "From the shown publication (the one with a DOI first, then the latest year, then the highest id).",
         "enum": [
           "ARTICLE",
           "BOOK",
@@ -7586,17 +7586,17 @@ module.exports = {
             "publication_year": {
               "type": "integer",
               "nullable": true,
-              "description": "Latest publication year."
+              "description": "Year of the shown publication."
             },
             "open_access": {
               "type": "boolean",
               "nullable": true,
-              "description": "Open-access flag from the latest publication."
+              "description": "Open-access flag from the shown publication."
             },
             "document_type": {
               "type": "string",
               "nullable": true,
-              "description": "Latest publication type enum.",
+              "description": "Type of the shown publication.",
               "enum": [
                 "ARTICLE",
                 "BOOK",
@@ -7661,7 +7661,7 @@ module.exports = {
             "avg_publication_year": {
               "type": "string",
               "nullable": true,
-              "description": "DECIMAL string: mean year of each entry's latest publication."
+              "description": "DECIMAL string: mean year of each entry's shown publication."
             }
           }
         }
@@ -7701,7 +7701,7 @@ module.exports = {
             "document_type": {
               "type": "string",
               "nullable": true,
-              "description": "Latest publication type enum.",
+              "description": "Type of the shown publication.",
               "enum": [
                 "ARTICLE",
                 "BOOK",
@@ -7813,7 +7813,7 @@ module.exports = {
           "avg_publication_year": {
             "type": "string",
             "nullable": true,
-            "description": "DECIMAL string: mean year of each entry's latest publication."
+            "description": "DECIMAL string: mean year of each entry's shown publication."
           }
         }
       }

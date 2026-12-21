@@ -93,8 +93,8 @@ const validateBibliographyAnalysis = [
  *     summary: List bibliography entries (course readings)
  *     description: >-
  *       Lists course-reading assignments, one row per (course_id, work_id), joined from the
- *       course_bibliography table across courses, works and each work's latest publication (highest
- *       publications.id). Fixed sort: course year DESC, then semester, week_number, reading_type, title,
+ *       course_bibliography table across courses, works and each work's shown publication (the one
+ *       with a DOI first, then the latest year, then the highest id). Fixed sort: course year DESC, then semester, week_number, reading_type, title,
  *       course id, work id (not client-controllable). Light mode is enabled automatically whenever none
  *       of course_id/instructor_id/search is supplied, so the default bare listing returns author_count
  *       and instructors as null; those two fields are only populated on the filtered (non-light) path.
@@ -206,7 +206,7 @@ router.get('/', validateBibliographyList, bibliographyController.getBibliography
  *     description: >-
  *       Aggregate analytics over course bibliographies: most-reused works, per-year trends, and
  *       reading-type / document-type distributions. Publication fields and document types come from
- *       each work's latest publication (highest publications.id); averages are DECIMAL strings.
+ *       each work's shown publication (DOI first, then latest year, then highest id); averages are DECIMAL strings.
  *       Returns a single object (no pagination envelope). Cached for 1 hour.
  *     tags: [Bibliography]
  *     parameters:

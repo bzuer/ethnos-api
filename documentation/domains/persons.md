@@ -241,15 +241,15 @@ Full researcher profile: metrics, identifiers, primary affiliation, authorship p
 
 **`top_collaborators[]`**: top 10 co-contributors by shared works: `{ person_id, preferred_name, shared_works_count }`.
 
-**`recent_works[]`**: up to 10 works, **one row per work**. They are ordered by the year of the latest publication, newest first with NULL years last, then by work id.
+**`recent_works[]`**: up to 10 works, **one row per work**. They are ordered by the year of the shown publication, newest first with NULL years last, then by work id.
 
 | field | type | notes |
 |---|---|---|
 | `id` | integer | Work id → `/works/{id}`. |
 | `title` / `subtitle` | string \| null | |
-| `type` | string \| null | Type of the latest publication. |
+| `type` | string \| null | Type of the shown publication. |
 | `language` | string \| null | ISO 639-1. |
-| `publication_year` | integer \| null | Year of the latest publication. |
+| `publication_year` | integer \| null | Year of the shown publication. |
 | `doi` | string \| null | |
 | `open_access` | boolean | |
 | `role` | string | Highest-ranked role this person holds on the work: `AUTHOR` > `EDITOR` > `TRANSLATOR` > `REVIEWER`. |
@@ -275,7 +275,7 @@ Every work the person contributed to, in any role, paginated with **one row per 
 |---|---|---|---|---|
 | `page` / `limit` / `offset` | integer | 1 / 10 / — | `limit` 1–100 | Pagination. |
 | `role` | string | — | `AUTHOR` \| `EDITOR` \| `TRANSLATOR` \| `REVIEWER` (case-insensitive) | Keep works where the person holds this role. `authorship.roles` still lists every role the person holds. |
-| `year_from` / `year_to` | integer | — | ≥ 1000 | Inclusive bounds on the year of the displayed (latest) publication. A work without a year counts as year 0: `year_from` excludes it, while `year_to` alone keeps it. |
+| `year_from` / `year_to` | integer | — | ≥ 1000 | Inclusive bounds: keep works with a publication dated in the range, and show one of those publications ([shown publication](../00-conventions.md#publication-shown-for-a-work)). A publication without a year counts as year 0: `year_from` excludes it, while `year_to` alone keeps it. |
 | `cited_by_min` / `cited_by_max` | integer | — | ≥ 0 | Inclusive bounds on `works.citation_count` (aliases `citation_count_min` / `citation_count_max`). |
 | `sort_by` | string | `publication_year` | `cited_by_count`, `references_count`, `publication_year` (aliases `citation_count`, `reference_count`, `year`) | Primary sort key. Invalid → 400. |
 | `sort_order` | string | `DESC` | `ASC` \| `DESC` | Direction. On the year sort, works without a year come last in both directions. The citation and reference sorts break ties on year (newest first, NULL last), then on work id `DESC`. |
@@ -328,18 +328,18 @@ GET /persons/3589585/works?year_from=2000&year_to=2020
 | `id` | integer | Work id → `/works/{id}`. |
 | `title` / `subtitle` | string \| null | |
 | `abstract` | string \| null | Full text, can be long. |
-| `type` | string \| null | Type of the latest publication. |
+| `type` | string \| null | Type of the shown publication. |
 | `language` | string \| null | ISO 639-1. |
-| `doi` | string \| null | Latest publication. |
-| `publication_year` | integer \| null | Year of the latest publication. |
-| `open_access` | boolean | Latest publication. |
+| `doi` | string \| null | Shown publication. |
+| `publication_year` | integer \| null | Year of the shown publication. |
+| `open_access` | boolean | Shown publication. |
 | `cited_by_count` / `references_count` | integer | `works.citation_count` / `works.reference_count`. |
 | `authorship.role` | string | Highest-ranked role the person holds on the work. |
 | `authorship.roles` | string[] | Every role held, complete even under a `role` filter. For example, person 416317 with `role=TRANSLATOR` returns work 2687677 with `role: "EDITOR"` and `roles: ["EDITOR","TRANSLATOR"]`. |
 | `authorship.position` | integer \| null | Position within `authorship.role` (1-based per role). |
 | `authorship.is_corresponding` | boolean | Corresponding flag on any of the person's authorships of the work. |
-| `publication.{year,volume,issue,pages,open_access}` | | Latest publication. `publication.year` duplicates `publication_year`. |
-| `publication.journal` | string \| null | Venue name of the latest publication (no abbreviation on this endpoint). |
+| `publication.{year,volume,issue,pages,open_access}` | | Shown publication. `publication.year` duplicates `publication_year`. |
+| `publication.journal` | string \| null | Venue name of the shown publication (no abbreviation on this endpoint). |
 | `authors.total_count` | integer | Distinct people credited on the work, across every role. |
 | `authors.author_string` | string \| null | `; `-joined names of every contributor (not just this person), deduplicated by person, AUTHOR first. |
 | `created_at` | ISO date-time | Work record creation. |

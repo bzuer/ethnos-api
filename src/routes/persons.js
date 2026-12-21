@@ -266,8 +266,8 @@ const validateSignaturesQuery = [
  *       Every work the person contributed to in any role, one row per work.
  *       `authorship.role` is the highest-ranked role held, `authorship.roles` lists every
  *       role (complete even under a `role` filter) and `authorship.position` is the
- *       position within that role. Displayed publication fields come from the latest
- *       publication. Counts are exact; 404 when the person does not exist.
+ *       position within that role. Displayed publication fields come from one
+ *       publication: DOI first, then latest year, then highest id. Counts are exact; 404 when the person does not exist.
  *     tags: [Persons]
  *     parameters:
  *       - in: path
@@ -292,16 +292,16 @@ const validateSignaturesQuery = [
  *           type: integer
  *           minimum: 1000
  *         description: >-
- *           Inclusive lower bound on the year of the latest publication; works without a
- *           year are excluded.
+ *           Keep works with a publication dated in or after this year, and show one that
+ *           matches; publications without a year never match.
  *       - in: query
  *         name: year_to
  *         schema:
  *           type: integer
  *           minimum: 1000
  *         description: >-
- *           Inclusive upper bound on the year of the latest publication; works without a
- *           year count as year 0 and are kept.
+ *           Keep works with a publication dated in or before this year, and show one that
+ *           matches; publications without a year count as year 0 and match.
  *       - in: query
  *         name: cited_by_min
  *         schema:

@@ -264,7 +264,7 @@ GET /subjects/341907/hierarchy     # a root -> single-element array
 
 ## `GET /subjects/{id}/works`
 
-Works tagged with this subject (via `work_subjects`), newest work id first. Cached 30 minutes (`subject:{id}:works:v3:{filters}`); degraded pages are not cached. Every filter is applied while selecting the page of work ids, so a page is never emptied by filtering after pagination.
+Works tagged with this subject (via `work_subjects`), newest work id first. Cached 30 minutes (`subject:{id}:works:v4:{filters}`); degraded pages are not cached. Every filter is applied while selecting the page of work ids, so a page is never emptied by filtering after pagination.
 
 **Path parameters:** `id` (integer ≥ 1, required).
 
@@ -355,7 +355,7 @@ GET /subjects/2539705/works?year_from=2020&limit=2     # small subject: exact fi
 | data[].title | string \| null | Work title. |
 | data[].publication_year | int \| null | `MAX(year)` over the work's publications. When `year_*` / `document_type` filters are set, only the publications that satisfy them count. |
 | data[].language | string \| null | `works.language` (ISO 639-1). |
-| data[].document_type | string \| null | `type` of the newest (highest id) of those publications. |
+| data[].document_type | string \| null | `type` of the [shown publication](../00-conventions.md#publication-shown-for-a-work) among those publications. |
 | data[].open_access | bool \| null | `true` if any of those publications is open access. |
 | data[].relevance_score | number \| null | `work_subjects.relevance_score`; a uniform placeholder `1` today. |
 | data[].assigned_by | string \| null | Provenance of the tag, e.g. `AUTHOR`. |

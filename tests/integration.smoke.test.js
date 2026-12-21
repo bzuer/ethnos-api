@@ -866,6 +866,39 @@ describe('Integration smoke (real DB)', () => {
     });
   });
 
+  describe('Publication shown for a work (2026-12-20)', () => {
+    const severalPublications = async (query) => {
+      const { data } = assertSuccess(await fetchJson(`/works?limit=100&${query}`), `/works?${query}`);
+      return data.filter((row) => row.publications_count > 1);
+    };
+
+    test('without filters a card and the page of its work show the same publication', async () => {
+      const cards = await severalPublications('sort_by=cited_by_count');
+      assert.ok(cards.length > 0, 'the most cited works include some with several publications');
+      for (const card of cards) {
+        const { data: work } = assertSuccess(await fetchJson(`/works/${card.id}?include_citations=false&include_references=false`), `work ${card.id}`);
+        assert.equal(card.publication_id, work.primary_publication_id, `publication of work ${card.id}`);
+        assert.equal(card.doi, work.doi, `DOI of work ${card.id}`);
+        assert.equal(Boolean(work.doi), work.publications.some((entry) => entry.identifiers.doi), `work ${card.id} shows a DOI when it has one`);
+      }
+    });
+
+    test('a filtered card shows a publication that matches the filter', async () => {
+      const cards = await severalPublications('type=ARTICLE&year_to=1995&sort_by=cited_by_count');
+      assert.ok(cards.length > 0, 'the filter keeps works with several publications');
+      for (const card of cards) {
+        assert.equal(card.type, 'ARTICLE');
+        assert.ok(card.publication_year <= 1995, `work ${card.id} shows ${card.publication_year}`);
+      }
+    });
+
+    test('a year bound on the works of a person keeps every work with a publication in the range', async () => {
+      const bounded = assertSuccess(await fetchJson('/persons/10661218/works?year_from=2000&year_to=2010&limit=100'), 'bounded person works');
+      assert.ok(bounded.data.length > 0);
+      assert.ok(bounded.data.every((row) => row.publication_year >= 2000 && row.publication_year <= 2010));
+    });
+  });
+
   describe('Venue and root regressions (2026-12-17)', () => {
     test('GET / reports every corpus total once the background count has run', async () => {
       let stats = null;

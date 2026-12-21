@@ -188,7 +188,7 @@ class SignaturesService {
     const offset = Math.max(0, parseInt(options.offset, 10) || 0);
     const page = Math.floor(offset / limit) + 1;
 
-    const cacheKey = `signature:${signatureId}:works:v3:${limit}:${offset}`;
+    const cacheKey = `signature:${signatureId}:works:v4:${limit}:${offset}`;
     
     try {
       const cached = await cacheService.get(cacheKey);

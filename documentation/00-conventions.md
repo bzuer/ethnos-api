@@ -217,7 +217,15 @@ With `sort_by` omitted: `/works`, `/works/showcase` and filter-only search defau
 `autocorrect` (bool, default `true`) on `/works`, `/publications`, `/persons` and `/search/{works,advanced,global,persons}`. With the default, a full-text query that matches nothing is served corrected or relaxed. `false` serves the literal query and returns the revision as a suggestion only; use it for a "search instead for …" link.
 
 ### Common filters
-`type` (per the domain's enum, case-insensitive), `language` (ISO 639-1), `year_from` / `year_to` (from year 1000), `open_access` (bool), `peer_reviewed` (bool). Booleans accept `true`/`false`/`1`/`0`. Empty-string params (`param=`) are treated as absent. On work listings a publication-level filter matches if **any** publication matches, and the row shows the latest **matching** publication.
+`type` (per the domain's enum, case-insensitive), `language` (ISO 639-1), `year_from` / `year_to` (from year 1000), `open_access` (bool), `peer_reviewed` (bool). Booleans accept `true`/`false`/`1`/`0`. Empty-string params (`param=`) are treated as absent. On work listings a publication-level filter matches if **any** publication matches, and the row shows one of the **matching** publications (next section).
+
+### Publication shown for a work
+A work can hold several publications, and it is normal for one to have a DOI and another none (the e-book is registered, the hardback is not). Wherever a response shows one publication for a work, it is chosen by one rule: **the registered publication first (it has a DOI), then the latest year, then the highest publication id**, among the publications that match the request's filters.
+
+- A work that has a DOI is never shown without one, unless a filter excludes the registered publication.
+- Without publication filters, a list row shows the `primary_publication` of `/works/{id}`.
+- With filters, the row shows a publication that matches them, so it can differ from the work page.
+- The shown year is not always the work's latest: a registered 2024 edition is shown before an unregistered 2026 one. The year sorts of `/works`, `/venues/{id}/works` and `/institutions/{id}/works` use the latest year (42 works had an older year shown, measured 2026-12-20).
 
 ---
 

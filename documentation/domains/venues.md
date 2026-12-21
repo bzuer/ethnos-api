@@ -551,7 +551,7 @@ Everything in the `/venues` list-item table above applies unchanged (same `ident
 | `top_authors[].best_position` | integer\|null | best (lowest) author position achieved |
 | `top_authors[].is_corresponding` | boolean\|null | ever corresponding author here |
 | **`top_publications[]`** | array | **no include flag**; always present (possibly empty); the 10 most cited **works** of the venue, one row each, ordered by citations DESC, latest year DESC, work id DESC |
-| `top_publications[].publication_id` | integer | the work's latest publication in the venue → [publications](./publications.md) |
+| `top_publications[].publication_id` | integer | the work's shown publication in the venue → [publications](./publications.md) |
 | `top_publications[].work_id` | integer | → [works](./works.md) |
 | `top_publications[].title` | string | |
 | `top_publications[].publication_year` | integer\|null | keyed `publication_year` |
@@ -561,7 +561,7 @@ Everything in the `/venues` list-item table above applies unchanged (same `ident
 | `top_publications[].venue_publications_count` | integer | publications of this work in the venue |
 | **`recent_works[]`** | array | gated by `include_recent_works`; one row per work, ordered by latest publication year DESC, then work id DESC — exactly page 1 of `/venues/{id}/works` |
 | `recent_works[].id` | integer | work id |
-| `recent_works[].publication_id` | integer | the work's latest publication in the venue |
+| `recent_works[].publication_id` | integer | the work's shown publication in the venue |
 | `recent_works[].venue_publications_count` | integer | publications of this work in the venue |
 | `recent_works[].title` | string\|null | |
 | `recent_works[].subtitle` | string\|null | |
@@ -591,7 +591,7 @@ Everything in the `/venues` list-item table above applies unchanged (same `ident
 
 ## `GET /venues/{id}/works`
 
-Works published in the venue, **one row per work**. A work holding several publications in the venue (3,403 venues had such works on 2026-12-17) is listed once, showing its latest publication there among those matching the filters (highest year, then highest id); `venue_publications_count` says how many it holds. Until 2026-12-17 this listing returned one row per publication, so those works repeated and the total counted publications. Honours the standard work sort/citation-filter contract; filters match any publication of the work in the venue (`meta.match_mode = "any_publication"`). Rows use a **distinct venue-work shape** (not the generic Work schema) and — note — key the year as `year`, not `publication_year`. Existence-guarded.
+Works published in the venue, **one row per work**. A work holding several publications in the venue (3,403 venues had such works on 2026-12-17) is listed once, showing one of its publications there among those matching the filters: the one with a DOI first, then the latest year, then the highest id; `venue_publications_count` says how many it holds. Until 2026-12-17 this listing returned one row per publication, so those works repeated and the total counted publications. Honours the standard work sort/citation-filter contract; filters match any publication of the work in the venue (`meta.match_mode = "any_publication"`). Rows use a **distinct venue-work shape** (not the generic Work schema) and — note — key the year as `year`, not `publication_year`. Existence-guarded.
 
 ### Path parameters
 
@@ -670,7 +670,7 @@ GET /venues/1012121/works?year=2024
 | field (dot-path) | type | notes |
 |---|---|---|
 | `id` | integer | work id → [works](./works.md) |
-| `publication_id` | integer | the work's latest publication in the venue among those matching the filters → [publications](./publications.md) |
+| `publication_id` | integer | the work's shown publication in the venue among those matching the filters → [publications](./publications.md) |
 | `venue_publications_count` | integer | publications of this work in the venue matching the filters (above 1 when the same work was ingested more than once) |
 | `title` | string\|null | |
 | `subtitle` | string\|null | |

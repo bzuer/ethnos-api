@@ -7,7 +7,7 @@ const {
   formatOrganizationDetails,
   formatAffiliatedWork
 } = require('../dto/organization.dto');
-const { withTimeout, isStatementTimeout } = require('../utils/db');
+const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
 const { hydrateAuthorNamesForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
 const homepageStats = require('./homepageStats.service');
 
@@ -25,7 +25,6 @@ const PAGE_DEGRADED_NOTE = 'The page exceeded its time budget; narrow the filter
 
 const AFFILIATED_CORPUS = 'SELECT DISTINCT a.work_id FROM authorships a WHERE a.affiliation_id = :organizationId';
 const FUNDED_CORPUS = 'SELECT DISTINCT f.work_id FROM funding f WHERE f.funder_id = :organizationId';
-const LATEST_PUBLICATION_YEAR = 'MAX(p.id * 100000 + COALESCE(p.year, 0)) % 100000';
 
 const LIST_SORT_COLUMNS = {
   works_count: 'o.publication_count',
@@ -44,6 +43,8 @@ const LIST_SORT_COLUMNS = {
 };
 
 const ASCENDING_DEFAULT_SORTS = new Set(['name', 'id']);
+
+const qualifyConditions = (alias, conditions) => conditions.map((condition) => `${alias}.${condition}`).join(' AND ');
 
 function toNonNegativeInt(value) {
   if (value === undefined || value === null || value === '') return null;
@@ -283,7 +284,7 @@ class OrganizationsService {
     const includeWorks = toBooleanFlag(options.include_works, true);
     const includeRelationships = toBooleanFlag(options.include_relationships, true);
 
-    const cacheKey = `organization:v8:${id}:${[
+    const cacheKey = `organization:v9:${id}:${[
       includeProduction ? 1 : 0,
       includeAuthors ? 1 : 0,
       includeWorks ? 1 : 0,
@@ -409,16 +410,17 @@ class OrganizationsService {
   }
 
   async loadRecentWorks(id) {
+    const filters = this.buildWorkFilters();
     const pageRows = await this.selectCorpusPage({
       corpusSql: AFFILIATED_CORPUS,
       organizationId: id,
       sort: this.buildWorksSort(),
-      filters: this.buildWorkFilters(),
+      filters,
       limit: RECENT_WORKS_LIMIT,
       offset: 0,
       corpusSize: Infinity
     });
-    return this.hydrateCorpusRows(pageRows);
+    return this.hydrateCorpusRows(pageRows, filters);
   }
 
   async loadFundingRole(id) {
@@ -491,7 +493,7 @@ class OrganizationsService {
       case 'publication_year':
       case 'year':
         return {
-          clause: `${LATEST_PUBLICATION_YEAR} ${sortDir}, corpus.work_id DESC`,
+          clause: `MAX(p.year) ${sortDir}, corpus.work_id DESC`,
           by: 'publication_year',
           order: sortDir
         };
@@ -499,7 +501,7 @@ class OrganizationsService {
         return { clause: `corpus.work_id ${sortDir}`, by: 'id', order: sortDir };
       default:
         return {
-          clause: `${LATEST_PUBLICATION_YEAR} DESC, corpus.work_id DESC`,
+          clause: 'MAX(p.year) DESC, corpus.work_id DESC',
           by: 'publication_year',
           order: 'DESC'
         };
@@ -513,7 +515,7 @@ class OrganizationsService {
 
     const type = (options.type || '').trim();
     if (type) {
-      publicationMatch.push('p.type = :type');
+      publicationMatch.push('type = :type');
       replacements.type = type.toUpperCase();
     }
     const language = (options.language || '').trim();
@@ -523,12 +525,12 @@ class OrganizationsService {
     }
     const yearFrom = toNonNegativeInt(options.year_from);
     if (yearFrom !== null) {
-      publicationMatch.push('p.year >= :yearFrom');
+      publicationMatch.push('year >= :yearFrom');
       replacements.yearFrom = yearFrom;
     }
     const yearTo = toNonNegativeInt(options.year_to);
     if (yearTo !== null) {
-      publicationMatch.push('p.year <= :yearTo');
+      publicationMatch.push('year <= :yearTo');
       replacements.yearTo = yearTo;
     }
     const citedByMin = toNonNegativeInt(options.cited_by_min ?? options.citation_count_min);
@@ -543,12 +545,12 @@ class OrganizationsService {
     }
     const openAccess = toBooleanFlag(options.open_access, null);
     if (openAccess !== null) {
-      publicationMatch.push('p.open_access = :openAccess');
+      publicationMatch.push('open_access = :openAccess');
       replacements.openAccess = openAccess ? 1 : 0;
     }
     const peerReviewed = toBooleanFlag(options.peer_reviewed, null);
     if (peerReviewed !== null) {
-      publicationMatch.push('p.peer_reviewed = :peerReviewed');
+      publicationMatch.push('peer_reviewed = :peerReviewed');
       replacements.peerReviewed = peerReviewed ? 1 : 0;
     }
 
@@ -573,27 +575,26 @@ class OrganizationsService {
 
   buildIndexWalkSql({ corpusSql, sort, filters }) {
     return `
-      SELECT page.work_id, (SELECT MAX(p.id) FROM publications p WHERE p.work_id = page.work_id) AS publication_id
-      FROM (
-        SELECT STRAIGHT_JOIN w.id AS work_id, ${sort.worksColumn} AS metric
-        FROM works w
-        INNER JOIN (${corpusSql}) corpus ON corpus.work_id = w.id
-        ${filters.where.length ? `WHERE ${filters.where.join(' AND ')}` : ''}
-        ORDER BY ${sort.clause}
-        LIMIT :limit OFFSET :offset
-      ) page
-      ORDER BY ${sort.clause.replace(sort.worksColumn, 'page.metric').replace('w.id', 'page.work_id')}
+      SELECT STRAIGHT_JOIN w.id AS work_id
+      FROM works w
+      INNER JOIN (${corpusSql}) corpus ON corpus.work_id = w.id
+      ${filters.where.length ? `WHERE ${filters.where.join(' AND ')}` : ''}
+      ORDER BY ${sort.clause}
+      LIMIT :limit OFFSET :offset
     `;
   }
 
   buildCorpusSortSql({ corpusSql, sort, filters }) {
     const { where, publicationMatch } = filters;
+    const publicationJoin = publicationMatch.length || sort.by === 'publication_year'
+      ? `${publicationMatch.length ? 'INNER' : 'LEFT'} JOIN publications p
+        ON ${qualifyConditions('p', ['work_id = corpus.work_id', ...publicationMatch])}`
+      : '';
     return `
-      SELECT corpus.work_id, MAX(p.id) AS publication_id
+      SELECT corpus.work_id
       FROM (${corpusSql}) corpus
       ${sort.worksColumn || where.length ? 'INNER JOIN works w ON w.id = corpus.work_id' : ''}
-      ${publicationMatch.length ? 'INNER' : 'LEFT'} JOIN publications p
-        ON ${['p.work_id = corpus.work_id', ...publicationMatch].join(' AND ')}
+      ${publicationJoin}
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       GROUP BY corpus.work_id
       ORDER BY ${sort.clause}
@@ -622,7 +623,7 @@ class OrganizationsService {
       FROM (${corpusSql}) corpus
       ${where.length ? 'INNER JOIN works w ON w.id = corpus.work_id' : ''}
       ${publicationMatch.length
-    ? `INNER JOIN publications p ON ${['p.work_id = corpus.work_id', ...publicationMatch].join(' AND ')}`
+    ? `INNER JOIN publications p ON ${qualifyConditions('p', ['work_id = corpus.work_id', ...publicationMatch])}`
     : ''}
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     `;
@@ -633,10 +634,9 @@ class OrganizationsService {
     });
   }
 
-  async hydrateCorpusRows(pageRows) {
+  async hydrateCorpusRows(pageRows, filters) {
     if (!pageRows.length) return [];
     const workIds = pageRows.map((row) => row.work_id);
-    const publicationIds = pageRows.map((row) => row.publication_id).filter((id) => id !== null);
     const [rows, authorNames, authorCounts] = await Promise.all([
       sequelize.query(withTimeout(`
         SELECT
@@ -646,11 +646,11 @@ class OrganizationsService {
           pub.open_access, pub.peer_reviewed,
           v.id AS venue_id, v.name AS venue_name, v.abbreviated_name AS venue_abbreviated_name, v.type AS venue_type
         FROM works w
-        LEFT JOIN publications pub ON pub.work_id = w.id AND pub.id IN (:publicationIds)
+        ${latestPublicationJoin('pub', 'LEFT', qualifyConditions('p2', filters.publicationMatch))}
         LEFT JOIN venues v ON v.id = pub.venue_id
         WHERE w.id IN (:workIds)
       `), {
-        replacements: { workIds, publicationIds: publicationIds.length ? publicationIds : [0] },
+        replacements: { ...filters.replacements, workIds },
         type: sequelize.QueryTypes.SELECT
       }),
       hydrateAuthorNamesForWorks(workIds),
@@ -709,7 +709,7 @@ class OrganizationsService {
         }),
         this.countCorpusMatches(request)
       ]);
-      const rows = await this.hydrateCorpusRows(pageRows);
+      const rows = await this.hydrateCorpusRows(pageRows, filters);
       const data = (decorate ? await decorate(rows) : rows).map(formatAffiliatedWork);
 
       const result = {
@@ -739,7 +739,7 @@ class OrganizationsService {
       organizationId,
       options,
       corpusSql: AFFILIATED_CORPUS,
-      cacheScope: 'works:v4',
+      cacheScope: 'works:v5',
       label: 'works',
       matchMode: 'affiliation',
       queryType: 'organization_works'
@@ -751,7 +751,7 @@ class OrganizationsService {
       organizationId,
       options,
       corpusSql: FUNDED_CORPUS,
-      cacheScope: 'funded:v4',
+      cacheScope: 'funded:v5',
       label: 'funded works',
       matchMode: 'funder',
       queryType: 'organization_funded_works',

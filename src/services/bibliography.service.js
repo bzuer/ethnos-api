@@ -2,12 +2,12 @@ const { pool } = require('../config/database');
 const cache = require('./cache.service');
 const { formatBibliographyItem } = require('../dto/bibliography.dto');
 const { authorshipRoleOrderSql, contributorNames } = require('../dto/helpers');
-const { latestPublicationJoin } = require('../utils/db');
+const { latestPublicationJoin, primaryPublicationId } = require('../utils/db');
 
 class BibliographyService {
   
   async getBibliography(filters = {}) {
-    const cacheKey = `bibliography:list:v2:${JSON.stringify(filters)}`;
+    const cacheKey = `bibliography:list:v3:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -87,7 +87,7 @@ class BibliographyService {
           (SELECT COUNT(DISTINCT a.person_id) FROM authorships a WHERE a.work_id = cb.work_id) AS author_count,
           GROUP_CONCAT(DISTINCT p.preferred_name ORDER BY p.preferred_name SEPARATOR '; ') AS instructors
         FROM course_bibliography cb
-        LEFT JOIN publications latest ON latest.id = (SELECT MAX(p2.id) FROM publications p2 WHERE p2.work_id = cb.work_id)
+        LEFT JOIN publications latest ON latest.id = (${primaryPublicationId('cb.work_id')})
         LEFT JOIN course_instructors ci ON cb.course_id = ci.course_id
         LEFT JOIN persons p ON ci.canonical_person_id = p.id
         GROUP BY cb.course_id, cb.work_id, latest.year, latest.open_access
@@ -212,7 +212,7 @@ class BibliographyService {
   }
 
   async getBibliographyAnalysis(filters = {}) {
-    const cacheKey = `bibliography:analysis:${JSON.stringify(filters)}`;
+    const cacheKey = `bibliography:analysis:v2:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -276,7 +276,7 @@ class BibliographyService {
           AVG(pub.year) as avg_publication_year
         FROM course_bibliography cb
         JOIN courses c ON cb.course_id = c.id
-        LEFT JOIN publications pub ON pub.id = (SELECT MAX(p2.id) FROM publications p2 WHERE p2.work_id = cb.work_id)
+        LEFT JOIN publications pub ON pub.id = (${primaryPublicationId('cb.work_id')})
         ${baseWhere}
         GROUP BY c.year
         ORDER BY c.year DESC
@@ -334,7 +334,7 @@ class BibliographyService {
   }
 
   async getBibliographyStatistics() {
-    const cacheKey = 'bibliography:statistics:v2';
+    const cacheKey = 'bibliography:statistics:v3';
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 

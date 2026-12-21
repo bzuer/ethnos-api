@@ -365,10 +365,10 @@ Paginated reading list for a course, sorted by `week_number, reading_type, title
 |---|---|---|
 | `work_id` | integer | FK to `works`; see [works](./works.md). |
 | `title` | string \| null | Work title. |
-| `publication_year` | integer \| null | Year of the work's latest publication (highest `publications.id`). |
+| `publication_year` | integer \| null | Year of the work's [shown publication](../00-conventions.md#publication-shown-for-a-work). |
 | `language` | string \| null | `works.language` (ISO 639-1). |
-| `document_type` | string \| null | `type` of that latest publication. |
-| `open_access` | boolean | `true` if that latest publication is open access. |
+| `document_type` | string \| null | `type` of that shown publication. |
+| `open_access` | boolean | `true` if that shown publication is open access. |
 | `reading_type` | string \| null | `REQUIRED`, `RECOMMENDED` or `SUPPLEMENTARY`. |
 | `week_number` | integer \| null | Syllabus week. |
 | `notes` | string \| null | Instructor note. |

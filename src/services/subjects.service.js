@@ -1,7 +1,7 @@
 const { pool } = require('../config/database');
 const cache = require('./cache.service');
 const { createPagination } = require('../utils/pagination');
-const { withTimeout, isStatementTimeout } = require('../utils/db');
+const { withTimeout, isStatementTimeout, primaryPublicationOrder } = require('../utils/db');
 const { formatSubjectListItem, formatSubjectDetails, formatSubjectWork, formatSubjectCourse } = require('../dto/subjects.dto');
 
 class SubjectsService {
@@ -118,7 +118,7 @@ class SubjectsService {
   }
 
   async getSubjectWorks(id, filters = {}) {
-    const cacheKey = `subject:${id}:works:v3:${JSON.stringify(filters)}`;
+    const cacheKey = `subject:${id}:works:v4:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -202,7 +202,7 @@ class SubjectsService {
             w.title,
             MAX(pub.year) as publication_year,
             w.language,
-            SUBSTRING_INDEX(GROUP_CONCAT(pub.type ORDER BY pub.id DESC), ',', 1) as document_type,
+            SUBSTRING_INDEX(GROUP_CONCAT(pub.type ORDER BY ${primaryPublicationOrder('pub')}), ',', 1) as document_type,
             MAX(pub.open_access) as open_access,
             CAST(ws.relevance_score AS DOUBLE) as relevance_score,
             ws.assigned_by,

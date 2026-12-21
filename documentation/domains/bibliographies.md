@@ -1,6 +1,6 @@
 # Bibliographies — course reading lists over the works corpus
 
-This domain exposes **course-reading assignments**: the works that academic courses assign as reading. Each bibliography row is one `(course_id, work_id)` pair from the `course_bibliography` base table, enriched with course metadata (`courses`), work metadata (`works`) and the work's latest publication. The latest publication is the one with the highest `publications.id`, the same picker used across the API. On the filtered path, rows also carry author and instructor names. Every query is plain MariaDB with a fixed sort. The domain relates to [courses](./courses.md), [works](./works.md) / [publications](./publications.md) (the assigned readings) and [instructors](./instructors.md). Envelope, pagination (`page`/`limit` or `offset`/`limit`, default page size 10, an explicit `offset` is served as given), rate limiting and error codes follow [../00-conventions.md](../00-conventions.md).
+This domain exposes **course-reading assignments**: the works that academic courses assign as reading. Each bibliography row is one `(course_id, work_id)` pair from the `course_bibliography` base table, enriched with course metadata (`courses`), work metadata (`works`) and the work's [shown publication](../00-conventions.md#publication-shown-for-a-work), chosen by the rule used across the API. On the filtered path, rows also carry author and instructor names. Every query is plain MariaDB with a fixed sort. The domain relates to [courses](./courses.md), [works](./works.md) / [publications](./publications.md) (the assigned readings) and [instructors](./instructors.md). Envelope, pagination (`page`/`limit` or `offset`/`limit`, default page size 10, an explicit `offset` is served as given), rate limiting and error codes follow [../00-conventions.md](../00-conventions.md).
 
 > `course_bibliography` is empty (0 rows, measured 2026-10-14), so all three endpoints return empty arrays and zero/`null` statistics today; loading is operator-side — see [../API_ISSUES.md](../API_ISSUES.md). The populated shapes below come from the service SQL and the DTO.
 
@@ -94,7 +94,7 @@ GET /bibliographies?offset=5&limit=2
 | `notes` | string \| null | `course_bibliography.notes`. |
 | `course_code` / `course_name` / `course_year` / `semester` / `program_id` | — | From `courses`. |
 | `title` | string \| null | `works.title`. |
-| `publication_year` | integer \| null | Year of the work's latest publication. |
+| `publication_year` | integer \| null | Year of the work's shown publication. |
 | `open_access` | boolean \| null | Open-access flag of that publication. |
 | `language` | string \| null | `works.language` (ISO 639-1). |
 | `document_type` | string \| null | `type` of that publication (`ARTICLE`, `BOOK`, `CHAPTER`, `THESIS`, `CONFERENCE`, `CONFERENCE_PAPER`, `REPORT`, `DATASET`, `PREPRINT`, `REVIEW`, `EDITORIAL`, `OTHER`). |
@@ -178,11 +178,11 @@ GET /bibliographies/analyses?reading_type=REQUIRED
 |---|---|---|
 | `most_used_works[]` | array | Ordered `used_in_courses DESC, used_in_programs DESC`; capped at `limit`. |
 | `most_used_works[].id` / `title` | — | From `works`. |
-| `most_used_works[].publication_year` / `open_access` / `document_type` | — | From the work's latest publication (`open_access` coerced to boolean). |
+| `most_used_works[].publication_year` / `open_access` / `document_type` | — | From the work's shown publication (`open_access` coerced to boolean). |
 | `most_used_works[].used_in_courses` / `used_in_programs` | integer | Distinct courses / programs. |
 | `most_used_works[].reading_types` | string[] | Distinct reading types for the work. |
 | `trends_by_year[]` | array | Per `courses.year`, `year DESC`, fixed at 10 rows: `{ year, works_count, courses_count, programs_count, avg_publication_year }`. |
-| `trends_by_year[].avg_publication_year` | string \| null | Mean year of each entry's latest publication, as a decimal string. |
+| `trends_by_year[].avg_publication_year` | string \| null | Mean year of each entry's shown publication, as a decimal string. |
 | `reading_type_distribution[]` | array | `{ reading_type, count (rows), unique_works, courses }`, `count DESC`, all types. |
 | `document_type_distribution[]` | array | Per latest-publication type: `{ document_type, usage_count (rows), unique_works, courses_count }`, `usage_count DESC`, fixed at 10 rows. |
 
@@ -231,7 +231,7 @@ Global rollup counts over course bibliographies. Returns a single object under `
 | `max_works_per_course` | integer \| null | Largest entry count on one course. |
 | `reading_type_distribution[]` | array | `{ reading_type, count, percentage }`, `count DESC`; `percentage` is a two-decimal string. |
 | `year_range.earliest_course_year` / `latest_course_year` | integer \| null | `MIN` / `MAX(courses.year)` over the courses that have bibliography entries. |
-| `year_range.earliest_publication_year` / `latest_publication_year` | integer \| null | `MIN` / `MAX` year of each entry's latest publication (highest `publications.id`), the same publication the listing displays. |
+| `year_range.earliest_publication_year` / `latest_publication_year` | integer \| null | `MIN` / `MAX` year of each entry's shown publication, the same one the listing displays. |
 | `year_range.avg_publication_year` | string \| null | Mean of those years over the entries, as a decimal string. |
 
 **Note:** `reading_type_distribution` here is `{ reading_type, count, percentage }`, unlike the block of the same name in `/analyses`; do not share a renderer between them.

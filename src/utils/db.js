@@ -27,13 +27,22 @@ function isStatementTimeout(error) {
   return code === 'ER_STATEMENT_TIMEOUT' || errno === 1969 || /max_statement_time|execution was interrupted/i.test(msg);
 }
 
-const LATEST_PUBLICATION_ID_SUBQUERY = 'SELECT MAX(p2.id) FROM publications p2 WHERE p2.work_id = w.id';
+const primaryPublicationOrder = (alias) => `${alias}.doi IS NULL, ${alias}.year DESC, ${alias}.id DESC`;
 
-function latestPublicationJoin(alias = 'pub', joinType = 'LEFT', matchConditions = '') {
-  const subquery = matchConditions
-    ? `${LATEST_PUBLICATION_ID_SUBQUERY} AND ${matchConditions}`
-    : LATEST_PUBLICATION_ID_SUBQUERY;
-  return `${joinType} JOIN publications ${alias} ON ${alias}.id = (${subquery})`;
+function primaryPublicationId(workRef = 'w.id', matchConditions = '') {
+  const conditions = [`p2.work_id = ${workRef}`, matchConditions].filter(Boolean).join(' AND ');
+  return `SELECT p2.id FROM publications p2 WHERE ${conditions} ORDER BY ${primaryPublicationOrder('p2')} LIMIT 1`;
 }
 
-module.exports = { withTimeout, DEFAULT_MS, isStatementTimeout, LATEST_PUBLICATION_ID_SUBQUERY, latestPublicationJoin };
+function latestPublicationJoin(alias = 'pub', joinType = 'LEFT', matchConditions = '') {
+  return `${joinType} JOIN publications ${alias} ON ${alias}.id = (${primaryPublicationId('w.id', matchConditions)})`;
+}
+
+module.exports = {
+  withTimeout,
+  DEFAULT_MS,
+  isStatementTimeout,
+  primaryPublicationOrder,
+  primaryPublicationId,
+  latestPublicationJoin
+};

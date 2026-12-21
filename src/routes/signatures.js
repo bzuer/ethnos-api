@@ -265,7 +265,7 @@ router.get(
  *     summary: Get works associated with a signature
  *     description: >-
  *       Paginated list of works contributed by any person carrying this signature, one row per work.
- *       Ordering is fixed: latest publication year DESC with works lacking a year last, then work id DESC.
+ *       Ordering is fixed: year of the shown publication DESC with works lacking a year last, then work id DESC.
  *       The authorship block is one coherent representative authorship row, picked by role rank
  *       (AUTHOR, EDITOR, TRANSLATOR, REVIEWER), then lowest position, then lowest person id;
  *       person_id, person_name, role, position and is_corresponding all come from that row. Accepts

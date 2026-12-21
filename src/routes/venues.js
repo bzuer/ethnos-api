@@ -627,8 +627,8 @@ router.get(
  *     summary: Get works published in a venue with citations and authors
  *     description: >-
  *       Retrieve the works published in a venue, one row per work. A work with several publications in the venue
- *       (for instance a record ingested twice from two sources) appears once; the row shows its latest matching
- *       publication (`publication_id`, highest year then highest id) and `venue_publications_count` says how many of
+ *       (for instance a record ingested twice from two sources) appears once; the row shows one matching
+ *       publication (`publication_id`: the one with a DOI first, then the latest year, then the highest id) and `venue_publications_count` says how many of
  *       its publications the venue holds. Filters match any publication of the work in the venue; the total is the
  *       distinct-work count, so on an unfiltered request it equals the venue's `works_count`. `authors` lists up to
  *       100 authorship rows per work (role rank, position); `author_count` is always the exact number of distinct

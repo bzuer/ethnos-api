@@ -422,7 +422,7 @@ A multi-manifestation example: `GET /publications/1124210777` answers `"type": "
 |---|---|---|
 | `work_id` | int | the citing (citations) / cited (references) work id. |
 | `title` | string \| null | |
-| `type` | string \| null | type of that work's latest publication. |
+| `type` | string \| null | type of that work's shown publication. |
 | `publication_year` | int \| null | that publication's year (the same key as `/works/{id}`; it was `year` until 2026-10-14). |
 | `venue_name` / `venue_abbreviated_name` | string \| null | |
 | `doi` | string \| null | |

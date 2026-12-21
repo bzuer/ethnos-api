@@ -738,7 +738,7 @@ describe('Bounded listings and degraded answers', () => {
     const all = await citationsService.getRelatedWorks('1');
     expect(all.data.related_works.map((work) => work.work_id)).toEqual([9, 4, 7]);
     expect(ranked).toEqual(['co_citation']);
-    expect(Array.from(stored.keys())).toEqual(['work:1:related:v1']);
+    expect(Array.from(stored.keys())).toEqual(['work:1:related:v2']);
   });
 
   test('related works fall back to shared references and never mix the rules', async () => {
@@ -788,6 +788,150 @@ describe('Bounded listings and degraded answers', () => {
     expect(service.getTotal('total_works', 5)).toBe(5);
     service.snapshot = { totals: { total_works: 7 } };
     expect(service.getTotal('total_works', 5)).toBe(7);
+  });
+});
+
+describe('Publication shown for a work', () => {
+  const { sequelize } = require('../src/models');
+  const { pool } = require('../src/config/database');
+  const cacheService = require('../src/services/cache.service');
+  const subjectsService = require('../src/services/subjects.service');
+  const { primaryPublicationId, latestPublicationJoin } = require('../src/utils/db');
+
+  const RULE = 'ORDER BY p2.doi IS NULL, p2.year DESC, p2.id DESC LIMIT 1';
+
+  const captureSql = (target, methodName, answer) => {
+    const statements = [];
+    stubResolved(cacheService, 'get', null);
+    stubResolved(cacheService, 'set', true);
+    stubMethod(target, methodName, async (sql, options) => {
+      statements.push({ sql, params: options?.replacements ?? options });
+      return answer(sql);
+    });
+    return statements;
+  };
+
+  test('the registered publication comes first, then the latest year, then the highest id', () => {
+    expect(primaryPublicationId('cb.work_id'))
+      .toBe(`SELECT p2.id FROM publications p2 WHERE p2.work_id = cb.work_id ${RULE}`);
+    expect(latestPublicationJoin('p', 'INNER', 'p2.type = ? AND p2.year >= ?'))
+      .toBe(`INNER JOIN publications p ON p.id = (SELECT p2.id FROM publications p2 WHERE p2.work_id = w.id AND p2.type = ? AND p2.year >= ? ${RULE})`);
+  });
+
+  const fakeWork = (publicationRows) => captureSql(sequelize, 'query', (sql) => {
+    if (sql.includes('LIMIT 51')) return publicationRows;
+    if (sql.includes('COUNT(*) AS total FROM publications')) return [{ total: publicationRows.length + 9 }];
+    if (sql.includes('FROM works w') && sql.includes('w.metrics_last_updated')) return [{ id: 7, title: 'Seven' }];
+    if (sql.includes('FROM files f')) return [{ publication_id: 30, id: 1, format: 'PDF', role: 'MAIN' }];
+    return [];
+  });
+
+  test('the work page takes the first row of the shared rule, whatever has files, and lists newest first', async () => {
+    const statements = fakeWork([
+      { publication_id: 10, publication_year: 2010, doi: '10.1/registered', work_type: 'BOOK' },
+      { publication_id: 30, publication_year: 2020, doi: null, work_type: 'ARTICLE' },
+      { publication_id: 20, publication_year: 2020, doi: null, work_type: 'ARTICLE' }
+    ]);
+    const { data } = await worksService.getWorkById(7, { includeCitations: false, includeReferences: false });
+    expect(statements.find(({ sql }) => sql.includes('LIMIT 51')).sql).toContain('ORDER BY p.doi IS NULL, p.year DESC, p.id DESC');
+    expect(data.primary_publication_id).toBe(10);
+    expect(data.doi).toBe('10.1/registered');
+    expect(data.type).toBe('BOOK');
+    expect(data.publications.map((entry) => entry.id)).toEqual([30, 20, 10]);
+    expect(data.publications.filter((entry) => entry.is_primary).map((entry) => entry.id)).toEqual([10]);
+  });
+
+  test('the primary publication stays on the page of a work with more than 50 publications', async () => {
+    fakeWork([
+      { publication_id: 1, publication_year: 1950, doi: '10.1/oldest' },
+      ...Array.from({ length: 50 }, (_, index) => ({ publication_id: 100 - index, publication_year: 2020, doi: null }))
+    ]);
+    const { data } = await worksService.getWorkById(7, { includeCitations: false, includeReferences: false });
+    expect(data.publications).toHaveLength(50);
+    expect(data.publications_has_more).toBe(true);
+    expect(data.primary_publication_id).toBe(1);
+    expect(data.publications.at(-1).id).toBe(1);
+  });
+
+  const institutionStatements = async (options) => {
+    const statements = captureSql(sequelize, 'query', (sql) => {
+      if (sql.includes('FROM organizations')) return [{ 1: 1 }];
+      if (sql.includes('COUNT(')) return [{ total: 50 }];
+      if (sql.includes('LIMIT :limit OFFSET :offset')) return [{ work_id: 9 }];
+      if (sql.includes('w.id IN (:workIds)')) return [{ id: 9, title: 'Nine', publication_id: 90 }];
+      return [];
+    });
+    await orgsService.getOrganizationWorks(1, options);
+    restoreStubs();
+    return {
+      page: statements.find(({ sql }) => sql.includes('LIMIT :limit OFFSET :offset')).sql,
+      hydration: statements.find(({ sql }) => sql.includes('w.id IN (:workIds)'))
+    };
+  };
+
+  test('an institution page is cut first and its publications are chosen for that page only', async () => {
+    const byYear = await institutionStatements({});
+    expect(byYear.page).toContain('MAX(p.year) DESC, corpus.work_id DESC');
+    expect(byYear.page).not.toContain('p2.');
+    expect(byYear.hydration.sql).toContain(primaryPublicationId('w.id'));
+
+    for (const sort_by of ['id', 'cited_by_count']) {
+      expect((await institutionStatements({ sort_by })).page).not.toContain('publications');
+    }
+
+    const filtered = await institutionStatements({ type: 'book', year_to: 1990 });
+    expect(filtered.page).toContain('INNER JOIN publications p');
+    expect(filtered.page).toContain('p.work_id = corpus.work_id AND p.type = :type AND p.year <= :yearTo');
+    expect(filtered.hydration.sql).toContain(primaryPublicationId('w.id', 'p2.type = :type AND p2.year <= :yearTo'));
+    expect(filtered.hydration.params).toEqual({ type: 'BOOK', yearTo: 1990, workIds: [9] });
+  });
+
+  test('the year bounds of a person choose the publication instead of discarding the work afterwards', async () => {
+    const statements = captureSql(sequelize, 'query', () => [{ total: 0, 1: 1 }]);
+    await personsService.getPersonWorks(3, { year_from: 1990, year_to: 2000 });
+    const bounded = primaryPublicationId('w.id', 'COALESCE(p2.year, 0) >= :yearFrom AND COALESCE(p2.year, 0) <= :yearTo');
+    const reads = statements.filter(({ sql }) => sql.includes('INNER JOIN publications pub'));
+    expect(reads).toHaveLength(2);
+    for (const { sql } of reads) {
+      expect(sql).toContain(bounded);
+      expect(sql).not.toContain('COALESCE(pub.year');
+    }
+  });
+
+  test('the year bounds of an instructor bibliography bind before the person id', async () => {
+    const statements = captureSql(pool, 'execute', (sql) => [sql.includes('COUNT(DISTINCT w.id)') ? [{ total: 0 }] : []]);
+    await instructorsService.getInstructorBibliography(5, { year_from: 1990, year_to: 2000, reading_type: 'REQUIRED', limit: 10, offset: 0 });
+    expect(statements.map(({ params }) => params)).toEqual([
+      [1990, 2000, 5, 'REQUIRED', 10, 0],
+      [1990, 2000, 5, 'REQUIRED']
+    ]);
+    for (const { sql } of statements) expect(sql).toContain(primaryPublicationId('w.id', 'p2.year >= ? AND p2.year <= ?'));
+  });
+
+  test('venue, subject, bibliography and metrics reads follow the same rule', async () => {
+    const venue = captureSql(sequelize, 'query', (sql) => (sql.includes('GROUP BY p.work_id') ? [{ work_id: 10 }] : []));
+    await venuesService._loadVenueWorkRows(5);
+    expect(venue.some(({ sql }) => sql.includes('ORDER BY p.work_id, p.doi IS NULL, p.year DESC, p.id DESC'))).toBe(true);
+    restoreStubs();
+
+    const subject = captureSql(pool, 'query', (sql) => [sql.includes('ORDER BY ws.work_id DESC') ? [{ work_id: 10 }] : [{ total: 1 }]]);
+    await subjectsService.getSubjectWorks(2, {});
+    expect(subject.some(({ sql }) => sql.includes('GROUP_CONCAT(pub.type ORDER BY pub.doi IS NULL, pub.year DESC, pub.id DESC)'))).toBe(true);
+    restoreStubs();
+
+    for (const read of [
+      () => bibliographyService.getBibliography({ course_id: 1 }),
+      () => bibliographyService.getBibliographyAnalysis({})
+    ]) {
+      const bibliography = captureSql(pool, 'execute', () => [[{ total: 0 }]]);
+      await read();
+      expect(bibliography.some(({ sql }) => sql.includes(primaryPublicationId('cb.work_id')))).toBe(true);
+      restoreStubs();
+    }
+
+    const metrics = captureSql(sequelize, 'query', () => [{ id: 7, total: 0 }]);
+    await citationsService.getWorkMetrics(7);
+    expect(metrics.some(({ sql }) => sql.includes(primaryPublicationId(':id')))).toBe(true);
   });
 });
 

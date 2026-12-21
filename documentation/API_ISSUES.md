@@ -398,6 +398,14 @@ Validação comum a todo o bloco: instância temporária em `PORT=1210` com o c�
 - **Validação:** 2724973 começa em 1996 (13,17 por ano); 7539537 começa em 2006 e soma 44 373 obras citantes em 21 anos, com o mesmo custo de antes (~75 ms). Em 2 500 obras sorteadas, nenhuma série fora de ordem, anterior à publicação ou maior que o total.
 - **Acréscimo do mesmo pedido:** `GET /works/{id}/related` (obras relacionadas por cocitação ou por referências em comum), descrito em [`domains/citations.md`](./domains/citations.md).
 
+### P55 · 🟢 Obras com DOI apareciam sem DOI, e lista e página mostravam publicações diferentes (2026-12-20)
+- **Problema:** 1 813 cartões e 2 078 páginas de obra não mostravam o DOI de uma obra que tem um; em 15 917 obras a lista mostrava uma publicação e a página outra.
+- **Causa raiz:** a publicação exibida era escolhida por duas regras escritas em vários arquivos: maior id nas listas; ano mais recente, depois arquivos, depois maior id na página. Nenhuma olhava o DOI.
+- **Solução:** uma regra só, em `src/utils/db.js` (`primaryPublicationOrder`): primeiro a publicação com DOI, depois o ano mais recente, depois o maior id, entre as que satisfazem os filtros. Vale para listas, página da obra, venues, instituições, pessoas, assinaturas, citações, assuntos e bibliografias. Em `/institutions/{id}/works` a página é cortada antes da escolha.
+- **Efeito nos filtros de ano:** em `/persons/{id}/works` e `/instructors/{id}/bibliographies`, `year_from`/`year_to` passam a escolher entre as publicações do intervalo, como em `/works`; antes a obra era descartada quando a publicação já escolhida ficava fora dele.
+- **Validação:** em todo o corpus, nenhuma obra com DOI aparece sem ele. Em 53 URLs comparadas com o código anterior, só mudaram as páginas das obras afetadas; as listas mantiveram linhas e ordem. 7 testes unitários e 3 de smoke novos. Custo: 100 obras de uma instituição grande, 67 → 61 ms; assinatura com 11 127 obras, 210 → 373 ms.
+- **Observação de dados:** em 59 obras muda o tipo exibido, 49 delas de `ARTICLE` para `REVIEW` (p. ex. 5840609), porque a publicação registrada é uma resenha reunida na mesma obra.
+
 ---
 
 _As divergências puramente de documentação (schemas OpenAPI, parâmetros, enums, descrições) são corrigidas diretamente em `config/openapi.schemas.js`, nos blocos `@swagger` das rotas e nos capítulos de `documentation/domains/`._

@@ -1,6 +1,6 @@
 # Works — academic works (the parent record of the corpus)
 
-The Works domain exposes the *work* entity: the parent bibliographic record that owns one or more publications (manifestations). It is backed by the `works` base table joined to `publications` (and, per row, `venues` / `organizations` / `persons` / `subjects` / `files` / `work_references`). A work is *multi-manifestation*: type, DOI, year, venue, files etc. live on the publication, so one work can carry several publications of different types (e.g. a `PREPRINT` and an `ARTICLE`). Listings use `match_mode: "any_publication"` — a work is in the result set if *any* of its publications matches the filters — and each card displays the **latest publication that matches the filters** (the one with the highest publication id among the matching ones; with no publication filter, the work's latest publication).
+The Works domain exposes the *work* entity: the parent bibliographic record that owns one or more publications (manifestations). It is backed by the `works` base table joined to `publications` (and, per row, `venues` / `organizations` / `persons` / `subjects` / `files` / `work_references`). A work is *multi-manifestation*: type, DOI, year, venue, files etc. live on the publication, so one work can carry several publications of different types (e.g. a `PREPRINT` and an `ARTICLE`). Listings use `match_mode: "any_publication"` — a work is in the result set if *any* of its publications matches the filters — and each card displays one publication among those that match the filters: the one with a DOI first, then the latest year, then the highest id ([shown publication](../00-conventions.md#publication-shown-for-a-work)).
 
 Search routing: the default browse and the structured filters (`type`, `language`, `year_from`/`year_to`, `open_access`, `peer_reviewed`, `venue_id`, `cited_by_min`/`cited_by_max`, the attribute sorts) run on **MariaDB**. Free-text `q` and the metadata filters `author`, `subject` and `venue_name` run on **Manticore** (`q` spans title, subtitle, abstract, authors, subjects and venue; `author` → the authors field, `subject` → the subjects field, `venue_name` → the venue field, each with AND semantics). When a full-text term is present the structured filters are applied inside Manticore as well — except `venue_id`, which cannot be combined with full-text terms (400; use `venue_name`). Every response reports the engine that served it in `meta.performance.engine` and in each row's `search_engine`.
 
@@ -202,7 +202,7 @@ Venue sub-object (`venue`, and every venue block in this domain):
 - If the page query still exceeds its statement budget, the response is `200` with `data: []`, `meta.page_degraded: true`, a `meta.note` and `pagination_total_exact: false` — never a 500/503. A deep page of a large filtered set sorted by citations is the remaining case that can degrade; narrow the filters or use [`/publications`](./publications.md), which pages any publication filter exactly.
 - Full-text results can be paged through the first 100,000 matches; `offset + limit` beyond that is a 400 `VALIDATION_ERROR`.
 - **Full-text pages can under-fill** (`data.length < limit` on a page that is not the last) when the search index still holds works that were since deleted or merged: their ids match but no longer hydrate. Rely on `pagination.hasNext`, not the row count.
-- The list card shows the latest **matching** publication, while `GET /works/{id}` picks its primary publication by latest year, then files, then id. For a work with several publications the card and the detail can therefore show different years, DOIs or types (e.g. work 19153405: `/works?q=…` shows its 2003 BOOK, `/works/19153405` its 2005 ARTICLE; `/works?…&type=ARTICLE` shows the ARTICLE).
+- Without publication filters the list card shows the same publication as `GET /works/{id}` (`publication_id` = `primary_publication_id`). With a filter it shows a publication that matches, which can be another one: work 19153405 is shown as its 2005 ARTICLE, and as its 2003 BOOK under `type=BOOK`.
 - `has_files` is not a `/works` filter (it is ignored); use `/publications?has_files=true`.
 
 ---
@@ -457,7 +457,7 @@ GET /works/19121098                       # a PREPRINT + ARTICLE work
 | `year_range.earliest` / `.latest` | int \| null | min/max year over the embedded publications. |
 | `languages` | string[] | the work language as a one-element array (empty when unknown); publications carry no language of their own. |
 | `summary_updated_at` | string(date-time) \| null | `works.metrics_last_updated`. |
-| `primary_publication_id` | int \| null | picker: latest year → has files → highest publication id. This can differ from the publication a list card shows (see the `/works` notes). |
+| `primary_publication_id` | int \| null | the one with a DOI first, then the latest year, then the highest id ([shown publication](../00-conventions.md#publication-shown-for-a-work)). A list card without publication filters shows the same one. Files do not affect the choice: `files[]` gathers those of every publication. |
 | `primary_publication` | object \| null | compact block, see sub-table. |
 | `files` | object[] | flat work-level file aggregation, see sub-table. |
 | `file_summary` | object | file roll-up, see sub-table. |
@@ -526,7 +526,7 @@ GET /works/19121098                       # a PREPRINT + ARTICLE work
 | `by_role` | object(map) | `{ "MAIN": 2, ... }`. |
 | `has_scimag` / `has_libgen` / `has_open_access` | bool | roll-up flags. |
 
-`publications[]` entry (capped at 50, ordered by year then id, newest first):
+`publications[]` entry (capped at 50, ordered by year then id, newest first; the primary publication is always among them):
 
 | field | type | notes |
 |---|---|---|

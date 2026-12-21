@@ -235,7 +235,7 @@ The row is the `/works` list item. Its full field table is in [works › `GET /w
 
 | field | notes |
 |---|---|
-| `publication_id`, `type`, `publication_year`, `doi`, `open_access`, `peer_reviewed`, `venue` | Taken from the **latest publication that matches the filters**. With `type=PREPRINT`, a work holding a PREPRINT and a newer ARTICLE shows the PREPRINT. |
+| `publication_id`, `type`, `publication_year`, `doi`, `open_access`, `peer_reviewed`, `venue` | Taken from one publication among those that match the filters: the [shown publication](../00-conventions.md#publication-shown-for-a-work). With `type=PREPRINT`, a work holding a PREPRINT and a newer ARTICLE shows the PREPRINT. |
 | `data_source` / `search_engine` | `"search"` / `"Manticore"` on the full-text path; `"full_api"` / `"MariaDB"` on the browse path. |
 | `relevance` | Always `null`. |
 | `meta.query` | Echoed `q`; empty string when absent. |

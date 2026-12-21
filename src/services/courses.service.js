@@ -151,7 +151,7 @@ class CoursesService {
   }
 
   async getCourseDetailsById(id, options = {}) {
-    const cacheKey = `course:details:v2:${id}:${JSON.stringify(options)}`;
+    const cacheKey = `course:details:v3:${id}:${JSON.stringify(options)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -334,7 +334,7 @@ class CoursesService {
   }
 
   async getCourseBibliography(courseId, filters = {}) {
-    const cacheKey = `course:${courseId}:bibliography:${JSON.stringify(filters)}`;
+    const cacheKey = `course:${courseId}:bibliography:v2:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 

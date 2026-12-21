@@ -295,7 +295,7 @@ Works whose authorships carry this organization as `affiliation_id` (`meta.match
 | `sort_by` | string enum | `publication_year` | `cited_by_count, references_count, publication_year, id` | Aliases: `citations`/`citation_count` → `cited_by_count`, `reference_count` → `references_count`, `year` → `publication_year`; camelCase `sortBy`. |
 | `sort_order` | string | `DESC` | `ASC`/`DESC` | camelCase `sortOrder`. |
 
-**Publication filters** (`type`, `year_from`, `year_to`, `open_access`, `peer_reviewed`) keep a work when **at least one of its publications satisfies all of them**, and the row then shows the **latest such publication** (highest publication id). Without publication filters the row shows the work's latest publication. Example (measured 2026-10-14): `/institutions/4549817/works?type=REVIEW` → 40 works, every row `type: "REVIEW"`.
+**Publication filters** (`type`, `year_from`, `year_to`, `open_access`, `peer_reviewed`) keep a work when **at least one of its publications satisfies all of them**, and the row then shows one of them, chosen as the [shown publication](../00-conventions.md#publication-shown-for-a-work). Without publication filters the row shows the work's primary publication. The year sort uses the latest year among the same publications. Example (measured 2026-10-14): `/institutions/4549817/works?type=REVIEW` → 40 works, every row `type: "REVIEW"`.
 
 ### Example requests
 

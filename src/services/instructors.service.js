@@ -360,11 +360,27 @@ class InstructorsService {
   }
 
   async getInstructorBibliography(personId, filters = {}) {
-    const cacheKey = `instructor:${personId}:bibliography:v2:${JSON.stringify(filters)}`;
+    const cacheKey = `instructor:${personId}:bibliography:v3:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
     const { reading_type, year_from, year_to, limit = 20, offset = 0 } = filters;
+
+    const publicationMatch = [];
+    const matchParams = [];
+    if (year_from) {
+      publicationMatch.push('p2.year >= ?');
+      matchParams.push(year_from);
+    }
+    if (year_to) {
+      publicationMatch.push('p2.year <= ?');
+      matchParams.push(year_to);
+    }
+    const publicationJoin = latestPublicationJoin(
+      'pub',
+      publicationMatch.length ? 'INNER' : 'LEFT',
+      publicationMatch.join(' AND ')
+    );
 
     let query = `
       SELECT
@@ -381,25 +397,15 @@ class InstructorsService {
       FROM works w
       JOIN course_bibliography cb ON w.id = cb.work_id
       JOIN course_instructors ci ON cb.course_id = ci.course_id
-      ${latestPublicationJoin('pub', 'LEFT')}
+      ${publicationJoin}
       WHERE ci.canonical_person_id = ?
     `;
 
-    const params = [personId];
+    const params = [...matchParams, personId];
 
     if (reading_type) {
       query += ' AND cb.reading_type = ?';
       params.push(reading_type);
-    }
-
-    if (year_from) {
-      query += ' AND pub.year >= ?';
-      params.push(year_from);
-    }
-
-    if (year_to) {
-      query += ' AND pub.year <= ?';
-      params.push(year_to);
     }
 
     query += `
@@ -444,16 +450,12 @@ class InstructorsService {
       FROM works w
       JOIN course_bibliography cb ON w.id = cb.work_id
       JOIN course_instructors ci ON cb.course_id = ci.course_id
-      ${year_from || year_to ? latestPublicationJoin('pub', 'LEFT') : ''}
+      ${publicationMatch.length ? publicationJoin : ''}
       WHERE ci.canonical_person_id = ?
       ${reading_type ? 'AND cb.reading_type = ?' : ''}
-      ${year_from ? 'AND pub.year >= ?' : ''}
-      ${year_to ? 'AND pub.year <= ?' : ''}
     `;
-    const countParams = [personId];
+    const countParams = [...matchParams, personId];
     if (reading_type) countParams.push(reading_type);
-    if (year_from) countParams.push(year_from);
-    if (year_to) countParams.push(year_to);
     
     const [countResult] = await pool.execute(countQuery, countParams);
     const total = countResult[0].total;
@@ -475,7 +477,7 @@ class InstructorsService {
   }
 
   async getInstructorStatistics(personId) {
-    const cacheKey = `instructor:${personId}:statistics:v3`;
+    const cacheKey = `instructor:${personId}:statistics:v4`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 

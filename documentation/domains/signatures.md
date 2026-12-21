@@ -220,7 +220,7 @@ Paginated list of works contributed by **any** person carrying this signature, o
 | `limit` | integer | 10 | 1..100 | Page size. |
 | `offset` | integer | — | ≥ 0 | Rows to skip; takes precedence over `page`. |
 
-The shared work-listing filters and sorts (`sort_by`, `cited_by_min`, `type`, …) are not available here. **Ordering** is by the year of the work's latest publication, descending, with works that have no year **last**, then by work id descending.
+The shared work-listing filters and sorts (`sort_by`, `cited_by_min`, `type`, …) are not available here. **Ordering** is by the year of the work's shown publication, descending, with works that have no year **last**, then by work id descending.
 
 **Representative authorship.** When several persons under the signature contributed to a work, or one person did so under several roles, the `authorship` block describes a single authorship row. That row is picked by role (`AUTHOR`, then `EDITOR`, `TRANSLATOR`, `REVIEWER`), then by lowest position, then by lowest person id. `person_id`, `person_name`, `role`, `position` and `is_corresponding` all come from that same row.
 
@@ -274,15 +274,15 @@ The shared work-listing filters and sorts (`sort_by`, `cited_by_min`, `type`, �
 |---|---|---|
 | `id` | integer | Work id; link to `/works/{id}` (see [works](./works.md)). |
 | `title` / `subtitle` | string \| null | Work title and subtitle. |
-| `type` | string \| null | `type` of the latest publication (`ARTICLE`, `BOOK`, `CHAPTER`, …). |
+| `type` | string \| null | `type` of the shown publication (`ARTICLE`, `BOOK`, `CHAPTER`, …). |
 | `language` | string \| null | ISO 639-1. |
-| `doi` | string \| null | DOI of the latest publication. |
-| `open_access` | boolean \| null | Open-access flag of the latest publication. |
+| `doi` | string \| null | DOI of the shown publication. |
+| `open_access` | boolean \| null | Open-access flag of the shown publication. |
 | `authorship.role` | string | `AUTHOR`, `EDITOR`, `TRANSLATOR` or `REVIEWER` of the representative authorship. |
 | `authorship.position` | integer | Its position, 1-based within its role. |
 | `authorship.is_corresponding` | boolean | Its corresponding-author flag. |
 | `authorship.person_id` / `person_name` | integer / string \| null | The person on that authorship row. |
-| `publication.year` | integer \| null | Year of the latest publication. |
+| `publication.year` | integer \| null | Year of the shown publication. |
 | `publication.journal` | string \| null | Venue name. |
 | `publication.volume` / `issue` / `pages` | string \| null | Publication locators. |
 | `publication.open_access` | boolean | Same value as the top-level `open_access`. |

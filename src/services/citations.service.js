@@ -2,7 +2,7 @@ const { sequelize } = require('../models');
 const cacheService = require('./cache.service');
 const { logger } = require('../middleware/errorHandler');
 const { createPagination } = require('../utils/pagination');
-const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
+const { withTimeout, isStatementTimeout, latestPublicationJoin, primaryPublicationId } = require('../utils/db');
 const { fetchCitingRows, countCitingWorks } = require('../utils/citations');
 const { hydrateAuthorsForWorks } = require('../utils/hydration');
 const { contributorNames } = require('../dto/helpers');
@@ -109,7 +109,7 @@ class CitationsService {
     const { page = 1, limit = 20, type = 'all' } = filters;
     const offset = Number.isFinite(parseInt(filters.offset, 10)) ? Math.max(0, parseInt(filters.offset, 10)) : (page - 1) * limit;
     
-    const cacheKey = `citations:v2:${workId}:${JSON.stringify(filters)}`;
+    const cacheKey = `citations:v3:${workId}:${JSON.stringify(filters)}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -186,7 +186,7 @@ class CitationsService {
     const { page = 1, limit = 20 } = filters;
     const offset = Number.isFinite(parseInt(filters.offset, 10)) ? Math.max(0, parseInt(filters.offset, 10)) : (page - 1) * limit;
     
-    const cacheKey = `references:${workId}:${JSON.stringify(filters)}`;
+    const cacheKey = `references:v2:${workId}:${JSON.stringify(filters)}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -286,7 +286,7 @@ class CitationsService {
   }
 
   async getWorkMetrics(workId) {
-    const cacheKey = `metrics:work:v3:${workId}`;
+    const cacheKey = `metrics:work:v4:${workId}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -308,7 +308,7 @@ class CitationsService {
       const [[work], incoming] = await Promise.all([
         sequelize.query(withTimeout(`
           SELECT
-            (SELECT p.type FROM publications p WHERE p.work_id = :id ORDER BY p.year DESC, p.id DESC LIMIT 1) AS type,
+            (SELECT p.type FROM publications p WHERE p.id = (${primaryPublicationId(':id')})) AS type,
             (SELECT MIN(p.year) FROM publications p WHERE p.work_id = :id) AS year,
             (SELECT COUNT(*) FROM work_references wr WHERE wr.citing_work_id = :id) AS references_made
         `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }),
@@ -424,7 +424,7 @@ class CitationsService {
 
   async getRelatedWorks(workId, limit = RELATED_WORKS_DEFAULT) {
     const id = parseInt(workId, 10);
-    const cacheKey = `work:${id}:related:v1`;
+    const cacheKey = `work:${id}:related:v2`;
     const serve = (ranking) => ({
       data: { ...ranking, related_works: ranking.related_works.slice(0, limit) }
     });

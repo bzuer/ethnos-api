@@ -324,7 +324,7 @@ router.get('/:id', validateInstructorId, instructorsController.getInstructorById
  *     description: >-
  *       Combined teaching + authorship analytics for one instructor. Gates on course_instructors membership
  *       (404 INSTRUCTOR_NOT_FOUND for non-instructors). No pagination or query params. recent_authored_works
- *       lists up to 10 distinct works (latest publication per work, works without a year last).
+ *       lists up to 10 distinct works (one publication per work, works without a year last).
  *       Bibliography-derived sub-arrays are empty while course_bibliography holds no rows. Cached for 30 minutes.
  *     tags: [Instructors]
  *     parameters:
@@ -419,7 +419,7 @@ router.get('/:id/subjects', validateInstructorSubjects, instructorsController.ge
  *     description: >-
  *       Works used as bibliography across the instructor's courses, one row per work, ordered by
  *       used_in_courses DESC, publication_year DESC, work id DESC. publication_year, document_type and
- *       open_access come from the work's latest publication. reading_type is the highest-priority type
+ *       open_access come from the work's shown publication (DOI first, then latest year, then highest id). reading_type is the highest-priority type
  *       (REQUIRED > RECOMMENDED > SUPPLEMENTARY) and reading_types lists all of them. Empty while
  *       course_bibliography holds no rows; unknown ids yield an empty page (no 404). Cached for 30 minutes.
  *     tags: [Instructors]
@@ -447,13 +447,13 @@ router.get('/:id/subjects', validateInstructorSubjects, instructorsController.ge
  *         schema:
  *           type: integer
  *           minimum: 1900
- *         description: Keep works whose latest publication year >= this
+ *         description: Keep works with a publication dated in or after this year
  *       - in: query
  *         name: year_to
  *         schema:
  *           type: integer
  *           minimum: 1900
- *         description: Keep works whose latest publication year <= this
+ *         description: Keep works with a publication dated in or before this year
  *     responses:
  *       200:
  *         description: Paginated bibliography works for the instructor.

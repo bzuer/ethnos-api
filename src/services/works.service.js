@@ -12,7 +12,7 @@ const {
   pickPrimaryAuthor
 } = require('../dto/helpers');
 const { formatPublicationEntry } = require('../dto/publication.dto');
-const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
+const { withTimeout, isStatementTimeout, latestPublicationJoin, primaryPublicationOrder } = require('../utils/db');
 const { AppError } = require('../middleware/errorHandler');
 const { ERROR_CODES } = require('../utils/responseBuilder');
 const { hydrateAuthorsForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
@@ -165,22 +165,8 @@ const sortAggregatedFiles = (files = []) =>
     return (b.publication_id || 0) - (a.publication_id || 0);
   });
 
-const pickPrimaryPublicationRow = (rows = []) => {
-  if (!Array.isArray(rows) || rows.length === 0) return null;
-  const scored = rows.map(row => ({
-    row,
-    year: parseInt(row.publication_year, 10) || 0,
-    hasFiles: row.has_files === 1 || row.has_files === true ? 1 : 0,
-    publicationId: parseInt(row.publication_id, 10) || 0
-  }));
-  scored.sort((a, b) => {
-    if (b.year !== a.year) return b.year - a.year;
-    if (b.hasFiles !== a.hasFiles) return b.hasFiles - a.hasFiles;
-    return b.publicationId - a.publicationId;
-  });
-  return scored[0].row;
-};
-
+const newestPublicationFirst = (a, b) =>
+  (b.publication_year || 0) - (a.publication_year || 0) || b.publication_id - a.publication_id;
 
 const hydrateFilesForPublications = async (publicationIds, cap = 500) => {
   const map = new Map();
@@ -313,7 +299,7 @@ class WorksService {
       throw new AppError('venue_id cannot be combined with full-text terms (q, author, subject, venue_name); use venue_name instead', 400, ERROR_CODES.VALIDATION);
     }
 
-    const cacheKey = worksListCacheKey('works:list:v9', page, effectiveLimit, f);
+    const cacheKey = worksListCacheKey('works:list:v10', page, effectiveLimit, f);
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;
 
@@ -333,7 +319,7 @@ class WorksService {
     const { page, limit, offset } = normalizePagination(filters);
     const effectiveLimit = Math.min(limit, 100);
     const f = normalizeWorksListFilters({ ...filters, search: null, venue_name: null, author: null, subject: null });
-    const cacheKey = worksListCacheKey('works:vitrine:v7', page, effectiveLimit, f);
+    const cacheKey = worksListCacheKey('works:vitrine:v8', page, effectiveLimit, f);
 
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;
@@ -577,7 +563,7 @@ class WorksService {
   async getWorkById(id, options = {}) {
     const includeCitations = options.includeCitations !== false;
     const includeReferences = options.includeReferences !== false;
-    const cacheKey = `work:v7:${id}:c${includeCitations ? 1 : 0}:r${includeReferences ? 1 : 0}`;
+    const cacheKey = `work:v8:${id}:c${includeCitations ? 1 : 0}:r${includeReferences ? 1 : 0}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -692,7 +678,7 @@ class WorksService {
         LEFT JOIN venues v ON v.id = p.venue_id
         LEFT JOIN organizations publisher ON publisher.id = p.publisher_id
         WHERE p.work_id = ?
-        ORDER BY p.year DESC, p.id DESC
+        ORDER BY ${primaryPublicationOrder('p')}
         LIMIT 51
       `, { replacements: [id], type: sequelize.QueryTypes.SELECT }),
 
@@ -702,9 +688,8 @@ class WorksService {
     if (reviewRelations.degraded) degradedBlocks.push('review_relations');
 
     const publicationsHasMore = publicationRows.length > 50;
-    const cappedPublicationRows = publicationsHasMore
-      ? publicationRows.slice(0, 50)
-      : publicationRows;
+    const primaryRow = publicationRows[0] || null;
+    const cappedPublicationRows = publicationRows.slice(0, 50).sort(newestPublicationFirst);
 
     let publicationsTotal = cappedPublicationRows.length;
     if (publicationsHasMore) {
@@ -738,7 +723,6 @@ class WorksService {
       row.has_libgen_file = liveFiles.some(f => f.libgen_id !== null && f.libgen_id !== undefined) ? 1 : 0;
     }
 
-    const primaryRow = pickPrimaryPublicationRow(cappedPublicationRows);
     const primaryPublicationId = primaryRow ? parseInt(primaryRow.publication_id, 10) || null : null;
 
     const publicationEntries = cappedPublicationRows.map(row => {

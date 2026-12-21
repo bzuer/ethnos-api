@@ -9,7 +9,7 @@ const {
   sortContributors,
   countDistinctContributors
 } = require('../dto/helpers');
-const { withTimeout } = require('../utils/db');
+const { withTimeout, primaryPublicationOrder } = require('../utils/db');
 const { hydrateAuthorCountsByWork } = require('../utils/hydration');
 
 const VENUE_WORK_AUTHOR_CAP = 100;
@@ -381,7 +381,7 @@ class VenuesService {
           p.publication_date
         FROM publications p
         WHERE ${where} AND p.work_id IN (:workIds)
-        ORDER BY p.work_id, p.year DESC, p.id DESC
+        ORDER BY p.work_id, ${primaryPublicationOrder('p')}
       `), {
         replacements: { ...baseReplacements, workIds },
         type: sequelize.QueryTypes.SELECT
@@ -981,7 +981,7 @@ class VenuesService {
     const includeTopAuthors = options.includeTopAuthors !== false;
     const includeRecentWorks = options.includeRecentWorks !== false;
 
-    const cacheKey = `venue:v10:${venueId}:${JSON.stringify({
+    const cacheKey = `venue:v11:${venueId}:${JSON.stringify({
       includeSubjects,
       includeYearly,
       includeTopAuthors,
@@ -1073,7 +1073,7 @@ class VenuesService {
 
     const orderSql = resolveVenueWorkOrder(sortKey, sortDir);
 
-    const cacheKey = `venue:${venueId}:works:v4:${JSON.stringify({ page, limit, offset, year, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
+    const cacheKey = `venue:${venueId}:works:v5:${JSON.stringify({ page, limit, offset, year, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
 
     const cached = await cacheService.get(cacheKey);
     if (cached) {

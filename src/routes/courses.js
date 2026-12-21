@@ -356,7 +356,7 @@ router.get('/:id/instructors', validateCourseInstructors, coursesController.getC
  *     summary: List course bibliography entries
  *     description: >-
  *       Paginated bibliography (reading list) for a course. Each row carries the work's latest
- *       publication (highest publications.id) and every contributor name (authors_preview, not capped).
+ *       publication (DOI first, then latest year, then highest id) and every contributor name (authors_preview, not capped).
  *       Sort is fixed (week_number, reading_type, title); default page size is 10 (a limit above 100 is
  *       clamped to 100). No existence guard: an unknown course id returns HTTP 200 with an empty page.
  *       Cached for 30 minutes.

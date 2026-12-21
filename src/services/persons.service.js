@@ -19,7 +19,7 @@ const { isAutocorrectEnabled } = require('../utils/spelling');
 
 class PersonsService {
   async getPersonById(id) {
-    const cacheKey = `person:v3:${id}`;
+    const cacheKey = `person:v4:${id}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -434,7 +434,7 @@ class PersonsService {
         orderClause = 'pub.year IS NULL, pub.year DESC, w.id DESC';
     }
 
-    const cacheKey = `person:${personId}:works:v4:${JSON.stringify({ page, limit, offset, role, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
+    const cacheKey = `person:${personId}:works:v5:${JSON.stringify({ page, limit, offset, role, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -451,14 +451,20 @@ class PersonsService {
         replacements.role = role.toUpperCase();
       }
 
+      const publicationMatch = [];
       if (yearFrom !== null) {
-        whereConditions.push('COALESCE(pub.year, 0) >= :yearFrom');
+        publicationMatch.push('COALESCE(p2.year, 0) >= :yearFrom');
         replacements.yearFrom = yearFrom;
       }
       if (yearTo !== null) {
-        whereConditions.push('COALESCE(pub.year, 0) <= :yearTo');
+        publicationMatch.push('COALESCE(p2.year, 0) <= :yearTo');
         replacements.yearTo = yearTo;
       }
+      const publicationJoin = latestPublicationJoin(
+        'pub',
+        publicationMatch.length ? 'INNER' : 'LEFT',
+        publicationMatch.join(' AND ')
+      );
       if (citedByMin !== null) {
         whereConditions.push('COALESCE(w.citation_count, 0) >= :citedByMin');
         replacements.citedByMin = citedByMin;
@@ -496,7 +502,7 @@ class PersonsService {
             (SELECT COUNT(DISTINCT a2.person_id) FROM authorships a2 WHERE a2.work_id = w.id) AS total_authors
           FROM authorships a
           INNER JOIN works w ON a.work_id = w.id
-          ${latestPublicationJoin('pub', 'LEFT')}
+          ${publicationJoin}
           LEFT JOIN venues v ON v.id = pub.venue_id
           WHERE ${whereClause}
           GROUP BY w.id
@@ -511,7 +517,7 @@ class PersonsService {
           SELECT COUNT(DISTINCT w.id) as total
           FROM authorships a
           INNER JOIN works w ON a.work_id = w.id
-          ${latestPublicationJoin('pub', 'LEFT')}
+          ${publicationJoin}
           WHERE ${whereClause}
         `, {
           replacements: Object.fromEntries(

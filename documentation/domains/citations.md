@@ -79,7 +79,7 @@ With no citations (`22519667`) the envelope is identical with `citing_works: []`
 | `data.citing_works[]` | array | One entry per citing work. |
 | `.citing_work_id` | integer | Link to `/works/{citing_work_id}`. |
 | `.title` | string \| null | Citing work title. |
-| `.type` | string \| null | Type of the citing work's latest publication. |
+| `.type` | string \| null | Type of the citing work's shown publication. |
 | `.publication_year` | integer \| null | Year of that publication. |
 | `.venue_name` | string \| null | Falls back to the abbreviated name when the full name is null. |
 | `.venue_abbreviated_name` | string \| null | |
@@ -222,7 +222,7 @@ Zero-citation case (`22519667`): every citation count `0`, `citations_per_year: 
 
 | field (dot-path) | type | notes |
 |---|---|---|
-| `data.type` | string \| null | Type of the latest publication (by year, then id). |
+| `data.type` | string \| null | Type of the shown publication, as on `/works/{id}`. |
 | `data.publication_year` | integer \| null | **Earliest** publication year of the work. |
 | `citation_metrics.total_citations_received` | integer | RESOLVED rows with `cited_work_id = id` (DOI-only matches are not counted, unlike `/citations`). |
 | `citation_metrics.total_references_made` | integer | All rows with `citing_work_id = id` (= `counts.total` on `/references`). |
@@ -304,7 +304,7 @@ GET /works/7144245/related            # neither rule finds 3 works
 | `data.basis` | string \| null | `co_citation` or `shared_references`; `null` when the list is empty or degraded. |
 | `data.related_works[]` | array \| null | Best match first. `[]` = neither rule found 3 works (about 60% of the corpus). `null` = not computed, see below. |
 | `.work_id` | integer | Link to `/works/{work_id}`. Never the work itself, never repeated. |
-| `.title` / `.type` / `.publication_year` / `.venue_name` / `.venue_abbreviated_name` / `.doi` / `.open_access` | mixed | From the related work's latest publication, as on `/citations`. |
+| `.title` / `.type` / `.publication_year` / `.venue_name` / `.venue_abbreviated_name` / `.doi` / `.open_access` | mixed | From the related work's shown publication, as on `/citations`. |
 | `.authors` | string \| null | First 3 contributors, joined by `"; "`, as in the `citations` rows of `/works/{id}`. |
 | `.authors_count` | integer | Distinct contributors (persons), so a client can tell that `authors` is cut. |
 | `.shared_count` | integer | `co_citation`: citing works that cite both. `shared_references`: references in common. At least 2. |

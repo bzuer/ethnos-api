@@ -118,12 +118,10 @@ const validateWorksQuery = [
  *       Returns a paginated list of works backed by the `works` + `publications` base tables.
  *       Filters apply with **`match_mode: "any_publication"`** semantics: a
  *       work appears if **any of its publications** matches the filter set,
- *       and each card displays the latest publication that matches the
- *       filters (highest publication id among the matching ones; without a
- *       publication filter, the work's latest publication). The detail
- *       endpoint picks its primary publication differently (latest year,
- *       then files, then id), so a card and the detail can show different
- *       publications of a multi-manifestation work.
+ *       and each card displays one publication among those that match: the
+ *       one with a DOI first, then the latest year, then the highest id.
+ *       Without publication filters it is the `primary_publication` of the
+ *       detail endpoint; with them the two can differ.
  *
  *       Backend routing: the default browse and the structured filters
  *       (`type`, `language`, `year_from`/`year_to`, `open_access`,
@@ -509,8 +507,8 @@ router.get('/', validateWorksQuery, worksController.getWorks);
  *       its own `type`, `identifiers`, `venue`, `publisher`, `files`,
  *       `source_indexed_at`, `created_at` / `updated_at`, `reviewed_work_id`,
  *       `_links.self` and an `is_primary` flag. Work-level aggregations expose
- *       `primary_publication_id` / `primary_publication` (picker: latest year,
- *       then has files, then highest id), convenience top-level
+ *       `primary_publication_id` / `primary_publication` (the one with a
+ *       DOI first, then the latest year, then the highest id), convenience top-level
  *       `publication_year` / `doi` / `open_access` / `peer_reviewed` /
  *       `has_files` / `venue`, a `year_range` block, a distinct `venues[]`
  *       roll-up (with `publication_count` / `latest_year` per venue), a flat

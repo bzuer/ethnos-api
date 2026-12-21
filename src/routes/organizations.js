@@ -244,8 +244,9 @@ router.get('/:id', [
  *     description: >-
  *       Works whose authorships carry this organization as an affiliation (`meta.match_mode = "affiliation"`).
  *       The publication filters (`type`, `year_from`, `year_to`, `open_access`, `peer_reviewed`) keep a work
- *       when at least one of its publications satisfies all of them, and the row then shows the latest such
- *       publication; without them the row shows the work's latest publication. `language` and the citation
+ *       when at least one of its publications satisfies all of them, and the row then shows one of them: the
+ *       one with a DOI first, then the latest year, then the highest id. Without them the same rule applies to all
+ *       of the work's publications. The year sort uses the latest year among the same publications. `language` and the citation
  *       bounds filter on `works`. Standard work sort contract (cited_by_count, references_count,
  *       publication_year, id); equal citation or reference counts are ordered by work id. `grant_number` and
  *       `grant_numbers` appear only on `/institutions/{id}/funded-works`. A page that exceeds its time budget
