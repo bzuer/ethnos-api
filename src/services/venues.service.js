@@ -9,11 +9,18 @@ const {
   sortContributors,
   countDistinctContributors
 } = require('../dto/helpers');
-const { withTimeout, primaryPublicationOrder } = require('../utils/db');
+const { withTimeout, isStatementTimeout, primaryPublicationOrder } = require('../utils/db');
 const { hydrateAuthorCountsByWork } = require('../utils/hydration');
+const homepageStats = require('./homepageStats.service');
 
 const VENUE_WORK_AUTHOR_CAP = 100;
 const VENUE_ACTIVE_CONDITION = 'v.works_count > 0';
+const VENUE_LIST_TIEBREAK = 'v.total_score DESC, v.id ASC';
+const VENUE_COUNT_BUDGET_MS = 2000;
+const VENUE_PAGE_BUDGET_MS = 3500;
+const VENUE_STATEMENT_FLOOR_MS = 250;
+const FALLBACK_VENUES_TOTAL = 465000;
+const estimatedVenuesTotal = () => homepageStats.getTotal('total_venues', FALLBACK_VENUES_TOTAL);
 
 const VENUE_WORK_ORDERS = {
   year_desc: 'MAX(p.year) DESC, p.work_id DESC',
@@ -70,8 +77,8 @@ const BASE_SORT_FIELDS = {
   id: 'v.id',
   name: 'v.name',
   type: 'v.type',
-  works_count: 'COALESCE(v.works_count, 0)',
-  cited_by_count: 'COALESCE(v.cited_by_count, 0)',
+  works_count: 'v.works_count',
+  cited_by_count: 'v.cited_by_count',
   impact_factor: 'v.impact_factor',
   citescore: 'v.citescore',
   sjr: 'v.sjr',
@@ -81,8 +88,8 @@ const BASE_SORT_FIELDS = {
   two_yr_mean_citedness: 'v.`2yr_mean_citedness`',
   overton: 'v.overton',
   female_share: 'v.female_share',
-  score: 'COALESCE(v.total_score, 0)',
-  ranking: 'COALESCE(v.total_score, 0)',
+  score: 'v.total_score',
+  ranking: 'v.total_score',
   coverage_start_year: 'v.coverage_start_year',
   coverage_end_year: 'v.coverage_end_year',
   oldest: 'v.coverage_start_year',
@@ -96,6 +103,33 @@ const NULLABLE_SORT_KEYS = new Set([
   'two_yr_mean_citedness', 'overton', 'female_share',
   'coverage_start_year', 'coverage_end_year', 'oldest', 'newest'
 ]);
+
+const DESC_BY_DEFAULT = new Set(['score', 'ranking', 'impact_factor', 'citescore', 'sjr', 'snip', 'works_count', 'cited_by_count', 'h_index', 'i10_index', 'two_yr_mean_citedness', 'overton', 'female_share', 'coverage_end_year', 'newest', 'created_at', 'updated_at']);
+const ASC_BY_DEFAULT = new Set(['coverage_start_year', 'oldest']);
+
+const resolveVenueListOrder = (sortBy, sortOrder) => {
+  const requested = typeof sortBy === 'string' && sortBy.trim() ? sortBy.trim().toLowerCase() : null;
+  const by = requested && BASE_SORT_FIELDS[requested] ? requested : 'score';
+  const field = BASE_SORT_FIELDS[by];
+  const requestedOrder = typeof sortOrder === 'string' ? sortOrder.trim().toUpperCase() : '';
+  const order = requestedOrder === 'ASC' || requestedOrder === 'DESC'
+    ? requestedOrder
+    : (ASC_BY_DEFAULT.has(by) ? 'ASC' : (DESC_BY_DEFAULT.has(by) ? 'DESC' : 'ASC'));
+
+  if (by === 'id') return { by, order, orderSql: `v.id ${order}`, nullsLastField: null };
+  if (by === 'score' || by === 'ranking') {
+    return { by, order, orderSql: `v.total_score ${order}, v.id ASC`, nullsLastField: null };
+  }
+  if (by === 'name') {
+    return { by, order, orderSql: `(v.name IS NULL OR v.name = ''), v.name ${order}, ${VENUE_LIST_TIEBREAK}`, nullsLastField: null };
+  }
+  return {
+    by,
+    order,
+    orderSql: `${field} ${order}, ${VENUE_LIST_TIEBREAK}`,
+    nullsLastField: NULLABLE_SORT_KEYS.has(by) && order === 'ASC' ? field : null
+  };
+};
 
 const VENUE_QUARTILES = ['Q1', 'Q2', 'Q3', 'Q4'];
 const VENUE_VALIDATION_STATUSES = ['PENDING', 'VALIDATED', 'NOT_FOUND', 'FAILED'];
@@ -277,6 +311,68 @@ const mapVenueRow = (row) => {
 };
 
 class VenuesService {
+  async _selectVenuePage(where, replacements, order, limit, offset) {
+    const startedAt = Date.now();
+    const remainingMs = () => Math.max(VENUE_STATEMENT_FLOOR_MS, VENUE_PAGE_BUDGET_MS - (Date.now() - startedAt));
+    const selectIds = async (conditions, orderSql, lim, off) => {
+      const rows = await sequelize.query(withTimeout(`
+        SELECT v.id
+        FROM venues v
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY ${orderSql}
+        LIMIT :lim OFFSET :off
+      `, remainingMs()), {
+        replacements: { ...replacements, lim, off },
+        type: sequelize.QueryTypes.SELECT
+      });
+      return rows.map((row) => row.id);
+    };
+
+    if (!order.nullsLastField) {
+      return selectIds(where, order.orderSql, limit, offset);
+    }
+
+    const keyedConditions = [...where, `${order.nullsLastField} IS NOT NULL`];
+    const keyed = await selectIds(keyedConditions, order.orderSql, limit, offset);
+    if (keyed.length === limit) return keyed;
+
+    let tailOffset = 0;
+    if (keyed.length === 0) {
+      const [row] = await sequelize.query(withTimeout(
+        `SELECT COUNT(*) AS total FROM venues v WHERE ${keyedConditions.join(' AND ')}`,
+        remainingMs()
+      ), {
+        replacements,
+        type: sequelize.QueryTypes.SELECT
+      });
+      tailOffset = Math.max(0, offset - toInt(row?.total, 0));
+    }
+    const tail = await selectIds(
+      [...where, `${order.nullsLastField} IS NULL`],
+      VENUE_LIST_TIEBREAK,
+      limit - keyed.length,
+      tailOffset
+    );
+    return [...keyed, ...tail];
+  }
+
+  async _countVenues(where, replacements) {
+    const sql = `SELECT COUNT(*) AS total FROM venues v WHERE ${where.join(' AND ')}`;
+    return cacheService.rememberCount('venues:count:v1', sql, replacements, async () => {
+      try {
+        const [row] = await sequelize.query(withTimeout(sql, VENUE_COUNT_BUDGET_MS), {
+          replacements,
+          type: sequelize.QueryTypes.SELECT
+        });
+        return { total: toInt(row?.total, 0), exact: true };
+      } catch (error) {
+        if (!isStatementTimeout(error)) throw error;
+        logger.warn('Venues count exceeded its budget; serving the corpus estimate', { budget_ms: VENUE_COUNT_BUDGET_MS });
+        return { total: estimatedVenuesTotal(), exact: false };
+      }
+    });
+  }
+
   async _loadVenueRows(venueIds = [], select = BASE_SELECT_DETAIL) {
     const uniqueIds = Array.from(new Set((venueIds || []).filter(Boolean)));
     if (uniqueIds.length === 0) return [];
@@ -620,7 +716,7 @@ class VenuesService {
     const currentOffset = Math.max(0, parseInt(pagination.offset, 10) || 0);
     const type = options.type;
 
-    const cacheKey = `venues:search:v9:${query}:${JSON.stringify({ currentPage, currentLimit, currentOffset, type })}`;
+    const cacheKey = `venues:search:v10:${query}:${JSON.stringify({ currentPage, currentLimit, currentOffset, type })}`;
     const cached = await cacheService.get(cacheKey);
     if (cached) {
       logger.info(`Venues search "${query}" retrieved from cache`);
@@ -629,7 +725,9 @@ class VenuesService {
 
     const result = await this._searchVenuesMariaDB(query, { page: currentPage, limit: currentLimit, offset: currentOffset, type });
 
-    await cacheService.set(cacheKey, result, 3600);
+    if (cacheService.isCacheableResult(result.meta)) {
+      await cacheService.set(cacheKey, result, 3600);
+    }
     return result;
   }
 
@@ -637,6 +735,9 @@ class VenuesService {
     const result = await this._getVenuesMariaDB({ page, limit, offset, search: query, type });
     const meta = { source: 'venues', query };
     if (type) meta.filters = { type };
+    for (const key of ['pagination_total_exact', 'page_degraded', 'note']) {
+      if (result.meta?.[key] !== undefined) meta[key] = result.meta[key];
+    }
     return {
       data: result.data,
       pagination: result.pagination,
@@ -653,7 +754,7 @@ class VenuesService {
       min_id: Number.isInteger(minId) && minId > 0 ? minId : undefined
     };
 
-    const cacheKey = `venues:list:v11:${JSON.stringify(normalizedOptions)}`;
+    const cacheKey = `venues:list:v12:${JSON.stringify(normalizedOptions)}`;
     const cached = await cacheService.get(cacheKey);
     if (cached) {
       logger.info('Venues list retrieved from cache');
@@ -661,7 +762,9 @@ class VenuesService {
     }
 
     const result = await this._getVenuesMariaDB(normalizedOptions);
-    await cacheService.set(cacheKey, result, 7200);
+    if (cacheService.isCacheableResult(result.meta)) {
+      await cacheService.set(cacheKey, result, 7200);
+    }
     return result;
   }
 
@@ -729,7 +832,7 @@ class VenuesService {
     const activeInYear = toYear(active_in_year);
 
     const where = [VENUE_ACTIVE_CONDITION];
-    const replacements = { lim: limit, off: offset };
+    const replacements = {};
 
     if (Number.isInteger(min_id) && min_id > 0) {
       where.push('v.id >= :minId');
@@ -832,19 +935,19 @@ class VenuesService {
       where.push(hasSummary ? "(v.summary IS NOT NULL AND v.summary <> '')" : "(v.summary IS NULL OR v.summary = '')");
     }
     if (worksMin !== null) {
-      where.push('COALESCE(v.works_count, 0) >= :worksMin');
+      where.push('v.works_count >= :worksMin');
       replacements.worksMin = worksMin;
     }
     if (worksMax !== null) {
-      where.push('COALESCE(v.works_count, 0) <= :worksMax');
+      where.push('v.works_count <= :worksMax');
       replacements.worksMax = worksMax;
     }
     if (citedByMin !== null) {
-      where.push('COALESCE(v.cited_by_count, 0) >= :citedByMin');
+      where.push('v.cited_by_count >= :citedByMin');
       replacements.citedByMin = citedByMin;
     }
     if (citedByMax !== null) {
-      where.push('COALESCE(v.cited_by_count, 0) <= :citedByMax');
+      where.push('v.cited_by_count <= :citedByMax');
       replacements.citedByMax = citedByMax;
     }
     if (impactFactorMin !== null) {
@@ -860,51 +963,24 @@ class VenuesService {
       replacements.hIndexMin = hIndexMin;
     }
     if (scoreMin !== null) {
-      where.push('COALESCE(v.total_score, 0) >= :scoreMin');
+      where.push('v.total_score >= :scoreMin');
       replacements.scoreMin = scoreMin;
     }
 
-    const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const requestedSortBy = typeof sortBy === 'string' && sortBy.trim() ? sortBy.trim().toLowerCase() : null;
-    const normalizedSortBy = requestedSortBy && BASE_SORT_FIELDS[requestedSortBy] ? requestedSortBy : 'score';
-    const sortField = BASE_SORT_FIELDS[normalizedSortBy];
-    const descByDefault = new Set(['score', 'ranking', 'impact_factor', 'citescore', 'sjr', 'snip', 'works_count', 'cited_by_count', 'h_index', 'i10_index', 'two_yr_mean_citedness', 'overton', 'female_share', 'coverage_end_year', 'newest', 'created_at', 'updated_at']);
-    const ascByDefault = new Set(['coverage_start_year', 'oldest']);
-    const requestedOrder = typeof sortOrder === 'string' ? sortOrder.trim().toUpperCase() : '';
-    const sortOrderFinal = requestedOrder === 'ASC' || requestedOrder === 'DESC'
-      ? requestedOrder
-      : (ascByDefault.has(normalizedSortBy) ? 'ASC' : (descByDefault.has(normalizedSortBy) ? 'DESC' : 'ASC'));
-
-    let sortNullGuard = '';
-    if (NULLABLE_SORT_KEYS.has(normalizedSortBy)) {
-      sortNullGuard = `${sortField} IS NULL, `;
-    } else if (normalizedSortBy === 'name') {
-      sortNullGuard = "(v.name IS NULL OR v.name = ''), ";
-    }
-
-    const scoreSortKeys = new Set(['score', 'ranking']);
-    const scoreTiebreaker = scoreSortKeys.has(normalizedSortBy)
-      ? ''
-      : ', COALESCE(v.total_score, 0) DESC';
-    const orderClause = normalizedSortBy === 'id'
-      ? `v.id ${sortOrderFinal}`
-      : `${sortNullGuard}${sortField} ${sortOrderFinal}${scoreTiebreaker}, v.name ASC, v.id ASC`;
-
-    const idSql = `
-      SELECT v.id
-      FROM venues v
-      ${whereClause}
-      ORDER BY ${orderClause}
-      LIMIT :lim OFFSET :off
-    `;
-    const countSql = `SELECT COUNT(*) AS total FROM venues v ${whereClause}`;
-
-    const [idRows, countRows] = await Promise.all([
-      sequelize.query(withTimeout(idSql), { replacements, type: sequelize.QueryTypes.SELECT }),
-      sequelize.query(withTimeout(countSql), { replacements, type: sequelize.QueryTypes.SELECT })
+    const order = resolveVenueListOrder(sortBy, sortOrder);
+    const [pageOutcome, count] = await Promise.all([
+      this._selectVenuePage(where, replacements, order, limit, offset).then(
+        (ids) => ({ ids, degraded: false }),
+        (error) => {
+          if (!isStatementTimeout(error)) throw error;
+          logger.warn('Venues page exceeded its budget; serving a degraded empty page', { sort: order.by, offset, limit });
+          return { ids: [], degraded: true };
+        }
+      ),
+      this._countVenues(where, replacements)
     ]);
 
-    const venueIds = idRows.map(r => r.id).filter(Boolean);
+    const venueIds = pageOutcome.ids.filter(Boolean);
     const [rows, subjectsMap] = await Promise.all([
       this._loadVenueRows(venueIds, BASE_SELECT_LIST),
       this._loadTopSubjects(venueIds, 5)
@@ -919,14 +995,19 @@ class VenuesService {
         return formatVenueListItem(venue);
       });
 
-    const total = toInt(countRows?.[0]?.total, 0);
+    const total = count.total;
     const meta = {
       source: 'venues',
       sort: {
-        by: normalizedSortBy,
-        order: sortOrderFinal
-      }
+        by: order.by,
+        order: order.order
+      },
+      pagination_total_exact: count.exact && !pageOutcome.degraded
     };
+    if (pageOutcome.degraded) {
+      meta.page_degraded = true;
+      meta.note = 'This page exceeded its time budget and was not served; narrow the filters, use the default sort or request a shallower page';
+    }
 
     const filters = {};
     if (type) filters.type = type;
@@ -1254,3 +1335,4 @@ class VenuesService {
 }
 
 module.exports = new VenuesService();
+module.exports.resolveVenueListOrder = resolveVenueListOrder;

@@ -113,7 +113,9 @@ const validateVenueFilters = [
  *           Field to sort by. Defaults to `score` (global ranking score) so the most important venues come first.
  *           `oldest` is an alias for `coverage_start_year` (ASC by default — oldest coverage first); `newest` is an alias
  *           for `coverage_end_year` (DESC by default — most recently covered first). Rows with NULL coverage years are
- *           always pushed to the tail regardless of direction. The snake_case spelling `sort_by` is also accepted.
+ *           always pushed to the tail regardless of direction. Every order ends with `total_score DESC, id ASC`
+ *           (`score` / `ranking` with `id ASC` alone, `id` with nothing), so it is total and pages never overlap.
+ *           The snake_case spelling `sort_by` is also accepted.
  *         example: score
  *       - in: query
  *         name: sort_by
@@ -314,7 +316,7 @@ const validateVenueFilters = [
  *         description: Inclusive lower bound on the ranking score (`venues.total_score`).
  *     responses:
  *       200:
- *         description: Paginated list of venues. `offset` is snapped to a page boundary and echoed under `meta.pagination_extras.offset`; `meta.sort` reports the effective `{ by, order }`, and `meta.filters` appears only when a filter is applied.
+ *         description: Paginated list of venues. An explicit `offset` is served as given and echoed under `meta.pagination_extras.offset`; `meta.sort` reports the effective `{ by, order }`, and `meta.filters` appears only when a filter is applied. `meta.pagination_total_exact` is always present; it is `false` when the count exceeded its 2 s budget and `pagination.total` is the corpus estimate. A page that exceeds its 3.5 s budget is served empty with `meta.page_degraded` and `meta.note`, and is not cached.
  *         content:
  *           application/json:
  *             schema:
@@ -334,6 +336,8 @@ const validateVenueFilters = [
  *         $ref: '#/components/responses/BadRequest'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/RequestTimeout'
  *       429:
  *         $ref: '#/components/responses/RateLimitExceeded'
  */
@@ -448,7 +452,7 @@ router.get(
  * /venues/search:
  *   get:
  *     summary: Search venues
- *     description: Search venues by name (MariaDB LIKE over `name`, `abbreviated_name`, `issn`, `eissn`, and publisher name — the `summary` text is not searched), optionally filtered by type. Rows are the same shape as `/venues`; results are fixed-ordered by `COALESCE(total_score,0) DESC, name ASC, id ASC` (no sort param). `meta` carries `source` and the echoed `query`.
+ *     description: Search venues by name (MariaDB LIKE over `name`, `abbreviated_name`, `issn`, `eissn`, and publisher name — the `summary` text is not searched), optionally filtered by type. Rows are the same shape as `/venues`; results are fixed-ordered by `total_score DESC, id ASC` (no sort param). `meta` carries `source` and the echoed `query`.
  *     tags: [Venues]
  *     parameters:
  *       - in: query

@@ -478,6 +478,118 @@ describe('Venue per-work reads', () => {
   });
 });
 
+describe('Venue listing access paths', () => {
+  const { sequelize } = require('../src/models');
+  const cacheService = require('../src/services/cache.service');
+  const homepageStats = require('../src/services/homepageStats.service');
+  const { resolveVenueListOrder } = venuesService;
+
+  const statementTimeout = () => Object.assign(
+    new Error('Query execution was interrupted (max_statement_time exceeded)'),
+    { errno: 1969 }
+  );
+
+  const fakeVenueList = ({ failPage = false, failCount = false, keyedRows = [{ id: 3 }, { id: 2 }], nonNullTotal = 0, tailRows = [] } = {}) => {
+    const writes = [];
+    const statements = [];
+    stubMethod(cacheService, 'get', async () => null);
+    stubMethod(cacheService, 'set', async (key) => { writes.push(key); return true; });
+    stubMethod(sequelize, 'query', async (sql, { replacements } = {}) => {
+      statements.push({ sql, replacements });
+      if (sql.includes('SELECT v.id') && sql.includes('LIMIT :lim OFFSET :off')) {
+        if (failPage) throw statementTimeout();
+        return / IS NULL\s+ORDER BY/.test(sql) ? tailRows : keyedRows;
+      }
+      if (sql.includes('IS NOT NULL') && sql.includes('COUNT(*) AS total')) return [{ total: nonNullTotal }];
+      if (sql.includes('COUNT(*) AS total FROM venues v')) {
+        if (failCount) throw statementTimeout();
+        return [{ total: 465320 }];
+      }
+      if (sql.includes('WHERE v.id IN (:venueIds)')) {
+        return replacements.venueIds.map((id) => ({ id, name: `Venue ${id}`, type: 'JOURNAL', total_score: 1 }));
+      }
+      return [];
+    });
+    return { writes, statements };
+  };
+
+  const pageStatements = (statements) => statements
+    .filter(({ sql }) => sql.includes('SELECT v.id') && sql.includes('LIMIT :lim OFFSET :off'))
+    .map(({ sql }) => sql);
+
+  test('the default order is the one idx_venues_total_score serves, and every order ends with the id', () => {
+    expect(resolveVenueListOrder().orderSql).toBe('v.total_score DESC, v.id ASC');
+    expect(resolveVenueListOrder('ranking').orderSql).toBe('v.total_score DESC, v.id ASC');
+    expect(resolveVenueListOrder('cited_by_count').orderSql).toBe('v.cited_by_count DESC, v.total_score DESC, v.id ASC');
+    expect(resolveVenueListOrder('newest').orderSql).toBe('v.coverage_end_year DESC, v.total_score DESC, v.id ASC');
+    expect(resolveVenueListOrder('newest').nullsLastField).toBe(null);
+    const oldest = resolveVenueListOrder('oldest');
+    expect(oldest.order).toBe('ASC');
+    expect(oldest.orderSql).toBe('v.coverage_start_year ASC, v.total_score DESC, v.id ASC');
+    expect(oldest.nullsLastField).toBe('v.coverage_start_year');
+    expect(resolveVenueListOrder('id').orderSql).toBe('v.id ASC');
+    expect(resolveVenueListOrder('bogus').by).toBe('score');
+    for (const key of ['score', 'cited_by_count', 'works_count', 'newest', 'oldest', 'name', 'impact_factor']) {
+      const { orderSql } = resolveVenueListOrder(key);
+      expect(orderSql).not.toContain('COALESCE');
+      expect(orderSql).not.toContain('v.name ASC, v.id');
+      expect(orderSql.endsWith('v.id ASC')).toBe(true);
+    }
+  });
+
+  test('GET /venues pages the index order and counts once under its own budget', async () => {
+    const { writes, statements } = fakeVenueList();
+    const result = await venuesService.getVenues({ limit: 20 });
+    const [page] = pageStatements(statements);
+    expect(page).toContain('ORDER BY v.total_score DESC, v.id ASC');
+    expect(page).toContain('max_statement_time=3.5');
+    const count = statements.find(({ sql }) => sql.includes('COUNT(*) AS total FROM venues v'));
+    expect(count.sql).toContain('max_statement_time=2 ');
+    expect('lim' in count.replacements).toBe(false);
+    expect(result.data.map((venue) => venue.id)).toEqual([3, 2]);
+    expect(result.pagination.total).toBe(465320);
+    expect(result.meta.pagination_total_exact).toBe(true);
+    expect(writes.some((key) => key.startsWith('venues:count:v1:'))).toBe(true);
+    expect(writes.some((key) => key.startsWith('venues:list:v12:'))).toBe(true);
+  });
+
+  test('a count over budget serves the corpus estimate, flagged', async () => {
+    fakeVenueList({ failCount: true });
+    stubMethod(homepageStats, 'getTotal', (key, fallback) => (key === 'total_venues' ? 467581 : fallback));
+    const result = await venuesService.getVenues({ limit: 20 });
+    expect(result.data.length).toBe(2);
+    expect(result.pagination.total).toBe(467581);
+    expect(result.meta.pagination_total_exact).toBe(false);
+  });
+
+  test('a page over budget is a flagged empty page that is never cached', async () => {
+    const { writes } = fakeVenueList({ failPage: true });
+    const result = await venuesService.getVenues({ limit: 20, sortBy: 'cited_by_count' });
+    expect(result.data).toEqual([]);
+    expect(result.meta.page_degraded).toBe(true);
+    expect(result.meta.pagination_total_exact).toBe(false);
+    expect(writes.filter((key) => key.startsWith('venues:list:'))).toEqual([]);
+    const search = await venuesService.searchVenues('anthropology', { limit: 20 });
+    expect(search.meta.page_degraded).toBe(true);
+    expect(writes.filter((key) => key.startsWith('venues:search:'))).toEqual([]);
+  });
+
+  test('an ascending nullable sort lists the keyed venues first and the rest after them', async () => {
+    const { statements } = fakeVenueList({ keyedRows: [], nonNullTotal: 464551, tailRows: [{ id: 7 }, { id: 8 }] });
+    const result = await venuesService.getVenues({ sortBy: 'oldest', limit: 25, offset: 465300 });
+    const pages = pageStatements(statements);
+    expect(pages[0]).toContain('v.coverage_start_year IS NOT NULL');
+    expect(pages[0]).toContain('ORDER BY v.coverage_start_year ASC, v.total_score DESC, v.id ASC');
+    expect(pages[1]).toContain('v.coverage_start_year IS NULL');
+    expect(pages[1]).toContain('ORDER BY v.total_score DESC, v.id ASC');
+    const tailStatement = statements.filter(({ sql }) => sql.includes('SELECT v.id')).pop();
+    expect(tailStatement.replacements.off).toBe(749);
+    expect(tailStatement.replacements.lim).toBe(25);
+    expect(result.data.map((venue) => venue.id)).toEqual([7, 8]);
+    expect(result.meta.sort).toEqual({ by: 'oldest', order: 'ASC' });
+  });
+});
+
 describe('Homepage stats snapshot', () => {
   const homepageStats = require('../src/services/homepageStats.service');
   const { HomepageStatsService, retryDelay, STATS_TABLES } = homepageStats;

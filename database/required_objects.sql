@@ -29,6 +29,29 @@
 -- =============================================================================
 
 -- -----------------------------------------------------------------------------
+-- PENDING (2026-12-23): indexes for the /venues browse sorts the frontend offers.
+-- RECOMMENDED. Without them, sort_by=cited_by_count, newest and oldest read the
+-- whole venues table (467,581 rows, 417 MB because summary is stored in the row)
+-- and sort it on every uncached request: 0.14 s on dev, 1.3-2.3 s on production
+-- when warm, and past the 3.5 s page budget there under crawl load (then the
+-- page is empty with meta.page_degraded). The API already writes each order as
+-- <key> <dir>, total_score DESC, id ASC, so each index serves its sort as a
+-- LIMIT-terminated walk, as idx_venues_total_score now serves the default
+-- order. oldest reads the dated venues first (coverage_start_year IS NOT NULL,
+-- served by the third index) and the 769 undated ones after them. Each index
+-- is about 10-15 MB.
+--
+-- Do not drop idx_venues_total_score: the default /venues order
+-- (total_score DESC, id ASC) is served by it.
+--
+-- Stop the pipeline and check INNODB_TRX is empty first (see the header).
+ALTER TABLE venues WAIT 10
+  ADD INDEX IF NOT EXISTS idx_venues_cited_by (cited_by_count DESC, total_score DESC),
+  ADD INDEX IF NOT EXISTS idx_venues_coverage_end (coverage_end_year DESC, total_score DESC),
+  ADD INDEX IF NOT EXISTS idx_venues_coverage_start (coverage_start_year, total_score DESC),
+  ALGORITHM=INPLACE, LOCK=NONE;
+
+-- -----------------------------------------------------------------------------
 -- PENDING (2026-07-22, P3): optional denormalization for expensive metric fields.
 -- OPTIONAL — the API serves 0 for these without them. Apply only if wanted.
 -- -----------------------------------------------------------------------------
@@ -53,10 +76,12 @@
 -- Audit result of 2026-10-14, for the next reader: no endpoint needed a new index.
 -- Every slow path found in the 2026-10-14 review (venue detail 4.9 s, works and
 -- publications filter+sort 503s, collaboration rankings, signature search,
--- subject works) was a query-shape defect fixed API-side. A (total_score DESC,
--- name) index on venues would make the default /venues sort index-ordered, but
--- the narrow id-selection already answers in ~0.2 s uncached on a cached
--- listing, so it is not requested.
+-- subject works) was a query-shape defect fixed API-side. It also judged a
+-- (total_score DESC, name) index for the default /venues order not worth
+-- requesting. That was wrong once production came under crawl load: on
+-- 2026-12-23 the uncached root /venues answered 503. The API now breaks score
+-- ties by id, so the existing idx_venues_total_score serves that order, and only
+-- the indexes requested above remain.
 
 -- Previously applied (recorded in backups/data.schema.<date>.sql):
 --   * Covering indexes, applied 2026-12-18: work_references.idx_ref_cited_cover

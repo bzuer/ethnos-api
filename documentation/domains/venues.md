@@ -49,7 +49,9 @@ Paginated list of venues. Default sort is `score DESC` (global ranking, most imp
 | `h_index_min` | integer | — | ≥0 | inclusive lower bound on `h_index` |
 | `score_min` | number | — | any | inclusive lower bound on the ranking score (`venues.total_score`) |
 
-Rows with NULL coverage years are always pushed to the tail regardless of sort direction. When the primary sort is not `score`/`ranking`, `COALESCE(v.total_score,0) DESC` is appended as a tiebreaker; every sort then ends with `v.name ASC, v.id ASC`, so the order is total and adjacent pages never repeat or skip a venue (~50k venues share their score and name with another, e.g. six `Encyclopedia of World Cultures` volumes at score 10). `sortBy=id` sorts by the id alone. `meta.sort` reports the effective `{by,order}`; `meta.filters` appears only when a filter is applied.
+Rows with NULL coverage years are always pushed to the tail regardless of sort direction. Every order ends with `total_score DESC, id ASC`: the default `score` (and `ranking`) sort is `total_score DESC, id ASC`, any other key is followed by `total_score DESC, id ASC`, and `sortBy=id` sorts by the id alone. The order is therefore total and adjacent pages never repeat or skip a venue, although large groups share a score (46,175 venues at 5.000 and 25,751 at 8.000 on 2026-12-23). Since 2026-12-23, venues with the same score are listed by id; before, they were listed by name, which forced a scan of the whole table on every request (see *Performance*). `meta.sort` reports the effective `{by,order}`; `meta.filters` appears only when a filter is applied.
+
+`meta.pagination_total_exact` is always present. It is `false` when the count exceeded its 2 s budget: `pagination.total` is then the number of venues in the corpus (467,581 on 2026-12-23), not the number that match. A page that exceeds its 3.5 s budget is served empty with `meta.page_degraded: true` and a `meta.note`, and is not cached. Retry it, or use the default sort or a `type` filter, which are served from an index.
 
 ### Example requests
 
@@ -202,7 +204,7 @@ Only four `venues` columns are withheld: the generated `name_dedup_key` (interna
 
 ### Notes / caveats
 
-- `pagination.total` on the unfiltered list is the number of venues with works (414,453 on 2026-12-18, equal to `/venues/statistics.with_works`); it is an exact `COUNT(*)` of `venues` under the statement budget.
+- `pagination.total` on the unfiltered list is the number of venues with works (465,320 on 2026-12-23, equal to `/venues/statistics.with_works`). It is an exact `COUNT(*)` of `venues` under a 2 s budget, cached for an hour and shared by every page and sort with the same filters (see `meta.pagination_total_exact` above).
 - The browse anchor reads the operator-maintained `works_count`. Since the operator fix of 2026-12-18 no venue without publications keeps a stale count (2,228 did before), so every listed venue opens on a non-empty `/venues/{id}/works`.
 - `metrics.impact_factor` is the operator's local 10-year ratio (`fn_calculate_10yr_impact_factor`: citations received last year by the venue's works of the previous ten years, divided by the number of those works). Since 2026-12-18 it is `null` unless the venue is a `JOURNAL`, `CONFERENCE`, `REPOSITORY` or `BOOK_SERIES` with at least 50 citable works in that window: 7,445 venues carry one (max 39.597) and no `SOURCE_BOOK` does. Render `null` as "not available", not as 0.
 - `coverage_end_year` comes from the publication years, so a mis-dated publication distorts it (one venue reported 2098 until 2026-12-18; the maximum is 2026 now) — do not trust it as a hard "still active" signal.
@@ -290,12 +292,14 @@ Data rows are **identical** to the `/venues` list item shape (see the field tabl
 | `meta.query` | string | echo of `q` |
 | `meta.includes` | object | which blocks were embedded |
 | `meta.pagination_extras.offset` | integer | echoed offset |
+| `meta.pagination_total_exact` | boolean | `false` when `pagination.total` is an estimate (see `GET /venues`) |
+| `meta.page_degraded` / `meta.note` | boolean / string | present only when the page exceeded its budget and was served empty |
 
 There is **no** `meta.sort` here (fixed ordering).
 
 ### Notes / caveats
 
-- This is an implementation alias of `/venues?search=` with the same LIKE surface, the same activity anchor (`works_count > 0`) and `COALESCE(total_score,0) DESC, name ASC, id ASC` ordering, differing only in that `q` is required and the search `meta` is restored.
+- This is an implementation alias of `/venues?search=` with the same LIKE surface, the same activity anchor (`works_count > 0`) and `total_score DESC, id ASC` ordering, differing only in that `q` is required and the search `meta` is restored (it forwards `pagination_total_exact`, `page_degraded` and `note`).
 - 400 example (missing `q`): `{"status":"error","message":"Validation failed","code":"VALIDATION_ERROR","errors":[{"path":"q",...}]}`.
 
 ---
@@ -700,6 +704,15 @@ GET /venues/1012121/works?year=2024
 ---
 
 ## Performance and database access
+
+**Browse order and indexes (2026-12-23).** Production answered the uncached root `/venues` with 503 `REQUEST_TIMEOUT`. Every listing scanned the whole `venues` table twice, once for the page and once for the count: 467,581 rows and 417 MB, because `summary` is stored in the row. The default order (`total_score DESC, name ASC, id ASC`) and the `works_count > 0` anchor had no index. The scan took 0.23 s on the dev server and about 1 s on production when warm. Production was serving crawlers at about 43 requests a second with a load average of about 7 on 4 cores, so a cold scan exceeded the budget. Ties are now broken by id, so `idx_venues_total_score (total_score DESC)`, which carries the id, serves the default order and stops at the page. The count is cached for an hour and has its own 2 s budget.
+
+| request (dev server, SQL time) | before | after |
+|---|---|---|
+| default page 1 | 0.23 s | 0.0002 s |
+| default, offset 24,975 (frontend page 1000) | 0.78 s | 0.027 s |
+| `type=JOURNAL`, default order | — | 0.0003 s |
+| `sort_by=cited_by_count`, `newest`, `oldest` | 0.14 s | 0.14 s (table scan until the operator adds the indexes requested in `database/required_objects.sql`) |
 
 Measured on the development server (MariaDB master) on 2026-10-14, uncached first request through the full HTTP stack, before → after the 2026-10-14 query rework. No new index was needed; every access path below was already indexed.
 

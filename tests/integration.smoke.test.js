@@ -519,7 +519,7 @@ describe('Integration smoke (real DB)', () => {
       assert.equal(matched.pagination.total, all.pagination.total, 'every venue of the publisher matches its publisher name');
     });
 
-    test('GET /venues pages are disjoint across score/name ties', async () => {
+    test('GET /venues pages are disjoint across score ties', async () => {
       const first = assertSuccess(await fetchJson('/venues?limit=50&page=200'), 'venues page 200');
       const second = assertSuccess(await fetchJson('/venues?limit=50&page=201'), 'venues page 201');
       const seen = new Set(first.data.map((v) => v.id));
@@ -953,6 +953,34 @@ describe('Integration smoke (real DB)', () => {
       const byQ = assertSuccess(await fetchJson('/venues?q=anthropology&type=journal&limit=1'), 'venues q=');
       assert.equal(byQ.pagination.total, bySearch.pagination.total);
       assert.ok(byQ.pagination.total < 416000, 'q filters the listing');
+    });
+  });
+
+  describe('Venue browse order (2026-12-23)', () => {
+    const venueScore = (venue) => Number(venue.ranking?.score ?? 0);
+
+    test('GET /venues orders by score with ties broken by id, at the top and deep in a tie', async () => {
+      for (const path of ['/venues?limit=25', '/venues?limit=25&page=1000']) {
+        const body = assertSuccess(await fetchJson(path), `GET ${path}`);
+        assert.deepEqual(body.meta.sort, { by: 'score', order: 'DESC' });
+        assert.equal(typeof body.meta.pagination_total_exact, 'boolean');
+        assert.equal(body.data.length, 25, `${path} fills the page`);
+        for (let i = 1; i < body.data.length; i += 1) {
+          const [prev, cur] = [body.data[i - 1], body.data[i]];
+          assert.ok(venueScore(prev) >= venueScore(cur), `${path}: score DESC at ${i}`);
+          if (venueScore(prev) === venueScore(cur)) assert.ok(prev.id < cur.id, `${path}: equal scores by id ASC at ${i}`);
+        }
+      }
+    });
+
+    test('GET /venues?sort_by=oldest keeps venues without a start year after every dated one', async () => {
+      const first = assertSuccess(await fetchJson('/venues?sort_by=oldest&limit=1'), 'oldest first page');
+      const total = first.pagination.total;
+      if (!first.meta.pagination_total_exact || total < 30) return;
+      const last = assertSuccess(await fetchJson(`/venues?sort_by=oldest&limit=1&offset=${total - 1}`), 'oldest last page');
+      assert.equal(last.data.length, 1, 'the last offset holds a venue');
+      assert.equal(last.data[0].coverage_start_year, null, 'the last venue has no start year');
+      assert.notEqual(first.data[0].coverage_start_year, null, 'the first venue has a start year');
     });
   });
 
