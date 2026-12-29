@@ -8,7 +8,12 @@ const signaturesController = require('../controllers/signatures.controller');
  * /signatures/statistics:
  *   get:
  *     summary: Get signature statistics
- *     description: Aggregate statistics over the whole signatures table (length buckets measured in characters, and person linkage). No query parameters. Cached for 48h.
+ *     description: >-
+ *       Aggregate statistics over the whole signatures table (length buckets measured in characters,
+ *       and person linkage). linked_signatures counts the signatures carried by at least one person
+ *       with a public profile; unlinked_signatures (total minus linked) are those whose
+ *       /signatures/{id} reports persons_count 0, because every person carrying them lacks a public
+ *       profile. About 1 s uncached. No query parameters. Cached for 48h.
  *     tags: [Signatures]
  *     responses:
  *       200:
@@ -46,8 +51,9 @@ router.get(
  *       (alphabetical, then id), each with persons_count (computed for the returned rows) and
  *       _links.self. page or offset is honoured. The count runs under a 2 s budget; when it is
  *       exceeded meta.pagination_total_exact is false and pagination.total is only a lower bound.
- *       Terms that match few signatures scan the whole index (about 3 s measured); a page that exceeds
- *       its statement budget returns 503 REQUEST_TIMEOUT. Cached for 30 minutes.
+ *       Any term scans the signature index (about 0.5 s measured); a page that exceeds its statement
+ *       budget returns 503 REQUEST_TIMEOUT. persons_count leaves out persons without a public profile.
+ *       Cached for 30 minutes.
  *     tags: [Signatures]
  *     parameters:
  *       - in: query
@@ -156,7 +162,9 @@ router.get(
  * /signatures/{id}:
  *   get:
  *     summary: Get signature by ID
- *     description: Retrieve a single signature with its person linkage count and a self link. Cached for 1h.
+ *     description: >-
+ *       Retrieve a single signature with its person linkage count and a self link. persons_count
+ *       leaves out persons without a public profile. Cached for 1h.
  *     tags: [Signatures]
  *     parameters:
  *       - in: path
@@ -205,7 +213,12 @@ router.get(
  * /signatures/{id}/persons:
  *   get:
  *     summary: Get persons associated with a signature
- *     description: Paginated list of persons that share this signature (persons.signature_id), ordered by preferred_name then id. Returns the shared person list-item shape with nested identifiers and metrics; page or offset is honoured. Returns 404 when the signature id does not exist. pagination.total is exact. Cached for 30 minutes.
+ *     description: >-
+ *       Paginated list of persons that share this signature (persons.signature_id), ordered by
+ *       preferred_name then id. Returns the person list-item shape of GET /persons (name_signature,
+ *       identifiers orcid/lattes_id/scopus_id, metrics); page or offset is honoured. Persons without a
+ *       public profile are never listed or counted. Returns 404 when the signature id does not exist.
+ *       pagination.total is exact. Cached for 30 minutes.
  *     tags: [Signatures]
  *     parameters:
  *       - in: path

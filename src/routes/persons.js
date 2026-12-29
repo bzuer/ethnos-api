@@ -63,10 +63,14 @@ const validatePersonsQuery = [
  *       the Manticore name search (honours `verified`, ignores `signature`); otherwise
  *       `signature` runs a MariaDB prefix lookup combined with `verified`; otherwise the
  *       plain list, newest first (`id DESC`). There is no `sort_by`/`sort_order` and no
- *       affiliation or country filter. The plain list selects ids under the statement
- *       budget: a count over budget sets `meta.pagination_total_exact=false`, and a page
- *       over budget returns empty `data` with `meta.page_degraded=true` and a `meta.note`.
- *       The search path pages up to the first 100,000 matches (400 beyond). A name search
+ *       affiliation or country filter. Every path returns the same item shape, with
+ *       `name_signature` and the `orcid`, `lattes_id` and `scopus_id` identifiers. The list
+ *       and `signature` paths select ids under the statement budget and count under a 2 s
+ *       budget: a count over budget sets `meta.pagination_total_exact=false` (`total` is
+ *       then a lower bound and the page is not cached), and a page over budget returns
+ *       empty `data` with `meta.page_degraded=true` and a `meta.note`. Persons without a
+ *       public profile are never listed. The search path pages up to the first 100,000
+ *       matches (400 beyond). A name search
  *       that matches nothing is revised (a misspelled name part corrected, preferring the
  *       better-known match; failing that, the part that conflicts with the rest dropped) and
  *       described in `meta.query_revision`; `autocorrect=false` keeps the literal query and
@@ -136,9 +140,9 @@ const validatePersonsQuery = [
  *                         `engine` (`MariaDB` for list/signature paths, `Manticore`
  *                         for search), `query_type` (`list|signature_lookup|search`),
  *                         `elapsed_ms` (absent on the Manticore search path),
- *                         `pagination_total_exact` (plain list only; false when the
- *                         count exceeded its 2 s budget and `total` is a lower bound),
- *                         `page_degraded` and `note` (plain list page over budget),
+ *                         `pagination_total_exact` (every path; false when the count
+ *                         exceeded its budget and `total` is a lower bound),
+ *                         `page_degraded` and `note` (list or signature page over budget),
  *                         `query_revision` (search path, see QueryRevision),
  *                         `query_revision_degraded` (search path, see QueryRevisionDegraded),
  *                         `pagination_extras.offset`.
@@ -162,9 +166,15 @@ router.get('/', validatePersonsQuery, personsController.getPersons);
  *       affiliation, authorship profile, top 10 subjects, top 10 collaborators and up to
  *       10 recent works. `recent_works` has one row per work with the highest-ranked
  *       `role`, every role in `roles[]` and the position within that role, ordered by
- *       publication year (newest first, NULL years last). A person without a public
- *       profile (`persons.profile_hidden`) is answered 404, as an unknown id, here and
- *       on every `/persons/{id}/*` route, and never appears in `top_collaborators`.
+ *       publication year (newest first, NULL years last). `primary_affiliation` is the
+ *       organization attached to most of the person's works (ties by organization id);
+ *       `top_collaborators` ranks co-contributors by shared works, ties by person id, as
+ *       `/persons/{id}/collaborators` does. When the query of `primary_affiliation`,
+ *       `subject_expertise` or `top_collaborators` fails, that block is served empty
+ *       (`null` or `[]`), named in `meta.degraded_blocks`, and the profile is not cached.
+ *       A person without a public profile (`persons.profile_hidden`) is answered 404, as
+ *       an unknown id, here and on every `/persons/{id}/*` route, and never appears in
+ *       `top_collaborators`.
  *     tags: [Persons]
  *     parameters:
  *       - in: path
@@ -187,6 +197,15 @@ router.get('/', validatePersonsQuery, personsController.getPersons);
  *                   properties:
  *                     data:
  *                       $ref: '#/components/schemas/PersonDetail'
+ *                     meta:
+ *                       type: object
+ *                       properties:
+ *                         degraded_blocks:
+ *                           type: array
+ *                           items:
+ *                             type: string
+ *                             enum: [primary_affiliation, subject_expertise, top_collaborators]
+ *                           description: Present only when a block failed and was served empty; the response is not cached.
  *       400:
  *         $ref: '#/components/responses/BadRequest'
  *       404:
@@ -304,7 +323,7 @@ const validateSignaturesQuery = [
  *           minimum: 1000
  *         description: >-
  *           Keep works with a publication dated in or before this year, and show one that
- *           matches; publications without a year count as year 0 and match.
+ *           matches; publications without a year never match.
  *       - in: query
  *         name: cited_by_min
  *         schema:

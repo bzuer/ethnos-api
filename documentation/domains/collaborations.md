@@ -13,7 +13,7 @@ Shared conventions:
 
 ## `GET /collaborations/top`
 
-Most productive research partnerships. The ranking statement considers the **2,000 persons with the most works** (`persons.total_works >= 30`, ordered by `total_works`), pairs whose shared works list **both persons with role `AUTHOR`**, and keeps pairs with at least `min_collaborations` shared works. Rows are ordered `shared_works DESC`, `avg_shared_citations DESC`, then the two person ids; `ranking = offset + index + 1`. `pagination.total` is exact (a window count in the same statement); a page past the end returns `[]` with the same exact total. About 1.1 s uncached (measured 2026-10-14); cached 30 min (`top_collaborations:v4`).
+Most productive research partnerships. The ranking statement considers the **2,000 persons with the most works** (`persons.total_works >= 30`, ordered by `total_works`, ties at the boundary by the higher person id; persons without a public profile are left out), pairs whose shared works list **both persons with role `AUTHOR`**, and keeps pairs with at least `min_collaborations` shared works. Rows are ordered `shared_works DESC`, `avg_shared_citations DESC`, then the two person ids; `ranking = offset + index + 1`. `pagination.total` is exact (a window count in the same statement); a page past the end returns `[]` with the same exact total. About 1.1 s uncached (measured 2026-10-14); cached 30 min (`top_collaborations:v6`).
 
 If the statement exceeds its budget the response is still 200 but the page is empty with `meta.degraded: true` and `meta.pagination_total_exact: false` — treat it as "try again", not "no results". Degraded pages are not cached.
 
@@ -95,7 +95,7 @@ GET /collaborations/top?limit=2&offset=3
 
 ## `GET /persons/{id}/collaborators`
 
-Co-authors of one person, in **any contributor role**, ranked by shared works with the person id as tiebreak. `pagination.total` is the exact number of co-authors meeting `min_collaborations`, also on a page past the end. Single-person scope: 5–20 ms (measured 2026-10-14). Cached 5 min (`collaborators:v3`).
+Co-authors of one person, in **any contributor role**, ranked by shared works with the person id as tiebreak. `pagination.total` is the exact number of co-authors meeting `min_collaborations`, also on a page past the end. Single-person scope: 5–20 ms (measured 2026-10-14). Cached 5 min (`collaborators:v4`).
 
 **404 only when the person does not exist or has no public profile.** A person who exists but has no co-author meeting `min_collaborations` (including one with no co-authors at all) returns **200** with `collaborators: []` and `total: 0`. Co-authors without a public profile are never listed ([conventions](../00-conventions.md#persons-without-a-public-profile)), here, in the network or in the pair rankings.
 
@@ -167,7 +167,9 @@ A query that exceeds its time budget returns 503 `REQUEST_TIMEOUT`; other unexpe
 
 ## `GET /persons/{id}/network`
 
-Co-authorship **ego-network**: a BFS outward from the central person, returning graph `nodes` and `edges`. Hard caps: **120 nodes**, **20 collaborators per expanded node**, and an edge needs `weight` (shared works) ≥ 2. No pagination. 5–200 ms (measured 2026-10-14).
+Co-authorship **ego-network**: a BFS outward from the central person, returning graph `nodes` and `edges`. Hard caps: **120 nodes**, **20 new links per expanded node** (its strongest: `weight DESC`, then person id), and an edge needs `weight` (shared works) ≥ 2. No pagination. Each level is one statement that ranks the links of every person of the level in SQL and returns at most 140 per person (20 plus one per node that can already be linked), so the result equals an uncapped expansion. 5–200 ms for most persons; 1.4 s at `depth=3` for one of the most connected (247111; it took 5.6 s and answered 503 before 2026-12-29). Cached 10 min (`network:v4`).
+
+**One budget for the whole network.** All levels share 3.5 s of statement time. When it runs out, expansion stops and the network built so far is returned (200) with `meta.network_truncated: true` and `meta.depth_reached` (the last level fully expanded; `0` means only the central node). A truncated network is not cached.
 
 **404 only when the person does not exist or has no public profile.** A person without qualifying co-authors returns 200 with just the central node and `edges: []`. A person without a public profile is never a node.
 
@@ -228,5 +230,7 @@ At the default `depth=2` the same person fills the node cap: 120 nodes (1 centra
 | `data.network_stats.direct_collaborators` | integer | Level-1 nodes (≤ 20). |
 | `data.network_stats.network_density` | number | `edges / (n·(n−1)/2)`, 3 decimals. |
 | `meta.complexity` | object | Duplicate of `network_stats`. |
+| `meta.network_truncated` | boolean | Present (`true`) only when the statement budget stopped the expansion. |
+| `meta.depth_reached` | integer | Present with `network_truncated`: the last level fully expanded (0..`depth`). |
 
-The graph is a **sample**: the caps cut highly connected persons short, so do not present `total_nodes`/`total_edges` as the person's collaborator count (use `/persons/{id}/collaborators`). Unlike the other views, edge weights count works regardless of contributor role. Errors other than 400/404 return 500 `INTERNAL_ERROR`.
+The graph is a **sample**: the caps cut highly connected persons short, so do not present `total_nodes`/`total_edges` as the person's collaborator count (use `/persons/{id}/collaborators`). Unlike the other views, edge weights count works regardless of contributor role. A statement timeout outside the levels (the visibility check, the names) is a 503 `REQUEST_TIMEOUT`; other errors are a 500 `INTERNAL_ERROR`.

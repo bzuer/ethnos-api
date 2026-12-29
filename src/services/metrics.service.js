@@ -13,6 +13,10 @@ const {
 const { formatTopCollaboration } = require('../dto/collaborations.dto');
 const collaborationsService = require('./collaborations.service');
 
+const INSTITUTIONS_PAGE_BUDGET_MS = 3500;
+const INSTITUTIONS_COUNT_BUDGET_MS = 2000;
+const STATEMENT_FLOOR_MS = 250;
+
 class MetricsService {
   async getAnnualStats(filters = {}) {
     const pagination = normalizePagination(filters);
@@ -162,7 +166,7 @@ class MetricsService {
   async getTopVenues(filters = {}) {
     const pagination = normalizePagination(filters);
     const { page, limit, offset } = pagination;
-    const cacheKey = `metrics:venues:v4:${JSON.stringify({ page, limit, offset })}`;
+    const cacheKey = `metrics:venues:v5:${JSON.stringify({ page, limit, offset })}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -178,15 +182,15 @@ class MetricsService {
             v.name AS venue_name,
             v.abbreviated_name AS venue_abbreviated_name,
             v.type AS venue_type,
-            COALESCE(v.works_count, 0) AS total_works,
+            v.works_count AS total_works,
             0 AS unique_authors,
             v.coverage_start_year AS first_publication_year,
             v.coverage_end_year AS latest_publication_year,
             NULL AS open_access_percentage,
             NULL AS open_access_works
           FROM venues v
-          WHERE COALESCE(v.works_count, 0) > 0
-          ORDER BY v.works_count DESC, v.total_score DESC
+          WHERE v.works_count > 0
+          ORDER BY v.works_count DESC, v.total_score DESC, v.id ASC
           LIMIT :limit OFFSET :offset
         `, {
           replacements: { limit: parseInt(limit), offset: parseInt(offset) },
@@ -194,8 +198,8 @@ class MetricsService {
         }),
         sequelize.query(`
           SELECT COUNT(*) AS total
-          FROM venues
-          WHERE COALESCE(works_count, 0) > 0
+          FROM venues v
+          WHERE v.works_count > 0
         `, { type: sequelize.QueryTypes.SELECT })
       ]);
       const total = countRows?.[0]?.total ? parseInt(countRows[0].total, 10) : 0;
@@ -229,7 +233,7 @@ class MetricsService {
     const pagination = normalizePagination(filters);
     const { page, limit, offset } = pagination;
     const { country_code } = filters;
-    const cacheKey = `metrics:institutions:v4:${JSON.stringify({ page, limit, offset, country_code })}`;
+    const cacheKey = `metrics:institutions:v5:${JSON.stringify({ page, limit, offset, country_code })}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -238,53 +242,80 @@ class MetricsService {
         return cached;
       }
 
-      const replacements = { limit: parseInt(limit), offset: parseInt(offset) };
-      const countryFilter = country_code ? 'AND o.country_code = :country_code' : '';
-      if (country_code) replacements.country_code = country_code;
+      const startedAt = Date.now();
+      const remainingMs = () => Math.max(STATEMENT_FLOOR_MS, INSTITUTIONS_PAGE_BUDGET_MS - (Date.now() - startedAt));
+      const conditions = ['o.publication_count > 0'];
+      const filterReplacements = {};
+      if (country_code) {
+        conditions.push('o.country_code = :country_code');
+        filterReplacements.country_code = country_code;
+      }
+      const whereClause = `WHERE ${conditions.join(' AND ')}`;
+      const degradedBlocks = [];
 
-      const topOrgsRows = await sequelize.query(`
-        SELECT
-          o.id AS organization_id,
-          o.name AS organization_name,
-          o.country_code,
-          o.publication_count AS total_works,
-          o.researcher_count AS unique_researchers,
-          o.total_citations,
-          o.open_access_works_count,
-          o.h_index
-        FROM organizations o
-        WHERE o.publication_count > 0
-          ${countryFilter}
-        ORDER BY o.publication_count DESC, o.id ASC
-        LIMIT :limit OFFSET :offset
-      `, {
-        replacements,
-        type: sequelize.QueryTypes.SELECT
-      });
-
-      const orgIds = topOrgsRows.map(r => r.organization_id);
-      const timespanMap = Object.create(null);
-      if (orgIds.length > 0) {
-        const timespans = await sequelize.query(`
+      const loadPage = async () => {
+        const rows = await sequelize.query(withTimeout(`
           SELECT
-            a.affiliation_id AS organization_id,
-            MIN(pub.year) AS first_publication_year,
-            MAX(pub.year) AS latest_publication_year
-          FROM authorships a
-          JOIN publications pub ON pub.work_id = a.work_id
-          WHERE a.affiliation_id IN (:orgIds) AND pub.year IS NOT NULL
-          GROUP BY a.affiliation_id
-        `, {
-          replacements: { orgIds },
+            o.id AS organization_id,
+            o.name AS organization_name,
+            o.country_code,
+            o.publication_count AS total_works,
+            o.researcher_count AS unique_researchers,
+            o.total_citations,
+            o.open_access_works_count,
+            o.h_index
+          FROM organizations o
+          ${whereClause}
+          ORDER BY o.publication_count DESC, o.id DESC
+          LIMIT :limit OFFSET :offset
+        `, remainingMs()), {
+          replacements: { ...filterReplacements, limit, offset },
           type: sequelize.QueryTypes.SELECT
         });
-        for (const row of timespans) {
-          timespanMap[row.organization_id] = row;
-        }
-      }
 
-      const institutions = topOrgsRows.map(row => {
-        const timespan = timespanMap[row.organization_id] || {};
+        const timespans = new Map();
+        const orgIds = rows.map((row) => row.organization_id);
+        if (orgIds.length > 0) {
+          try {
+            const spans = await sequelize.query(withTimeout(`
+              SELECT
+                a.affiliation_id AS organization_id,
+                MIN(pub.year) AS first_publication_year,
+                MAX(pub.year) AS latest_publication_year
+              FROM authorships a
+              JOIN publications pub ON pub.work_id = a.work_id
+              WHERE a.affiliation_id IN (:orgIds) AND pub.year IS NOT NULL
+              GROUP BY a.affiliation_id
+            `, remainingMs()), {
+              replacements: { orgIds },
+              type: sequelize.QueryTypes.SELECT
+            });
+            for (const span of spans) timespans.set(span.organization_id, span);
+          } catch (spanError) {
+            if (!isStatementTimeout(spanError)) throw spanError;
+            logger.warn('Institution productivity timespans exceeded the page budget', { budget_ms: INSTITUTIONS_PAGE_BUDGET_MS });
+            degradedBlocks.push('timespan');
+          }
+        }
+        return rows.map((row) => ({ ...row, ...timespans.get(row.organization_id) }));
+      };
+
+      const countSql = `SELECT COUNT(*) AS total FROM organizations o ${whereClause}`;
+      const [rows, counted] = await Promise.all([
+        loadPage(),
+        sequelize.query(withTimeout(countSql, INSTITUTIONS_COUNT_BUDGET_MS), {
+          replacements: filterReplacements,
+          type: sequelize.QueryTypes.SELECT
+        })
+          .then(([row]) => parseInt(row?.total, 10) || 0)
+          .catch((countError) => {
+            if (!isStatementTimeout(countError)) throw countError;
+            logger.warn('Institution productivity count exceeded its budget; serving a lower bound', { budget_ms: INSTITUTIONS_COUNT_BUDGET_MS });
+            return null;
+          })
+      ]);
+
+      const institutions = rows.map((row) => {
         const totalWorks = parseInt(row.total_works, 10) || 0;
         const totalCitations = parseInt(row.total_citations, 10) || 0;
         return {
@@ -297,26 +328,13 @@ class MetricsService {
           unique_researchers: parseInt(row.unique_researchers, 10) || 0,
           open_access_works_count: parseInt(row.open_access_works_count, 10) || 0,
           h_index: row.h_index === null || row.h_index === undefined ? null : parseInt(row.h_index, 10),
-          first_publication_year: timespan.first_publication_year || null,
-          latest_publication_year: timespan.latest_publication_year || null
+          first_publication_year: row.first_publication_year || null,
+          latest_publication_year: row.latest_publication_year || null
         };
       });
 
-      let total = institutions.length + parseInt(offset);
-      try {
-        const [countRow] = await sequelize.query(withTimeout(`
-          SELECT COUNT(*) AS total
-          FROM organizations o
-          WHERE o.publication_count > 0
-            ${countryFilter}
-        `), {
-          replacements: country_code ? { country_code } : {},
-          type: sequelize.QueryTypes.SELECT
-        });
-        if (countRow && countRow.total !== undefined) total = parseInt(countRow.total, 10);
-      } catch (error) {
-        logger.warn('Institution productivity count fallback used', { error: error.message });
-      }
+      const totalExact = counted !== null;
+      const total = totalExact ? counted : offset + institutions.length + (institutions.length === limit ? 1 : 0);
       const formattedInstitutions = institutions.map((inst, index) => formatInstitutionProductivity(inst, offset + index + 1));
 
       const result = {
@@ -330,11 +348,17 @@ class MetricsService {
             ? Math.round(formattedInstitutions.reduce((sum, i) => sum + i.metrics.avg_citations, 0) / formattedInstitutions.length * 100) / 100
             : 0,
           total_citations: formattedInstitutions.reduce((sum, i) => sum + i.metrics.total_citations, 0)
+        },
+        meta: {
+          pagination_total_exact: totalExact,
+          ...(degradedBlocks.length ? { degraded_blocks: degradedBlocks } : {})
         }
       };
 
-      await cacheService.set(cacheKey, result, 86400);
-      logger.info(`Institution productivity cached: ${institutions.length} institutions`);
+      if (totalExact && degradedBlocks.length === 0) {
+        await cacheService.set(cacheKey, result, 86400);
+        logger.info(`Institution productivity cached: ${institutions.length} institutions`);
+      }
       return result;
     } catch (error) {
       logger.error('Error fetching institution productivity:', error);
@@ -451,7 +475,7 @@ class MetricsService {
     const pagination = normalizePagination(filters);
     const { page, limit, offset } = pagination;
     const minCollaborations = parseInt(filters.min_collaborations, 10) || 2;
-    const cacheKey = `metrics:collaborations:v7:${JSON.stringify({ page, limit, offset, minCollaborations })}`;
+    const cacheKey = `metrics:collaborations:v8:${JSON.stringify({ page, limit, offset, minCollaborations })}`;
 
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;

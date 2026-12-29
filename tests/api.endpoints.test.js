@@ -244,7 +244,7 @@ describe('Persons', () => {
   });
 
   test('GET /persons/:id returns person', async () => {
-    stubResolved(personsService, 'getPersonById', { id: 7, preferred_name: 'Jane Doe' });
+    stubResolved(personsService, 'getPersonById', { data: { id: 7, preferred_name: 'Jane Doe' } });
     const req = createMockReq({ method: 'GET', path: '/persons/7', params: { id: '7' } });
     const res = withResponseFormatter(req, createMockRes());
     await invokeRouter({ router: personsRouter, method: 'get', path: '/:id', req, res });
@@ -969,7 +969,7 @@ describe('Publication shown for a work', () => {
   test('the year bounds of a person choose the publication instead of discarding the work afterwards', async () => {
     const statements = captureSql(sequelize, 'query', () => [{ total: 0, 1: 1 }]);
     await personsService.getPersonWorks(3, { year_from: 1990, year_to: 2000 });
-    const bounded = primaryPublicationId('w.id', 'COALESCE(p2.year, 0) >= :yearFrom AND COALESCE(p2.year, 0) <= :yearTo');
+    const bounded = primaryPublicationId('w.id', 'p2.year >= :yearFrom AND p2.year <= :yearTo');
     const reads = statements.filter(({ sql }) => sql.includes('INNER JOIN publications pub'));
     expect(reads).toHaveLength(2);
     for (const { sql } of reads) {
@@ -2169,7 +2169,7 @@ describe('Search query revision', () => {
     fakeManticore();
     const healthy = await personsService.searchPersons('marcel mauss', { page: 1, limit: 10 });
     expect(healthy.meta.query_revision_degraded).toBeUndefined();
-    expect(writes).toEqual(['persons:search:v5:1:marcel mauss:10:0:all']);
+    expect(writes).toEqual(['persons:search:v6:1:marcel mauss:10:0:all']);
   });
 
   test('/publications full-text resolution is corrected too', async () => {

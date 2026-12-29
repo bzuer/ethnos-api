@@ -1,14 +1,13 @@
 const { sequelize } = require('../models');
 const cacheService = require('./cache.service');
+const personsService = require('./persons.service');
 const { logger } = require('../middleware/errorHandler');
 const { withTimeout, isStatementTimeout, latestPublicationJoin, likeContains } = require('../utils/db');
+const { createPagination } = require('../utils/pagination');
 const { hydrateAuthorNamesForWorks } = require('../utils/hydration');
 const { visiblePersonSql } = require('../utils/personVisibility');
 const { authorshipRoleOrderSql } = require('../dto/helpers');
 const { formatSignatureDetails, formatSignatureListItem, formatSignatureWork } = require('../dto/signatures.dto');
-
-const { formatPersonListItem } = require('../dto/person.dto');
-const { createPagination } = require('../utils/pagination');
 
 class SignaturesService {
   async getSignatureById(id) {
@@ -56,7 +55,7 @@ class SignaturesService {
 
   async getSignaturePersons(signatureId, options = {}) {
     const { limit = 20, offset = 0 } = options;
-    const cacheKey = `signature:${signatureId}:persons:v3:${JSON.stringify(options)}`;
+    const cacheKey = `signature:${signatureId}:persons:v4:${JSON.stringify(options)}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -65,28 +64,17 @@ class SignaturesService {
         return cached;
       }
 
-      const query = `
-        SELECT
-          p.id,
-          p.preferred_name,
-          p.given_names,
-          p.family_name,
-          p.orcid,
-          p.scopus_id,
-          p.lattes_id,
-          p.is_verified,
-          p.total_works AS works_count,
-          p.latest_publication_year
+      const idRows = await sequelize.query(withTimeout(`
+        SELECT p.id
         FROM persons p
         WHERE p.signature_id = ? AND ${visiblePersonSql('p')}
         ORDER BY p.preferred_name ASC, p.id ASC
         LIMIT ? OFFSET ?
-      `;
-
-      const persons = await sequelize.query(query, {
+      `), {
         replacements: [signatureId, parseInt(limit), parseInt(offset)],
         type: sequelize.QueryTypes.SELECT
       });
+      const persons = await personsService.hydratePersonListItems(idRows.map((row) => row.id));
 
       const countQuery = `
         SELECT COUNT(*) as total
@@ -113,7 +101,7 @@ class SignaturesService {
       }
 
       const result = {
-        persons: persons.map(formatPersonListItem),
+        persons,
         pagination: {
           total: countResult.total,
           limit: parseInt(limit),
@@ -143,33 +131,39 @@ class SignaturesService {
         return cached;
       }
 
-      const [signatureStats, linkStats] = await Promise.all([
-        sequelize.query(`
-          SELECT 
+      const [[signatureStats], [linkStats]] = await Promise.all([
+        sequelize.query(withTimeout(`
+          SELECT
             COUNT(*) as total_signatures,
             COUNT(CASE WHEN CHAR_LENGTH(signature) <= 10 THEN 1 END) as short_signatures,
             COUNT(CASE WHEN CHAR_LENGTH(signature) > 10 AND CHAR_LENGTH(signature) <= 20 THEN 1 END) as medium_signatures,
             COUNT(CASE WHEN CHAR_LENGTH(signature) > 20 THEN 1 END) as long_signatures,
             AVG(CHAR_LENGTH(signature)) as avg_signature_length
           FROM signatures
-        `, {
+        `), {
           type: sequelize.QueryTypes.SELECT
         }),
-        
-        sequelize.query(`
-          SELECT 
-            COUNT(DISTINCT signature_id) as linked_signatures
-          FROM persons p
-          WHERE p.signature_id IS NOT NULL AND ${visiblePersonSql('p')}
-        `, {
+
+        sequelize.query(withTimeout(`
+          SELECT
+            (SELECT COUNT(DISTINCT p.signature_id) FROM persons p)
+            - (
+              SELECT COUNT(DISTINCT hp.signature_id)
+              FROM persons hp
+              WHERE hp.profile_hidden = 1
+                AND hp.signature_id IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM persons vp WHERE vp.signature_id = hp.signature_id AND ${visiblePersonSql('vp')})
+            ) AS linked_signatures
+        `), {
           type: sequelize.QueryTypes.SELECT
         })
       ]);
 
+      const linkedSignatures = Number(linkStats.linked_signatures) || 0;
       const stats = {
-        ...signatureStats[0],
-        linked_signatures: linkStats[0].linked_signatures,
-        unlinked_signatures: signatureStats[0].total_signatures - linkStats[0].linked_signatures
+        ...signatureStats,
+        linked_signatures: linkedSignatures,
+        unlinked_signatures: Number(signatureStats.total_signatures) - linkedSignatures
       };
 
       await cacheService.set(cacheKey, stats, 172800);

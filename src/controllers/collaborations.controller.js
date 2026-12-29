@@ -89,13 +89,15 @@ class CollaborationsController {
         });
       }
 
-      logger.info(`Person ${personId} collaboration network retrieved: ${result.network_stats.total_nodes} nodes, ${result.network_stats.total_edges} edges in ${queryTime}ms`);
+      const network = result.data;
+      logger.info(`Person ${personId} collaboration network retrieved: ${network.network_stats.total_nodes} nodes, ${network.network_stats.total_edges} edges in ${queryTime}ms`);
 
-      return res.success(result, {
+      return res.success(network, {
         meta: {
           query_time_ms: queryTime,
           source: 'network_analysis',
-          complexity: result.network_stats
+          complexity: network.network_stats,
+          ...(result.meta || {})
         }
       });
     } catch (error) {

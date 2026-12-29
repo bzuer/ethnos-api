@@ -134,7 +134,7 @@ router.get('/annual', validateAnnualStats, metricsController.getAnnualStats);
  *   get:
  *     summary: Top venues by works count
  *     description: >-
- *       Venues ranked by venues.works_count DESC (tiebreak total_score DESC), restricted to
+ *       Venues ranked by venues.works_count DESC (tiebreak total_score DESC, then id ASC), restricted to
  *       works_count > 0. ranking is the global rank (offset + index + 1). metrics.unique_authors,
  *       metrics.open_access_works and metrics.open_access_percentage are placeholder zeros (not
  *       computed). timespan uses the venue coverage years. meta.summary carries total_venues_ranked,
@@ -180,13 +180,17 @@ router.get('/venues', validateLimit, metricsController.getTopVenues);
  *   get:
  *     summary: Institution productivity ranking
  *     description: >-
- *       Organizations ranked by organizations.publication_count DESC (tiebreak id ASC), restricted
- *       to publication_count > 0. ranking is the global rank (offset + index + 1). Stored metric
- *       columns are presented verbatim; productivity_score is always null.
- *       metrics.open_access_works_count is scope-mismatched and can exceed total_works, so do not
- *       derive an OA percentage from it. timespan first/latest publication year come from an
- *       authorships+publications join over the page's organizations and the latest year can be a
- *       future year present in the data.
+ *       Organizations ranked by organizations.publication_count DESC (tiebreak id DESC, the order of
+ *       the publication_count index), restricted to publication_count > 0. ranking is the global
+ *       rank (offset + index + 1). Stored metric columns are presented verbatim; productivity_score
+ *       is always null. metrics.open_access_works_count is scope-mismatched and can exceed
+ *       total_works, so do not derive an OA percentage from it. timespan first/latest publication
+ *       year come from an authorships+publications join over the page's organizations and the
+ *       latest year can be a future year present in the data. The page and its timespans share a
+ *       3.5 s statement budget: past it, every timespan year is null, meta.degraded_blocks is
+ *       ["timespan"] and the page is not cached. The count runs alongside under a 2 s budget; past
+ *       it meta.pagination_total_exact is false, pagination.total is a lower bound and the page is
+ *       not cached.
  *     tags: [Metrics]
  *     parameters:
  *       - $ref: '#/components/parameters/pageParam'
@@ -219,6 +223,16 @@ router.get('/venues', validateLimit, metricsController.getTopVenues);
  *                       $ref: '#/components/schemas/PaginationMeta'
  *                     meta:
  *                       type: object
+ *                       properties:
+ *                         pagination_total_exact:
+ *                           type: boolean
+ *                           description: False when the count exceeded its 2 s budget and pagination.total is a lower bound.
+ *                         degraded_blocks:
+ *                           type: array
+ *                           items:
+ *                             type: string
+ *                             enum: [timespan]
+ *                           description: Present only when the timespans exceeded the page budget; the page is not cached.
  *       400:
  *         $ref: '#/components/responses/BadRequest'
  *       429:
@@ -237,7 +251,8 @@ router.get('/institutions', validateInstitutionProductivity, metricsController.g
  *     summary: Person production analytics
  *     description: >-
  *       Researchers ranked by persons.total_works DESC, then persons.id DESC (base filter
- *       total_works > 0). ranking is the global rank (offset + index + 1). primary_affiliation and
+ *       total_works > 0; persons without a public profile are left out). ranking is the global
+ *       rank (offset + index + 1). primary_affiliation and
  *       productivity_score are always null. meta.filters echoes organization_id (as a string when
  *       provided).
  *     tags: [Metrics]
@@ -295,7 +310,8 @@ router.get('/persons', validatePersonProduction, metricsController.getPersonProd
  *     summary: Top collaboration pairs
  *     description: >-
  *       Top co-authorship pairs, computed by the same statement as /collaborations/top: pairs among
- *       the 2,000 persons with the most works (total_works >= 30), AUTHOR role on both sides, each shared
+ *       the 2,000 persons with the most works (total_works >= 30, ties by the highest person id; persons
+ *       without a public profile are left out), AUTHOR role on both sides, each shared
  *       work counted once. Ordered by shared_works DESC, avg_shared_citations DESC, then the person ids;
  *       ranking is the global rank (offset + index + 1). Rows use the CollaborationPair shape and the
  *       shared strength scale. pagination.total is exact and meta.pagination_total_exact is true; if the

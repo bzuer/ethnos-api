@@ -171,11 +171,14 @@ router.get('/persons/:id/collaborators', [...validatePersonId, ...validateCollab
  *     description: >-
  *       Co-authorship ego-network built by BFS outward from the person. `nodes` is a
  *       map keyed by stringified person-id; `edges` are undirected co-authorship links
- *       whose `weight` (shared works) is at least 2. The result is capped at 120 nodes
- *       with a per-node fan-out of 20 collaborators. Returns 404 when the person does
- *       not exist or has no public profile; a person without qualifying co-authors gets
- *       200 with only the central node and no edges. Persons without a public profile
- *       are never a node.
+ *       whose `weight` (shared works) is at least 2. Each person contributes its
+ *       strongest new links (weight DESC, then person id), at most 20, and the result is
+ *       capped at 120 nodes. All levels share one 3.5 s statement budget: when it runs
+ *       out, expansion stops, the network built so far is returned with
+ *       `meta.network_truncated = true` and `meta.depth_reached`, and it is not cached.
+ *       Returns 404 when the person does not exist or has no public profile; a person
+ *       without qualifying co-authors gets 200 with only the central node and no edges.
+ *       Persons without a public profile are never a node.
  *     parameters:
  *       - name: id
  *         in: path
@@ -207,8 +210,10 @@ router.get('/persons/:id/collaborators', [...validatePersonId, ...validateCollab
  *                     meta:
  *                       type: object
  *                       description: >-
- *                         Includes `source` (`network_analysis`), `query_time_ms`, and
- *                         `complexity` (a duplicate of `network_stats`).
+ *                         Includes `source` (`network_analysis`), `query_time_ms`,
+ *                         `complexity` (a duplicate of `network_stats`) and, only when the
+ *                         statement budget stopped the expansion, `network_truncated: true`
+ *                         with `depth_reached` (the last level fully expanded, 0..depth).
  *       400:
  *         $ref: '#/components/responses/BadRequest'
  *       404:
@@ -230,7 +235,8 @@ router.get('/persons/:id/network', [...validatePersonId, ...validateNetworkDepth
  *     tags: [Collaborations]
  *     description: >-
  *       Most productive research partnerships: pairs among the 2,000 persons with the most
- *       works (`total_works >= 30`) who share works as AUTHOR on both sides, each shared
+ *       works (`total_works >= 30`, ties by the highest person id; persons without a public
+ *       profile are left out) who share works as AUTHOR on both sides, each shared
  *       work counted once, keeping pairs with at least `min_collaborations` shared works.
  *       `data` is a flat array ordered by shared works DESC, average shared citations DESC,
  *       then the person ids; `ranking` is the global rank (offset + index + 1).

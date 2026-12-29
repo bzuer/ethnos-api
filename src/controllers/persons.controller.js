@@ -17,9 +17,9 @@ class PersonsController {
       }
 
       const { id } = req.params;
-      const person = await personsService.getPersonById(id);
-      
-      if (!person) {
+      const result = await personsService.getPersonById(id);
+
+      if (!result) {
         return res.fail(`Person with ID ${id} not found`, {
           statusCode: 404,
           code: ERROR_CODES.NOT_FOUND,
@@ -28,8 +28,8 @@ class PersonsController {
       }
 
       logger.info(`Person ${id} retrieved successfully`);
-      
-      return res.success(person);
+
+      return res.success(result.data, { meta: result.meta });
     } catch (error) {
       logger.error(`Error retrieving person ${req.params.id}:`, error);
       return res.error(error);

@@ -4,7 +4,7 @@ The metrics domain exposes five **read-only** aggregate views: a yearly publicat
 
 Per-entity detail pages live in other domains: venue rows point at [./venues.md](./venues.md), institution rows at [./institutions.md](./institutions.md), person rows at [./persons.md](./persons.md). The pair ranking is the same statement and shape as `/collaborations/top` in [./collaborations.md](./collaborations.md).
 
-All responses follow the shared envelope, pagination model (default page size 10, `limit` 1..100, an explicit `offset` is served as given and echoed in `meta.pagination_extras.offset`) and error codes documented in [../00-conventions.md](../00-conventions.md). A query that exceeds its statement budget returns **503** `REQUEST_TIMEOUT`, except the pair ranking, which degrades (see below). Responses are cached for 24 h when Redis is available (`metrics:annual:v6`, `metrics:venues:v4`, `metrics:institutions:v4`, `metrics:persons:v6`, `metrics:collaborations:v6`).
+All responses follow the shared envelope, pagination model (default page size 10, `limit` 1..100, an explicit `offset` is served as given and echoed in `meta.pagination_extras.offset`) and error codes documented in [../00-conventions.md](../00-conventions.md). A query that exceeds its statement budget returns **503** `REQUEST_TIMEOUT`, except the institution timespans and count and the pair ranking, which degrade (see below). Responses are cached for 24 h when Redis is available (`metrics:annual:v6`, `metrics:venues:v5`, `metrics:institutions:v5`, `metrics:persons:v7`, `metrics:collaborations:v8`); a degraded response is never cached.
 
 ## Shared traits of the four leaderboards
 
@@ -119,7 +119,7 @@ The summary table is refreshed operator-side; on 2026-10-14 it dated from 2026-0
 
 ## `GET /metrics/venues`
 
-Venues ranked by `venues.works_count DESC` (tiebreak `total_score DESC`), restricted to `works_count > 0` (359,810 venues measured 2026-10-14). Pagination only; no filters, no sort override. ~0.1–0.6 s.
+Venues ranked by `venues.works_count DESC` (tiebreak `total_score DESC`, then `id ASC`), restricted to `works_count > 0` (359,810 venues measured 2026-10-14). Pagination only; no filters, no sort override. ~0.1–0.6 s.
 
 ### Example response (`?limit=2`, measured 2026-10-14; second row trimmed)
 
@@ -175,7 +175,9 @@ Venues ranked by `venues.works_count DESC` (tiebreak `total_score DESC`), restri
 
 ## `GET /metrics/institutions`
 
-Organizations ranked by `organizations.publication_count DESC` (tiebreak `id ASC`), restricted to `publication_count > 0` (831,094 measured 2026-10-14). Stored metric columns are presented verbatim; the year range comes from an `authorships + publications` join over the page's organizations (`limit=100` takes ~3 s uncached).
+Organizations ranked by `organizations.publication_count DESC` (tiebreak `id DESC`, so the `publication_count` index serves the order without sorting), restricted to `publication_count > 0` (808,297 measured 2026-12-29). Stored metric columns are presented verbatim; the year range comes from an `authorships + publications` join over the page's organizations (`limit=100` on the first page: 2.0 s warm, nearly all of it this join; `limit=10`: 0.3 s).
+
+**Budgets.** The page and its year range share 3.5 s of statement time. Past it, every `timespan` year is `null` (`years_active` 0), `meta.degraded_blocks` is `["timespan"]` and the page is not cached. The count runs at the same time under its own 2 s budget; past it, `meta.pagination_total_exact` is `false`, `pagination.total` is a lower bound (`offset` + rows, + 1 on a full page) and the page is not cached. `meta.pagination_total_exact` is always present.
 
 ### Query parameters
 
@@ -243,13 +245,18 @@ Organizations ranked by `organizations.publication_count DESC` (tiebreak `id ASC
 | `timespan.years_active` | integer | `latest - first + 1`, else `0`. |
 | `productivity_score` | null | Always `null`. |
 
+| meta field | notes |
+|---|---|
+| `meta.pagination_total_exact` | `false` when the count exceeded its 2 s budget. |
+| `meta.degraded_blocks` | `["timespan"]` only when the year range exceeded the page budget. |
+
 `meta.summary.avg_citations_per_work` is the mean of the page rows' `avg_citations`; `total_citations` sums the page rows.
 
 ---
 
 ## `GET /metrics/persons`
 
-Researchers ranked by `persons.total_works DESC`, then `persons.id DESC`, base filter `total_works > 0` (4,903,219 persons measured 2026-10-14). Page ids are selected index-only, so deep pages stay fast (page 40,000 at `limit=100`: 0.6 s).
+Researchers ranked by `persons.total_works DESC`, then `persons.id DESC`, base filter `total_works > 0` (4,903,219 persons measured 2026-10-14). Persons without a public profile are left out ([conventions](../00-conventions.md#persons-without-a-public-profile)). Page ids are selected index-only, so deep pages stay fast (page 40,000 at `limit=100`: 0.6 s).
 
 ### Query parameters
 
@@ -312,7 +319,7 @@ Researchers ranked by `persons.total_works DESC`, then `persons.id DESC`, base f
 
 ## `GET /metrics/collaborations`
 
-Top co-authorship pairs. Served by the **same ranking statement as `/collaborations/top`** — pairs among the 2,000 persons with the most works (`total_works >= 30`), AUTHOR role on both sides, each shared work counted once — so rows have the identical shape and strength scale. The differences: `min_collaborations` defaults to **2** here (5 there) and there are no year filters. ~1.1–2.1 s uncached.
+Top co-authorship pairs. Served by the **same ranking statement as `/collaborations/top`** — pairs among the 2,000 persons with the most works (`total_works >= 30`, ties by the higher person id; persons without a public profile are left out), AUTHOR role on both sides, each shared work counted once — so rows have the identical shape and strength scale. The differences: `min_collaborations` defaults to **2** here (5 there) and there are no year filters. ~1.1–2.1 s uncached.
 
 ### Query parameters
 

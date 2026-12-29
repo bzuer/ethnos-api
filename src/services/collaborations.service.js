@@ -2,11 +2,16 @@ const { sequelize } = require('../models');
 const cacheService = require('./cache.service');
 const { logger } = require('../middleware/errorHandler');
 const { withTimeout, isStatementTimeout } = require('../utils/db');
-const { visiblePersonSql, isVisiblePerson } = require('../utils/personVisibility');
+const { visiblePersonSql, excludeHiddenPersonSql, isVisiblePerson } = require('../utils/personVisibility');
 const { createPagination, normalizePagination } = require('../utils/pagination');
 const { formatCollaborator, formatTopCollaboration } = require('../dto/collaborations.dto');
 
 const COLLABORATION_RANKING_SCOPE = 2000;
+const NETWORK_EDGES_PER_PERSON = 20;
+const NETWORK_NODE_CAP = 120;
+const NETWORK_RANKED_PER_SOURCE = NETWORK_EDGES_PER_PERSON + NETWORK_NODE_CAP;
+const NETWORK_BUDGET_MS = 3500;
+const NETWORK_STATEMENT_FLOOR_MS = 250;
 
 class CollaborationsService {
   async getPersonCollaborators(personId, filters = {}) {
@@ -102,7 +107,7 @@ class CollaborationsService {
   async getCollaborationNetwork(personId, depth = 2) {
     const centralId = parseInt(personId);
     const maxDepth = Math.max(1, Math.min(parseInt(depth) || 1, 3));
-    const cacheKey = `network:v3:${centralId}:${maxDepth}`;
+    const cacheKey = `network:v4:${centralId}:${maxDepth}`;
 
     try {
       if (!(await isVisiblePerson(centralId))) {
@@ -112,53 +117,67 @@ class CollaborationsService {
       const cached = await cacheService.get(cacheKey);
       if (cached) {
         logger.info(`Network for person ${centralId} retrieved from cache`);
-        return cached;
+        return { data: cached };
       }
 
-      const [central] = await sequelize.query(
-        `SELECT p.id, p.preferred_name FROM persons p WHERE p.id = ? AND ${visiblePersonSql('p')} LIMIT 1`,
-        { replacements: [centralId], type: sequelize.QueryTypes.SELECT }
-      );
-      if (!central) {
-        return null;
-      }
-
-      const PER_NODE_LIMIT = 20;
-      const NODE_CAP = 120;
+      const startedAt = Date.now();
+      const remainingMs = () => NETWORK_BUDGET_MS - (Date.now() - startedAt);
       const nodes = {
-        [centralId]: { id: centralId, name: central.preferred_name || null, type: 'central', level: 0 }
+        [centralId]: { id: centralId, name: null, type: 'central', level: 0 }
       };
       const edges = [];
       const seenEdges = new Set();
       let frontier = [centralId];
+      let depthReached = 0;
+      let truncated = false;
 
-      for (let level = 1; level <= maxDepth && frontier.length && Object.keys(nodes).length < NODE_CAP; level++) {
-        const ph = frontier.map(() => '?').join(',');
-        const rows = await sequelize.query(withTimeout(`
-          SELECT a1.person_id AS source_id, p2.id AS target_id, p2.preferred_name AS target_name,
-                 COUNT(DISTINCT a1.work_id) AS weight
-          FROM authorships a1
-          INNER JOIN authorships a2 ON a1.work_id = a2.work_id AND a2.person_id <> a1.person_id
-          INNER JOIN persons p2 ON p2.id = a2.person_id AND ${visiblePersonSql('p2')}
-          WHERE a1.person_id IN (${ph})
-          GROUP BY a1.person_id, p2.id, p2.preferred_name
-          HAVING weight >= 2
-          ORDER BY a1.person_id, weight DESC
-        `), { replacements: frontier, type: sequelize.QueryTypes.SELECT });
+      for (let level = 1; level <= maxDepth && frontier.length && Object.keys(nodes).length < NETWORK_NODE_CAP; level++) {
+        if (remainingMs() < NETWORK_STATEMENT_FLOOR_MS) {
+          truncated = true;
+          break;
+        }
+        let rows;
+        try {
+          rows = await sequelize.query(withTimeout(`
+            SELECT ranked.source_id, ranked.target_id, ranked.weight
+            FROM (
+              SELECT pairs.source_id, pairs.target_id, pairs.weight,
+                ROW_NUMBER() OVER (PARTITION BY pairs.source_id ORDER BY pairs.weight DESC, pairs.target_id ASC) AS rn
+              FROM (
+                SELECT a1.person_id AS source_id, a2.person_id AS target_id, COUNT(DISTINCT a1.work_id) AS weight
+                FROM authorships a1
+                INNER JOIN authorships a2 ON a2.work_id = a1.work_id AND a2.person_id <> a1.person_id
+                WHERE a1.person_id IN (:frontier) AND ${excludeHiddenPersonSql('a2.person_id')}
+                GROUP BY a1.person_id, a2.person_id
+                HAVING weight >= 2
+              ) pairs
+            ) ranked
+            WHERE ranked.rn <= :perSource
+            ORDER BY ranked.source_id, ranked.rn
+          `, remainingMs()), {
+            replacements: { frontier, perSource: NETWORK_RANKED_PER_SOURCE },
+            type: sequelize.QueryTypes.SELECT
+          });
+        } catch (levelError) {
+          if (!isStatementTimeout(levelError)) throw levelError;
+          logger.warn(`Network for person ${centralId} stopped at level ${level}: statement budget exceeded`);
+          truncated = true;
+          break;
+        }
 
         const perSourceCount = Object.create(null);
         const nextFrontier = [];
         for (const row of rows) {
-          if (Object.keys(nodes).length >= NODE_CAP) break;
+          if (Object.keys(nodes).length >= NETWORK_NODE_CAP) break;
           const src = row.source_id;
           const tgt = row.target_id;
           perSourceCount[src] = perSourceCount[src] || 0;
-          if (perSourceCount[src] >= PER_NODE_LIMIT) continue;
+          if (perSourceCount[src] >= NETWORK_EDGES_PER_PERSON) continue;
           const key = src < tgt ? `${src}-${tgt}` : `${tgt}-${src}`;
           if (!nodes[tgt]) {
             nodes[tgt] = {
               id: tgt,
-              name: row.target_name || null,
+              name: null,
               type: level === 1 ? 'direct_collaborator' : 'indirect_collaborator',
               level
             };
@@ -170,14 +189,23 @@ class CollaborationsService {
             perSourceCount[src]++;
           }
         }
+        depthReached = level;
         frontier = nextFrontier;
+      }
+
+      const names = await sequelize.query(
+        withTimeout('SELECT p.id, p.preferred_name FROM persons p WHERE p.id IN (:ids)'),
+        { replacements: { ids: Object.keys(nodes).map(Number) }, type: sequelize.QueryTypes.SELECT }
+      );
+      for (const row of names) {
+        if (nodes[row.id]) nodes[row.id].name = row.preferred_name || null;
       }
 
       const nodeCount = Object.keys(nodes).length;
       const maxPossible = nodeCount > 1 ? (nodeCount * (nodeCount - 1)) / 2 : 0;
       const density = maxPossible > 0 ? Math.round((edges.length / maxPossible) * 1000) / 1000 : 0;
 
-      const result = {
+      const data = {
         central_person_id: centralId,
         network_depth: maxDepth,
         nodes,
@@ -190,10 +218,14 @@ class CollaborationsService {
         }
       };
 
-      await cacheService.set(cacheKey, result, 600);
+      if (truncated) {
+        return { data, meta: { network_truncated: true, depth_reached: depthReached } };
+      }
+
+      await cacheService.set(cacheKey, data, 600);
       logger.info(`Network for person ${centralId} cached: ${nodeCount} nodes`);
 
-      return result;
+      return { data };
     } catch (error) {
       logger.error(`Error building network for person ${centralId}:`, error);
       throw error;
@@ -212,7 +244,7 @@ class CollaborationsService {
         WITH top AS (
           SELECT p.id FROM persons p
           WHERE p.total_works >= 30 AND ${visiblePersonSql('p')}
-          ORDER BY p.total_works DESC
+          ORDER BY p.total_works DESC, p.id DESC
           LIMIT ${COLLABORATION_RANKING_SCOPE}
         ),
         pair_works AS (
@@ -280,7 +312,7 @@ class CollaborationsService {
     const minCollaborations = parseInt(filters.min_collaborations, 10) || 5;
     const yearFrom = filters.year_from ? parseInt(filters.year_from, 10) : null;
     const yearTo = filters.year_to ? parseInt(filters.year_to, 10) : null;
-    const cacheKey = `top_collaborations:v5:${JSON.stringify({ page, limit, offset, minCollaborations, yearFrom, yearTo })}`;
+    const cacheKey = `top_collaborations:v6:${JSON.stringify({ page, limit, offset, minCollaborations, yearFrom, yearTo })}`;
 
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;

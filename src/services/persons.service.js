@@ -1,24 +1,56 @@
 const { sequelize } = require('../models');
 const cacheService = require('./cache.service');
+const searchEngine = require('./searchEngine.service');
 const { logger } = require('../middleware/errorHandler');
 const { createPagination, normalizePagination } = require('../utils/pagination');
 const { formatPersonDetails, formatPersonListItem } = require('../dto/person.dto');
 const { authorshipRoleOrderSql, toOptionalInteger } = require('../dto/helpers');
 const { withTimeout, isStatementTimeout, latestPublicationJoin, escapeLikeTerm } = require('../utils/db');
+const { hydrateAuthorNamesForWorks } = require('../utils/hydration');
+const { isAutocorrectEnabled } = require('../utils/spelling');
+const { visiblePersonSql, isVisiblePerson } = require('../utils/personVisibility');
+
+const PERSONS_COUNT_BUDGET_MS = 2000;
+
+const PERSON_LIST_SELECT = `
+  SELECT
+    p.id,
+    p.preferred_name,
+    p.given_names,
+    p.family_name,
+    p.orcid,
+    p.scopus_id,
+    p.lattes_id,
+    p.is_verified,
+    p.total_works AS works_count,
+    p.latest_publication_year,
+    s.signature AS name_signature
+  FROM persons p
+  LEFT JOIN signatures s ON s.id = p.signature_id`;
 
 const toVerifiedFlag = (value) => {
   if (value === true || value === 'true' || value === '1' || value === 1) return 1;
   if (value === false || value === 'false' || value === '0' || value === 0) return 0;
   return null;
 };
-const { hydrateAuthorNamesForWorks } = require('../utils/hydration');
-const searchEngine = require('./searchEngine.service');
-const { isAutocorrectEnabled } = require('../utils/spelling');
-const { visiblePersonSql, isVisiblePerson } = require('../utils/personVisibility');
+
+const withElapsed = (result, startedAt) => ({
+  ...result,
+  performance: { ...result.performance, elapsed_ms: Date.now() - startedAt }
+});
 
 class PersonsService {
+  async hydratePersonListItems(ids = []) {
+    if (ids.length === 0) return [];
+    const rows = await sequelize.query(withTimeout(`${PERSON_LIST_SELECT}
+      WHERE p.id IN (:ids) AND ${visiblePersonSql('p')}
+    `), { replacements: { ids }, type: sequelize.QueryTypes.SELECT });
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    return ids.map((id) => byId.get(id)).filter(Boolean).map(formatPersonListItem);
+  }
+
   async getPersonById(id) {
-    const cacheKey = `person:v5:${id}`;
+    const cacheKey = `person:v6:${id}`;
 
     try {
       if (!(await isVisiblePerson(id))) return null;
@@ -26,10 +58,10 @@ class PersonsService {
       const cached = await cacheService.get(cacheKey);
       if (cached) {
         logger.info(`Person ${id} retrieved from cache`);
-        return cached;
+        return { data: cached };
       }
 
-      const person = await sequelize.query(withTimeout(`
+      const [stored] = await sequelize.query(withTimeout(`
         SELECT p.*, s.signature as name_signature
         FROM persons p
         LEFT JOIN signatures s ON p.signature_id = s.id
@@ -39,88 +71,72 @@ class PersonsService {
         replacements: { id },
         type: sequelize.QueryTypes.SELECT
       });
-      
-      if (!person || person.length === 0) {
+
+      if (!stored) {
         return null;
       }
 
-      const [roleBreakdown] = await sequelize.query(withTimeout(`
-        SELECT
-          COUNT(DISTINCT CASE WHEN a.role = 'AUTHOR' THEN a.work_id END) AS works_as_author,
-          COUNT(DISTINCT CASE WHEN a.role = 'EDITOR' THEN a.work_id END) AS works_as_editor
-        FROM authorships a
-        WHERE a.person_id = :id
-      `), { replacements: { id }, type: sequelize.QueryTypes.SELECT });
-
-      const stored = person[0];
-      const personData = {
-        ...stored,
-        works_count: parseInt(stored.total_works, 10) || 0,
-        author_count: parseInt(roleBreakdown?.works_as_author, 10) || 0,
-        editor_count: parseInt(roleBreakdown?.works_as_editor, 10) || 0,
-        first_publication_year: stored.first_publication_year ? parseInt(stored.first_publication_year, 10) : null,
-        latest_publication_year: stored.latest_publication_year ? parseInt(stored.latest_publication_year, 10) : null,
-        total_citations: stored.total_citations !== null && stored.total_citations !== undefined ? parseInt(stored.total_citations, 10) : null,
-        open_access_works: null
-      };
-
-      const recentWorks = await sequelize.query(withTimeout(`
-        SELECT
-          w.id,
-          w.title,
-          w.subtitle,
-          pub.type AS work_type,
-          w.language,
-          pub.year,
-          pub.doi,
-          pub.open_access,
-          ranked.role,
-          ranked.roles,
-          ranked.position,
-          v.id as venue_id,
-          v.name as venue_name,
-          v.abbreviated_name as venue_abbreviated_name,
-          v.type as venue_type
-        FROM (
-          SELECT
-            a.work_id,
-            SUBSTRING_INDEX(GROUP_CONCAT(a.role ORDER BY ${authorshipRoleOrderSql('a')}, a.position), ',', 1) AS role,
-            GROUP_CONCAT(DISTINCT a.role ORDER BY ${authorshipRoleOrderSql('a')}) AS roles,
-            CAST(SUBSTRING_INDEX(GROUP_CONCAT(a.position ORDER BY ${authorshipRoleOrderSql('a')}, a.position), ',', 1) AS UNSIGNED) AS position
-          FROM authorships a
-          WHERE a.person_id = :id
-          GROUP BY a.work_id
-        ) ranked
-        INNER JOIN works w ON w.id = ranked.work_id
-        ${latestPublicationJoin('pub', 'LEFT')}
-        LEFT JOIN venues v ON v.id = pub.venue_id
-        ORDER BY pub.year IS NULL, pub.year DESC, w.id DESC
-        LIMIT 10
-      `), {
-        replacements: { id },
-        type: sequelize.QueryTypes.SELECT
+      const degradedBlocks = [];
+      const guarded = (block, promise, fallback) => promise.catch((blockError) => {
+        logger.warn(`Person ${id} block ${block} failed: ${blockError.message}`);
+        degradedBlocks.push(block);
+        return fallback;
       });
 
-      const [primaryAffiliation, subjectExpertise, topCollaborators] = await Promise.all([
+      const [[roleBreakdown], recentWorks, [primaryAffiliation], subjectExpertise, topCollaborators] = await Promise.all([
         sequelize.query(withTimeout(`
+          SELECT
+            COUNT(DISTINCT CASE WHEN a.role = 'AUTHOR' THEN a.work_id END) AS works_as_author,
+            COUNT(DISTINCT CASE WHEN a.role = 'EDITOR' THEN a.work_id END) AS works_as_editor
+          FROM authorships a
+          WHERE a.person_id = :id
+        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }),
+
+        sequelize.query(withTimeout(`
+          SELECT
+            w.id,
+            w.title,
+            w.subtitle,
+            pub.type AS work_type,
+            w.language,
+            pub.year,
+            pub.doi,
+            pub.open_access,
+            ranked.role,
+            ranked.roles,
+            ranked.position,
+            v.id as venue_id,
+            v.name as venue_name,
+            v.abbreviated_name as venue_abbreviated_name,
+            v.type as venue_type
+          FROM (
+            SELECT
+              a.work_id,
+              SUBSTRING_INDEX(GROUP_CONCAT(a.role ORDER BY ${authorshipRoleOrderSql('a')}, a.position), ',', 1) AS role,
+              GROUP_CONCAT(DISTINCT a.role ORDER BY ${authorshipRoleOrderSql('a')}) AS roles,
+              CAST(SUBSTRING_INDEX(GROUP_CONCAT(a.position ORDER BY ${authorshipRoleOrderSql('a')}, a.position), ',', 1) AS UNSIGNED) AS position
+            FROM authorships a
+            WHERE a.person_id = :id
+            GROUP BY a.work_id
+          ) ranked
+          INNER JOIN works w ON w.id = ranked.work_id
+          ${latestPublicationJoin('pub', 'LEFT')}
+          LEFT JOIN venues v ON v.id = pub.venue_id
+          ORDER BY pub.year IS NULL, pub.year DESC, w.id DESC
+          LIMIT 10
+        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }),
+
+        guarded('primary_affiliation', sequelize.query(withTimeout(`
           SELECT a.affiliation_id AS organization_id, o.name, o.type, o.country_code
           FROM authorships a
           LEFT JOIN organizations o ON o.id = a.affiliation_id
           WHERE a.person_id = :id AND a.affiliation_id IS NOT NULL
-          GROUP BY a.affiliation_id, o.name
-          ORDER BY COUNT(*) DESC
+          GROUP BY a.affiliation_id, o.name, o.type, o.country_code
+          ORDER BY COUNT(DISTINCT a.work_id) DESC, a.affiliation_id ASC
           LIMIT 1
-        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT })
-          .then(([aff]) => aff && aff.organization_id ? {
-            organization_id: aff.organization_id,
-            name: aff.name,
-            type: aff.type || null,
-            country_code: aff.country_code || null,
-            _links: { self: `/institutions/${aff.organization_id}` }
-          } : null)
-          .catch(() => null),
+        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }), []),
 
-        sequelize.query(withTimeout(`
+        guarded('subject_expertise', sequelize.query(withTimeout(`
           SELECT ws.subject_id, s.term, s.vocabulary, COUNT(DISTINCT ws.work_id) AS works_count
           FROM authorships a
           JOIN work_subjects ws ON ws.work_id = a.work_id
@@ -129,53 +145,34 @@ class PersonsService {
           GROUP BY ws.subject_id, s.term, s.vocabulary
           ORDER BY works_count DESC, s.term ASC
           LIMIT 10
-        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT })
-          .then((results) => results)
-          .catch(() => []),
+        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }), []),
 
-        sequelize.query(withTimeout(`
+        guarded('top_collaborators', sequelize.query(withTimeout(`
           SELECT a2.person_id, p2.preferred_name, COUNT(DISTINCT a1.work_id) AS shared_works_count
           FROM authorships a1
           JOIN authorships a2 ON a1.work_id = a2.work_id AND a1.person_id <> a2.person_id
           JOIN persons p2 ON p2.id = a2.person_id AND ${visiblePersonSql('p2')}
           WHERE a1.person_id = :id
           GROUP BY a2.person_id, p2.preferred_name
-          ORDER BY shared_works_count DESC, p2.preferred_name ASC
+          ORDER BY shared_works_count DESC, p2.id ASC
           LIMIT 10
-        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT })
-          .then((results) => results)
-          .catch(() => [])
+        `), { replacements: { id }, type: sequelize.QueryTypes.SELECT }), [])
       ]);
 
-      const metricsSummary = {
-        works_count: parseInt(personData.works_count, 10) || 0,
-        latest_publication_year: personData.latest_publication_year || null
-      };
+      const worksCount = parseInt(stored.total_works, 10) || 0;
+      const latestPublicationYear = toOptionalInteger(stored.latest_publication_year) || null;
 
-      const authorshipProfile = {
-        works_count: metricsSummary.works_count,
-        author_count: parseInt(personData.author_count, 10) || 0,
-        editor_count: parseInt(personData.editor_count, 10) || 0,
-        total_citations: personData.total_citations !== undefined ? personData.total_citations : null,
-        open_access_works: personData.open_access_works !== undefined ? personData.open_access_works : null,
-        first_publication_year: personData.first_publication_year
-          ? parseInt(personData.first_publication_year, 10)
-          : null,
-        latest_publication_year: metricsSummary.latest_publication_year,
-        h_index: personData.h_index !== undefined ? personData.h_index : null
-      };
-
-      const result = formatPersonDetails({
-        id: personData.id,
-        preferred_name: personData.preferred_name,
-        given_names: personData.given_names,
-        family_name: personData.family_name,
-        name_signature: person[0]?.name_signature || null,
-        orcid: personData.orcid,
-        lattes_id: personData.lattes_id,
-        scopus_id: personData.scopus_id,
-        is_verified: personData.is_verified,
-        primary_affiliation: primaryAffiliation,
+      const data = formatPersonDetails({
+        id: stored.id,
+        preferred_name: stored.preferred_name,
+        given_names: stored.given_names,
+        family_name: stored.family_name,
+        name_signature: stored.name_signature || null,
+        orcid: stored.orcid,
+        lattes_id: stored.lattes_id,
+        scopus_id: stored.scopus_id,
+        is_verified: stored.is_verified,
+        primary_affiliation: primaryAffiliation || null,
         subject_expertise: subjectExpertise,
         top_collaborators: topCollaborators,
         recent_works: recentWorks.map(work => ({
@@ -199,16 +196,31 @@ class PersonsService {
               }
             : null
         })),
-        metrics: metricsSummary,
-        authorship_profile: authorshipProfile,
-        created_at: personData.created_at,
-        updated_at: personData.updated_at
+        metrics: {
+          works_count: worksCount,
+          latest_publication_year: latestPublicationYear
+        },
+        authorship_profile: {
+          works_count: worksCount,
+          author_count: parseInt(roleBreakdown?.works_as_author, 10) || 0,
+          editor_count: parseInt(roleBreakdown?.works_as_editor, 10) || 0,
+          total_citations: stored.total_citations ?? null,
+          open_access_works: null,
+          first_publication_year: toOptionalInteger(stored.first_publication_year) || null,
+          latest_publication_year: latestPublicationYear,
+          h_index: stored.h_index ?? null
+        },
+        created_at: stored.created_at,
+        updated_at: stored.updated_at
       });
-      
-      await cacheService.set(cacheKey, result, 7200);
+
+      if (degradedBlocks.length) {
+        return { data, meta: { degraded_blocks: degradedBlocks.sort() } };
+      }
+
+      await cacheService.set(cacheKey, data, 7200);
       logger.info(`Person ${id} cached for 2 hours`);
-      
-      return result;
+      return { data };
     } catch (error) {
       logger.error('Error fetching person by ID:', error);
       throw error;
@@ -216,176 +228,94 @@ class PersonsService {
   }
 
   async getPersons(filters = {}) {
-    const t0 = Date.now();
-    const pagination = normalizePagination(filters);
-    const { page, limit, offset } = pagination;
-    const { search, verified } = filters;
-    
-    const cacheKey = `persons:v3:${JSON.stringify(filters)}`;
-    
+    const startedAt = Date.now();
+    const { page, limit, offset } = normalizePagination(filters);
+
+    if (filters.search) {
+      return this.searchPersons(filters.search, { limit, offset, verified: filters.verified, autocorrect: filters.autocorrect });
+    }
+
+    const verifiedFlag = toVerifiedFlag(filters.verified);
+    const signature = filters.signature ? String(filters.signature).trim() : null;
+    const queryType = signature ? 'signature_lookup' : 'list';
+    const performance = { engine: 'MariaDB', query_type: queryType };
+    const cacheKey = `persons:v4:${JSON.stringify({ limit, offset, verified: verifiedFlag, signature })}`;
+
     try {
       const cached = await cacheService.get(cacheKey);
       if (cached) {
         logger.info('Persons list retrieved from cache');
-        return cached;
+        return withElapsed(cached, startedAt);
       }
 
-      const whereConditions = [visiblePersonSql('p')];
-      const replacements = { limit: parseInt(limit), offset: parseInt(offset) };
-
-      if (search) {
-        return await this.searchPersons(search, { limit, offset, verified, autocorrect: filters.autocorrect });
-      }
-
-      const verifiedFlag = toVerifiedFlag(verified);
+      const conditions = [visiblePersonSql('p')];
+      const replacements = {};
       if (verifiedFlag !== null) {
-        whereConditions.push('p.is_verified = :verified');
+        conditions.push('p.is_verified = :verified');
         replacements.verified = verifiedFlag;
       }
-
-      if (filters.signature) {
-        const signatureConditions = ['s.signature LIKE :signature', ...whereConditions];
-        const signatureReplacements = {
-          ...replacements,
-          signature: `${escapeLikeTerm(String(filters.signature).trim())}%`
-        };
-        const signatureWhere = signatureConditions.join(' AND ');
-        const [rows, countRows] = await Promise.all([
-          sequelize.query(withTimeout(`
-            SELECT
-              p.id,
-              p.preferred_name,
-              p.given_names,
-              p.family_name,
-              p.orcid,
-              p.is_verified,
-              p.total_works,
-              p.latest_publication_year,
-              s.signature as name_signature
-            FROM persons p
-            INNER JOIN signatures s ON p.signature_id = s.id
-            WHERE ${signatureWhere}
-            ORDER BY p.id DESC
-            LIMIT :limit OFFSET :offset
-          `), {
-            replacements: signatureReplacements,
-            type: sequelize.QueryTypes.SELECT
-          }),
-          sequelize.query(withTimeout(`
-            SELECT COUNT(DISTINCT p.id) as total
-            FROM persons p
-            INNER JOIN signatures s ON p.signature_id = s.id
-            WHERE ${signatureWhere}
-          `), {
-            replacements: signatureReplacements,
-            type: sequelize.QueryTypes.SELECT
-          })
-        ]);
-
-        const total = parseInt(countRows?.[0]?.total || 0, 10);
-        const data = rows.map(p => formatPersonListItem({
-          ...p,
-          metrics: {
-            works_count: parseInt(p.total_works, 10) || 0,
-            latest_publication_year: p.latest_publication_year || null
-          }
-        }));
-        const fastResult = {
-          data,
-          pagination: createPagination(page, limit, total),
-          performance: {
-            engine: 'MariaDB',
-            query_type: 'signature_lookup'
-          }
-        };
-        await cacheService.set(cacheKey, fastResult, 7200);
-        return {
-          ...fastResult,
-          performance: { ...(fastResult.performance || {}), elapsed_ms: Date.now() - t0 }
-        };
+      if (signature) {
+        conditions.push('s.signature LIKE :signature');
+        replacements.signature = `${escapeLikeTerm(signature)}%`;
       }
-
-      const whereClause = `WHERE ${whereConditions.join(' AND ')}`;
-      const countReplacements = Object.fromEntries(
-        Object.entries(replacements).filter(([key]) => !['limit', 'offset'].includes(key))
-      );
+      const fromWhere = `
+        FROM persons p
+        ${signature ? 'INNER JOIN signatures s ON s.id = p.signature_id' : ''}
+        WHERE ${conditions.join(' AND ')}`;
+      const countSql = `SELECT COUNT(*) AS total ${fromWhere}`;
 
       let idRows;
-      let countResult;
+      let counted;
       try {
-        [idRows, countResult] = await Promise.all([
+        [idRows, counted] = await Promise.all([
           sequelize.query(withTimeout(`
             SELECT p.id
-            FROM persons p
-            ${whereClause}
+            ${fromWhere}
             ORDER BY p.id DESC
             LIMIT :limit OFFSET :offset
-          `), { replacements, type: sequelize.QueryTypes.SELECT }),
-          sequelize.query(withTimeout(`SELECT COUNT(*) AS total FROM persons p ${whereClause}`, 2000), {
-            replacements: countReplacements,
-            type: sequelize.QueryTypes.SELECT
+          `), { replacements: { ...replacements, limit, offset }, type: sequelize.QueryTypes.SELECT }),
+          cacheService.rememberCount('persons:count:v1', countSql, replacements, async () => {
+            const [row] = await sequelize.query(withTimeout(countSql, PERSONS_COUNT_BUDGET_MS), {
+              replacements,
+              type: sequelize.QueryTypes.SELECT
+            });
+            return { total: parseInt(row?.total, 10) || 0, exact: true };
           }).catch((countError) => {
-            if (isStatementTimeout(countError)) return null;
-            throw countError;
+            if (!isStatementTimeout(countError)) throw countError;
+            logger.warn('Persons count exceeded its budget; serving a lower bound', { budget_ms: PERSONS_COUNT_BUDGET_MS });
+            return null;
           })
         ]);
       } catch (listError) {
         if (!isStatementTimeout(listError)) throw listError;
-        return {
+        return withElapsed({
           data: [],
           pagination: createPagination(page, limit, 0),
           meta: {
             page_degraded: true,
             pagination_total_exact: false,
             note: 'This page is too deep for the statement budget; use a filter or a shallower page.'
-          }
-        };
+          },
+          performance
+        }, startedAt);
       }
 
-      const ids = idRows.map((row) => row.id);
-      const persons = ids.length === 0 ? [] : await sequelize.query(withTimeout(`
-        SELECT
-          p.id,
-          p.preferred_name,
-          p.given_names,
-          p.family_name,
-          p.orcid,
-          p.is_verified,
-          p.total_works,
-          p.latest_publication_year,
-          s.signature as name_signature
-        FROM persons p
-        LEFT JOIN signatures s ON p.signature_id = s.id
-        WHERE p.id IN (:ids)
-        ORDER BY p.id DESC
-      `), { replacements: { ids }, type: sequelize.QueryTypes.SELECT });
-
-      const totalExact = countResult !== null;
-      const total = totalExact ? Number(countResult[0].total) : offset + persons.length + (persons.length === Number(limit) ? 1 : 0);
-
-      const listItems = persons.map(person => formatPersonListItem({
-        ...person,
-        metrics: {
-          works_count: parseInt(person.total_works, 10) || 0,
-          latest_publication_year: person.latest_publication_year || null
-        }
-      }));
+      const data = await this.hydratePersonListItems(idRows.map((row) => row.id));
+      const totalExact = counted !== null;
+      const total = totalExact ? counted.total : offset + data.length + (data.length === limit ? 1 : 0);
 
       const result = {
-        data: listItems,
+        data,
         pagination: createPagination(page, limit, total),
         meta: { pagination_total_exact: totalExact },
-        performance: {
-          engine: 'MariaDB',
-          query_type: 'list'
-        }
+        performance
       };
 
-      result.performance = { ...(result.performance || {}), elapsed_ms: Date.now() - t0 };
-      await cacheService.set(cacheKey, result, 7200);
-      logger.info(`Persons list cached for 2 hours`);
-      
-      return result;
+      if (totalExact) {
+        await cacheService.set(cacheKey, result, 7200);
+        logger.info('Persons list cached for 2 hours');
+      }
+      return withElapsed(result, startedAt);
     } catch (error) {
       logger.error('Error fetching persons:', error);
       throw error;
@@ -435,7 +365,7 @@ class PersonsService {
         orderClause = 'pub.year IS NULL, pub.year DESC, w.id DESC';
     }
 
-    const cacheKey = `person:${personId}:works:v6:${JSON.stringify({ page, limit, offset, role, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
+    const cacheKey = `person:${personId}:works:v7:${JSON.stringify({ page, limit, offset, role, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
 
     try {
       if (!(await isVisiblePerson(personId))) return null;
@@ -456,11 +386,11 @@ class PersonsService {
 
       const publicationMatch = [];
       if (yearFrom !== null) {
-        publicationMatch.push('COALESCE(p2.year, 0) >= :yearFrom');
+        publicationMatch.push('p2.year >= :yearFrom');
         replacements.yearFrom = yearFrom;
       }
       if (yearTo !== null) {
-        publicationMatch.push('COALESCE(p2.year, 0) <= :yearTo');
+        publicationMatch.push('p2.year <= :yearTo');
         replacements.yearTo = yearTo;
       }
       const publicationJoin = latestPublicationJoin(
@@ -654,7 +584,7 @@ class PersonsService {
     const { verified } = options;
     const autocorrect = isAutocorrectEnabled(options.autocorrect);
     const trimmed = (searchTerm || '').trim();
-    const cacheKey = `persons:search:v5:${autocorrect ? 1 : 0}:${trimmed}:${limit}:${offset}:${verified ?? 'all'}`;
+    const cacheKey = `persons:search:v6:${autocorrect ? 1 : 0}:${trimmed}:${limit}:${offset}:${verified ?? 'all'}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -662,23 +592,7 @@ class PersonsService {
     } catch (_) {}
 
     const mres = await searchEngine.searchPersonIds(trimmed, { verified, limit, offset, autocorrect });
-    let people = [];
-    if (mres.ids.length) {
-      const rows = await sequelize.query(
-        withTimeout(`SELECT p.id, p.preferred_name, p.given_names, p.family_name, p.orcid, p.is_verified, p.total_works, p.latest_publication_year FROM persons p WHERE p.id IN (:ids) AND ${visiblePersonSql('p')}`),
-        { replacements: { ids: mres.ids }, type: sequelize.QueryTypes.SELECT }
-      );
-      const byId = new Map(rows.map(r => [r.id, r]));
-      people = mres.ids.map(id => byId.get(id)).filter(Boolean);
-    }
-    const formattedResults = people.map(person => formatPersonListItem({
-      ...person,
-      name_signature: null,
-      metrics: {
-        works_count: parseInt(person.total_works, 10) || 0,
-        latest_publication_year: person.latest_publication_year || null
-      }
-    }));
+    const formattedResults = await this.hydratePersonListItems(mres.ids);
     const result = {
       data: formattedResults,
       pagination: createPagination(page, limit, mres.total),

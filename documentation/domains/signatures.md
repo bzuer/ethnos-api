@@ -92,21 +92,21 @@ To find a person by natural name rather than by signature, prefer [`/search/pers
 
 ## `GET /signatures/statistics`
 
-Aggregate statistics over the entire `signatures` table: length buckets and person linkage. No parameters. A cold call measured 2.0 s.
+Aggregate statistics over the entire `signatures` table: length buckets and person linkage. No parameters. A cold call measured 0.9 s (2026-12-29; it took 2.5 s before linkage was counted from the `signature_id` index).
 
-**Example response** (measured 2026-10-14)
+**Example response** (measured 2026-12-29)
 
 ```json
 {
   "status": "success",
   "data": {
-    "total_signatures": 3173239,
-    "short_signatures": 1763369,
-    "medium_signatures": 1391406,
-    "long_signatures": 18464,
-    "avg_signature_length": 10.5339,
-    "linked_signatures": 3173239,
-    "unlinked_signatures": 0
+    "total_signatures": 3138991,
+    "short_signatures": 1743008,
+    "medium_signatures": 1377601,
+    "long_signatures": 18382,
+    "avg_signature_length": 10.5367,
+    "linked_signatures": 3133893,
+    "unlinked_signatures": 5098
   },
   "meta": { "request": { "method": "GET", "path": "/signatures/statistics" } }
 }
@@ -121,8 +121,8 @@ Aggregate statistics over the entire `signatures` table: length buckets and pers
 | `medium_signatures` | integer | 11 to 20 characters. |
 | `long_signatures` | integer | More than 20 characters. |
 | `avg_signature_length` | number | Mean length in characters. |
-| `linked_signatures` | integer | Signatures referenced by at least one `persons.signature_id`. |
-| `unlinked_signatures` | integer | `total_signatures - linked_signatures`. |
+| `linked_signatures` | integer | Signatures carried by at least one person with a public profile. |
+| `unlinked_signatures` | integer | `total_signatures - linked_signatures`: signatures that `/signatures/{id}` reports with `persons_count` 0. Every signature belongs to some person, so these are the ones whose persons all lack a public profile (5,098 on 2026-12-29). |
 
 Lengths are counted in characters (`CHAR_LENGTH`), so accented names are bucketed by what a reader sees.
 
@@ -178,7 +178,7 @@ Paginated list of the `persons` that share this signature (`persons.signature_id
       "preferred_name": "Aarão Miranda da Silva",
       "given_names": "Aarão Miranda",
       "family_name": "da Silva",
-      "name_signature": null,
+      "name_signature": "DA SILVA A M",
       "identifiers": { "orcid": null, "lattes_id": null, "scopus_id": null, "wikidata_id": null, "openalex_id": null, "url": null },
       "is_verified": false,
       "metrics": { "works_count": 1, "latest_publication_year": 2014 }
@@ -198,8 +198,8 @@ Paginated list of the `persons` that share this signature (`persons.signature_id
 |---|---|---|
 | `id` / `_links.self` | integer / string | Person id and `/persons/{id}`. |
 | `preferred_name` / `given_names` / `family_name` | string \| null | Name parts. |
-| `name_signature` | string \| null | Always `null` here (the query does not select it). |
-| `identifiers.{orcid,lattes_id,scopus_id,wikidata_id,openalex_id,url}` | string \| null | Only `orcid`, `lattes_id` and `scopus_id` are selected on this route; the others are `null`. |
+| `name_signature` | string \| null | This signature (the rows are hydrated by the same query as `GET /persons`). |
+| `identifiers.{orcid,lattes_id,scopus_id,wikidata_id,openalex_id,url}` | string \| null | `orcid`, `lattes_id` and `scopus_id` come from `persons`; the others are always `null`. |
 | `is_verified` | boolean | Person verification flag. |
 | `metrics.works_count` | integer | `persons.total_works`. |
 | `metrics.latest_publication_year` | integer \| null | Most recent publication year for the person. |

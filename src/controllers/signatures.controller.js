@@ -18,14 +18,6 @@ class SignaturesController {
       }
 
       const { id } = req.params;
-      
-      if (!id || isNaN(parseInt(id))) {
-        return res.fail('Invalid signature ID', {
-          statusCode: 400,
-          code: ERROR_CODES.VALIDATION
-        });
-      }
-
       const signature = await signaturesService.getSignatureById(parseInt(id));
       
       if (!signature) {
@@ -151,15 +143,7 @@ class SignaturesController {
         });
       }
 
-      const { q } = req.query;
-
-      if (!q || q.trim().length === 0) {
-        return res.fail('Search query (q) parameter is required', {
-          statusCode: 400,
-          code: ERROR_CODES.VALIDATION
-        });
-      }
-
+      const q = String(req.query.q).trim();
       const { limit, offset } = normalizePagination(req.query);
       const options = {
         limit,
@@ -167,7 +151,7 @@ class SignaturesController {
         exact: ['true', '1'].includes(String(req.query.exact || '').toLowerCase())
       };
 
-      const result = await signaturesService.searchSignatures(q.trim(), options);
+      const result = await signaturesService.searchSignatures(q, options);
       
       logger.info(`Found ${result.signatures.length} signatures matching search`, {
         endpoint: '/signatures/search',
@@ -178,7 +162,7 @@ class SignaturesController {
 
       return res.success(result.signatures, {
         pagination: result.pagination,
-        meta: { searchTerm: q.trim(), exact: options.exact, pagination_total_exact: result.totalExact }
+        meta: { searchTerm: q, exact: options.exact, pagination_total_exact: result.totalExact }
       });
     } catch (error) {
       logger.error(`Error in searchSignatures for query "${req.query.q}":`, error);

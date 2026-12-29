@@ -126,7 +126,8 @@ class MetricsController {
             country_code: filters.country_code || null
           },
           generated_at: new Date().toISOString(),
-          performance: { controller_time_ms: Date.now() - t0 }
+          performance: { controller_time_ms: Date.now() - t0 },
+          ...(result.meta || {})
         }
       });
     } catch (error) {

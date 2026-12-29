@@ -1,40 +1,4 @@
-function toOptionalInteger(value) {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  const parsed = Number(value);
-  if (Number.isNaN(parsed)) {
-    return null;
-  }
-  return Math.trunc(parsed);
-}
-
-function toOptionalBoolean(value) {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  if (typeof value === 'boolean') {
-    return value;
-  }
-  if (typeof value === 'number') {
-    if (value === 0) return false;
-    if (value === 1) return true;
-    return value > 0;
-  }
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    if (!normalized) {
-      return null;
-    }
-    if (['1', 'true', 'yes', 'y'].includes(normalized)) {
-      return true;
-    }
-    if (['0', 'false', 'no', 'n'].includes(normalized)) {
-      return false;
-    }
-  }
-  return null;
-}
+const { toOptionalInteger, toOptionalBoolean } = require('./helpers');
 
 function ensureArrayOfStrings(value) {
   if (!value) {

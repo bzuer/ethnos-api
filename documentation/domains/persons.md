@@ -30,8 +30,8 @@ Global conventions (envelope, pagination, rate limiting, error codes, normalizat
 | key | source | populated |
 |---|---|---|
 | `orcid` | `persons.orcid` | On every path. |
-| `lattes_id` | `persons.lattes_id` | Detail only (`/persons/{id}`). One person in the corpus has one. |
-| `scopus_id` | `persons.scopus_id` | Detail only. No person has one today. |
+| `lattes_id` | `persons.lattes_id` | On every path (list, `signature`, `search`, detail, `/signatures/{id}/persons`). One person in the corpus has one. |
+| `scopus_id` | `persons.scopus_id` | On every path. No person has one today. |
 | `wikidata_id`, `openalex_id`, `url` | none (no such columns) | Always `null` on every endpoint. |
 
 ---
@@ -106,8 +106,8 @@ GET /persons?verified=true&offset=40&limit=20
 | `_links.self` | string | `/persons/{id}`. |
 | `preferred_name` | string \| null | Display name. |
 | `given_names` / `family_name` | string \| null | |
-| `name_signature` | string \| null | From the `signatures` join, e.g. `CASSUTO D`. Always `null` on the `search`/`q` path. |
-| `identifiers` | object | See [Identifiers](#identifiers-on-person-payloads). Only `orcid` can be populated on the list. |
+| `name_signature` | string \| null | From the `signatures` join, e.g. `CASSUTO D`, on every path (`null` only when the person has no signature). |
+| `identifiers` | object | See [Identifiers](#identifiers-on-person-payloads). |
 | `is_verified` | boolean | Verification flag. |
 | `metrics.works_count` | integer | `persons.total_works`. |
 | `metrics.latest_publication_year` | integer \| null | `persons.latest_publication_year`. |
@@ -118,9 +118,9 @@ GET /persons?verified=true&offset=40&limit=20
 |---|---|
 | `meta.engine` | `MariaDB` (list, signature) or `Manticore` (search). |
 | `meta.query_type` | `list` \| `signature_lookup` \| `search`. |
-| `meta.elapsed_ms` | MariaDB paths only. |
-| `meta.pagination_total_exact` | Plain list and search paths. `false` when the count exceeded its budget (2 s on the list, Manticore's 4 s `max_query_time` on search): `total` is then only a lower bound (`offset` + rows on this page, + 1 when the page is full). |
-| `meta.page_degraded`, `meta.note` | Plain list only, when the page query itself exceeded the statement budget: `data` is empty and `pagination.total` is 0. Use a filter or a shallower page. |
+| `meta.elapsed_ms` | MariaDB paths only (never cached). |
+| `meta.pagination_total_exact` | Every path. `false` when the count exceeded its budget (2 s on the list and `signature` paths, Manticore's 4 s `max_query_time` on search): `total` is then only a lower bound (`offset` + rows on this page, + 1 when the page is full) and the page is not cached. |
+| `meta.page_degraded`, `meta.note` | List and `signature` paths, when the page query itself exceeded the statement budget: `data` is empty and `pagination.total` is 0. Use a filter or a shallower page. |
 | `meta.query_revision` | Search path only, when the name matched nothing and was revised (a misspelled part corrected, preferring the better-known match: `lkuiz fernando dias duarte` → Luiz Fernando Dias Duarte; failing that, the conflicting part dropped), or when a revision is suggested. See [search › Query revision](./search.md#query-revision-typo-tolerance). |
 | `meta.query_revision_degraded` | Search path only, `true` when the revision could not complete (Manticore error or timeout). The literal result is served and not cached. |
 | `meta.pagination_extras.offset` | Effective offset. |
@@ -130,7 +130,8 @@ GET /persons?verified=true&offset=40&limit=20
 
 - **Statement budgets.**
   - The plain list selects the page ids under the statement budget and then hydrates them; deep pages remain answerable (`page=490000` took 3.2 s, measured 2026-10-14).
-  - The signature lookup is budgeted too; a timeout there answers **503 `REQUEST_TIMEOUT`**.
+  - The signature lookup selects and hydrates the same way, with the same degraded empty page.
+  - Exact counts of the list and `signature` paths are cached for 1 h apart from the pages (`persons:count:v1`), so every page and depth of a filter shares one count; pages are cached for 2 h (`persons:v4`, exact totals only), search pages for 1 h (`persons:search:v6`).
   - The search path pages up to the first 100,000 matches; beyond that it answers **400 `VALIDATION_ERROR`**. A search page that exceeds Manticore's 4 s `max_query_time` answers **503 `REQUEST_TIMEOUT`** instead of a truncated page.
 - **Search freshness.** The search path depends on the Manticore index. A person created or updated after the last index build resolves on `/persons/{id}` but may be missing from search. The development index currently lacks about 137k persons.
 - Live cardinalities (2026-10-14):
@@ -219,13 +220,13 @@ Full researcher profile: metrics, identifiers, primary affiliation, authorship p
 | `id`, `_links.self`, `preferred_name`, `given_names`, `family_name` | | As on the list. |
 | `name_variations` | string[] | Always `[]`: no source column is read. |
 | `name_signature` | string \| null | From the `signatures` join. |
-| `identifiers` | object | See [Identifiers](#identifiers-on-person-payloads). The detail also reads `lattes_id` and `scopus_id`. |
+| `identifiers` | object | See [Identifiers](#identifiers-on-person-payloads). |
 | `is_verified` | boolean | |
 | `metrics.works_count` | integer | `persons.total_works`. |
 | `metrics.latest_publication_year` | integer \| null | |
 | `created_at` / `updated_at` | ISO date-time | |
 
-**`primary_affiliation`** is a compact stub (object \| null): `{ id, name, type, country_code, _links.self → /institutions/{id} }`. It is the organization most often attached to this person's authorships, and `null` when there is none. `name` can be a raw affiliation string. Fetch `/institutions/{id}` for the full record.
+**`primary_affiliation`** is a compact stub (object \| null): `{ id, name, type, country_code, _links.self → /institutions/{id} }`. It is the organization attached to most of this person's works (distinct works, ties by the lower organization id), and `null` when there is none. `name` can be a raw affiliation string. Fetch `/institutions/{id}` for the full record.
 
 **`authorship_profile`**
 
@@ -241,7 +242,7 @@ Full researcher profile: metrics, identifiers, primary affiliation, authorship p
 
 **`subject_expertise[]`**: top 10 subjects of the person's works: `{ subject_id, term, vocabulary, works_count }`. The same concept can appear under several vocabularies.
 
-**`top_collaborators[]`**: top 10 co-contributors by shared works: `{ person_id, preferred_name, shared_works_count }`.
+**`top_collaborators[]`**: top 10 co-contributors by shared works, ties by person id (the order of [`/persons/{id}/collaborators`](./collaborations.md)): `{ person_id, preferred_name, shared_works_count }`.
 
 **`recent_works[]`**: up to 10 works, **one row per work**. They are ordered by the year of the shown publication, newest first with NULL years last, then by work id.
 
@@ -262,7 +263,7 @@ Full researcher profile: metrics, identifiers, primary affiliation, authorship p
 **Notes**
 
 - 404: `{ status:"error", code:"NOT_FOUND", message:"Person with ID … not found", meta:{ id, request } }`.
-- `primary_affiliation`, `subject_expertise` and `top_collaborators` degrade to `null`/`[]` if their query fails or exceeds its budget. The rest of the profile is still returned.
+- `primary_affiliation`, `subject_expertise` and `top_collaborators` degrade to `null`/`[]` if their query fails or exceeds its budget; the block is named in `meta.degraded_blocks` (e.g. `["top_collaborators"]`) and the profile is not cached, so the next request retries. The rest of the profile is still returned. A complete profile is cached for 2 h (`person:v6`).
 - For the full paginated list of works, use `/persons/{id}/works`.
 
 ---
@@ -277,7 +278,7 @@ Every work the person contributed to, in any role, paginated with **one row per 
 |---|---|---|---|---|
 | `page` / `limit` / `offset` | integer | 1 / 10 / — | `limit` 1–100 | Pagination. |
 | `role` | string | — | `AUTHOR` \| `EDITOR` \| `TRANSLATOR` \| `REVIEWER` (case-insensitive) | Keep works where the person holds this role. `authorship.roles` still lists every role the person holds. |
-| `year_from` / `year_to` | integer | — | ≥ 1000 | Inclusive bounds: keep works with a publication dated in the range, and show one of those publications ([shown publication](../00-conventions.md#publication-shown-for-a-work)). A publication without a year counts as year 0: `year_from` excludes it, while `year_to` alone keeps it. |
+| `year_from` / `year_to` | integer | — | ≥ 1000 | Inclusive bounds: keep works with a publication dated in the range, and show one of those publications ([shown publication](../00-conventions.md#publication-shown-for-a-work)). A publication without a year never matches either bound, as on `/works`. |
 | `cited_by_min` / `cited_by_max` | integer | — | ≥ 0 | Inclusive bounds on `works.citation_count` (aliases `citation_count_min` / `citation_count_max`). |
 | `sort_by` | string | `publication_year` | `cited_by_count`, `references_count`, `publication_year` (aliases `citation_count`, `reference_count`, `year`) | Primary sort key. Invalid → 400. |
 | `sort_order` | string | `DESC` | `ASC` \| `DESC` | Direction. On the year sort, works without a year come last in both directions. The citation and reference sorts break ties on year (newest first, NULL last), then on work id `DESC`. |
