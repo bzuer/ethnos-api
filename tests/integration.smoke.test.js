@@ -893,7 +893,10 @@ describe('Integration smoke (real DB)', () => {
     });
 
     test('a year bound on the works of a person keeps every work with a publication in the range', async () => {
-      const bounded = assertSuccess(await fetchJson('/persons/10661218/works?year_from=2000&year_to=2010&limit=100'), 'bounded person works');
+      const ranking = assertSuccess(await fetchJson('/metrics/persons?limit=20'), 'metrics/persons').data;
+      const person = ranking.find((row) => row.timespan.first_publication_year <= 2000 && row.timespan.latest_publication_year >= 2010);
+      assert.ok(person, 'a ranked person published from 2000 to 2010');
+      const bounded = assertSuccess(await fetchJson(`/persons/${person.person_id}/works?year_from=2000&year_to=2010&limit=100`), 'bounded person works');
       assert.ok(bounded.data.length > 0);
       assert.ok(bounded.data.every((row) => row.publication_year >= 2000 && row.publication_year <= 2010));
     });
