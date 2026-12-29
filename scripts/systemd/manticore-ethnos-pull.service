@@ -9,6 +9,7 @@ Type=oneshot
 User=manticore
 Group=manticore
 ExecStart=/usr/local/bin/manticore-ethnos-pull --prod
+SuccessExitStatus=75
 TimeoutStartSec=3600
 Nice=19
 IOSchedulingClass=idle

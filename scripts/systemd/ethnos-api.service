@@ -1,7 +1,7 @@
 [Unit]
 Description=Ethnos API
-After=network-online.target mariadb.service redis-server.service
-Wants=network-online.target
+After=network-online.target mariadb.service redis-server.service manticore.service
+Wants=network-online.target manticore.service
 
 [Service]
 Type=simple

@@ -9,6 +9,8 @@ ENV_FILE="/etc/node-backend.env"
 # `dev` below is the action that starts a watch server; --dev is the host role.
 # shellcheck source=scripts/lib/host-role.sh
 source "$ROOT_DIR/scripts/lib/host-role.sh"
+# shellcheck source=scripts/lib/npm.sh
+source "$ROOT_DIR/scripts/lib/npm.sh"
 resolve_host_role "$@" || exit 2
 ACTION="${HOST_ARGS[0]:-}"
 
@@ -39,24 +41,26 @@ refuse_occupied_port() {
 }
 
 install_dependencies() {
-  npm install --include=dev --no-fund
+  npm_install_locked
 }
 
 run_docs_cache() {
-  npm run docs:generate >/dev/null 2>&1 || true
+  npm_scrubbed run docs:generate >/dev/null 2>&1 || true
 }
 
-# The dev server binds the same loopback port the vhost proxies to, so a running
-# nginx fronts it exactly as it fronts production. Missing config is reported,
-# never installed here: writing to /etc is a deliberate step, not a side effect
-# of starting a dev server.
+# On the port the vhost proxies to (PORT of the env file), a running nginx fronts
+# the dev server exactly as it fronts production; on another PORT it answers on
+# loopback only. Missing config is reported, never installed here: writing to
+# /etc is a deliberate step, not a side effect of starting a dev server.
 report_public_entry() {
-  local public_port upstream_port conf
+  local vhost_port="$1" public_port upstream_port conf
   public_port="${NGINX_PUBLIC_PORT:-1211}"
   upstream_port="${PORT:-1201}"
   conf="${NGINX_API_CONF:-/etc/nginx/conf.d/ethnos-api.conf}"
 
-  if [ -r "$conf" ] && systemctl is-active --quiet nginx 2>/dev/null; then
+  if [ "$upstream_port" != "$vhost_port" ]; then
+    echo "dev server on http://127.0.0.1:${upstream_port} (nginx proxies ${public_port} to ${vhost_port}, not to it)"
+  elif [ -r "$conf" ] && systemctl is-active --quiet nginx 2>/dev/null; then
     echo "API published at http://localhost:${public_port} (nginx → 127.0.0.1:${upstream_port})"
   else
     echo "nginx vhost not active (${conf}); the API answers only on 127.0.0.1:${upstream_port}" >&2
@@ -70,17 +74,20 @@ case "$ACTION" in
     clean_workspace
     install_dependencies
     run_docs_cache
-    npm run test
+    npm_scrubbed run test
     ;;
   dev)
     [ "$HOST_ROLE" = dev ] || { echo "the watch server runs only on the dev host" >&2; exit 2; }
     require_env_file
+    caller_port="${PORT-}"
     set -a; . "$ENV_FILE"; set +a
+    vhost_port="${PORT:-1201}"
+    [ -z "$caller_port" ] || PORT="$caller_port"
     refuse_occupied_port
     clean_workspace
     install_dependencies
     run_docs_cache
-    report_public_entry
+    report_public_entry "$vhost_port"
     exec npm run dev:server
     ;;
   deploy)

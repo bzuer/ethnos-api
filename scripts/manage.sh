@@ -14,6 +14,8 @@ NGINX_RENDER="$ROOT_DIR/scripts/nginx/render-config.sh"
 
 # shellcheck source=scripts/lib/host-role.sh
 source "$ROOT_DIR/scripts/lib/host-role.sh"
+# shellcheck source=scripts/lib/npm.sh
+source "$ROOT_DIR/scripts/lib/npm.sh"
 
 # nginx owns every port a client reaches; the API process listens on loopback
 # only. PUBLIC_PORT is what consumers call, UPSTREAM_PORT is what node binds.
@@ -64,6 +66,36 @@ as_root() {
   fi
 }
 
+# The password reaches the client through an option file read from a pipe: never
+# on its command line, where every local account can read it, and never on disk.
+db_password_option() {
+  local password="${DB_PASSWORD:-}"
+  password="${password//\\/\\\\}"
+  password="${password//\"/\\\"}"
+  printf '[client]\npassword="%s"\n' "$password"
+}
+
+db_client() {
+  local client db_host="${DB_HOST:-localhost}"
+  [ "$db_host" = "localhost" ] && db_host="127.0.0.1"
+  client=$(command -v mariadb || command -v mysql || true)
+  if [ -z "$client" ]; then
+    err "No MariaDB/MySQL client available"
+    return 1
+  fi
+  "$client" --defaults-extra-file=<(db_password_option) -h "$db_host" -P "${DB_PORT:-3306}" \
+    -u "${DB_USER:-}" -D "${DB_NAME:-data}" "$@"
+}
+
+redis_cli() {
+  local cli=(redis-cli -h "${REDIS_HOST:-localhost}" -p "${REDIS_PORT:-6379}")
+  if [ -n "${REDIS_PASSWORD:-}" ]; then
+    REDISCLI_AUTH="$REDIS_PASSWORD" "${cli[@]}" "$@"
+  else
+    "${cli[@]}" "$@"
+  fi
+}
+
 # The API runs as exactly one unit, and it is the system unit. A second
 # ethnos-api.service in the user scope races it for the application port.
 stray_user_unit_present() {
@@ -85,33 +117,26 @@ remove_stray_user_unit() {
 
 check_mariadb() {
   step "MariaDB"
-  local db_host="${DB_HOST:-localhost}"
-  [ "$db_host" = "localhost" ] && db_host="127.0.0.1"
 
   if ! ss -lnt | grep -q ":${DB_PORT:-3306} " 2>/dev/null; then
     err "MariaDB is not listening on port ${DB_PORT:-3306}"
     return 1
   fi
 
-  local db_client
-  db_client=$(command -v mariadb || command -v mysql || true)
-  if [ -z "$db_client" ]; then
-    err "No MariaDB/MySQL client available"
-    return 1
-  fi
-
-  if ! "$db_client" -h "$db_host" -P "${DB_PORT:-3306}" -u "${DB_USER}" \
-    --password="${DB_PASSWORD}" -D "${DB_NAME:-data}" -e "SELECT 1" &>/dev/null; then
-    err "MariaDB connection failed"
+  local failure
+  if ! failure=$(db_client -e "SELECT 1" 2>&1 >/dev/null); then
+    err "MariaDB connection failed${failure:+: $failure}"
     return 1
   fi
 
   log "MariaDB OK (port ${DB_PORT:-3306}, database ${DB_NAME:-data})"
 }
 
+# Redis belongs to the host: a stopped local server is started through its
+# system unit, never as a daemon of the caller (which would ignore /etc/redis and
+# hold the port against redis-server.service).
 check_redis() {
   step "Redis"
-  local redis_host="${REDIS_HOST:-localhost}"
   local redis_port="${REDIS_PORT:-6379}"
 
   if [ "${REDIS_DISABLED:-false}" = "true" ]; then
@@ -119,25 +144,27 @@ check_redis() {
     return 0
   fi
 
-  if ! ss -lnt | grep -q ":${redis_port} " 2>/dev/null; then
-    warn "Redis not listening on port $redis_port — attempting start"
-    if command -v redis-server >/dev/null 2>&1; then
-      redis-server --daemonize yes --port "$redis_port" --bind 127.0.0.1 ::1 2>/dev/null || true
-      sleep 1
-    fi
-    if ! ss -lnt | grep -q ":${redis_port} " 2>/dev/null; then
-      err "Redis failed to start on port $redis_port"
-      return 1
-    fi
+  if ! command -v redis-cli >/dev/null 2>&1; then
+    err "redis-cli not found — install redis-tools"
+    return 1
   fi
 
-  if command -v redis-cli >/dev/null 2>&1; then
-    local pong
-    pong=$(redis-cli -h "$redis_host" -p "$redis_port" PING 2>/dev/null || true)
-    if [ "$pong" != "PONG" ]; then
-      err "Redis PING failed (got: $pong)"
-      return 1
-    fi
+  if ! ss -lnt | grep -q ":${redis_port} " 2>/dev/null; then
+    case "${REDIS_HOST:-localhost}" in
+      localhost|127.*|::1)
+        if systemctl cat redis-server.service >/dev/null 2>&1; then
+          warn "Redis not listening on port $redis_port — starting redis-server.service"
+          as_root systemctl start redis-server.service || true
+          sleep 1
+        fi ;;
+    esac
+  fi
+
+  local pong
+  pong=$(redis_cli PING 2>&1 || true)
+  if [ "$pong" != "PONG" ]; then
+    err "Redis PING failed (got: ${pong:-no answer}) — check: sudo systemctl status redis-server"
+    return 1
   fi
 
   log "Redis OK (port $redis_port)"
@@ -373,30 +400,71 @@ API_CACHE_PREFIXES=(
   search signature signatures subject subjects top_collaborations venue venues work works
 )
 
+# One SCAN step per call, deleted inside Redis: the keys (JSON, raw query text)
+# never pass through a shell or xargs, so quotes, spaces and newlines in them
+# cannot leave an entry behind.
+REDIS_UNLINK_STEP='local r = redis.call("SCAN", ARGV[1], "MATCH", ARGV[2], "COUNT", 1000)
+if #r[2] > 0 then redis.call("UNLINK", unpack(r[2])) end
+return {r[1], #r[2]}'
+
+unlink_redis_keys() {
+  local pattern="$1" cursor=0 total=0 reply
+  local step_reply=$'^([0-9]+)\n([0-9]+)$'
+  while :; do
+    reply=$(redis_cli EVAL "$REDIS_UNLINK_STEP" 0 "$cursor" "$pattern" 2>&1) || true
+    if ! [[ "$reply" =~ $step_reply ]]; then
+      err "Redis did not delete ${pattern}: ${reply:-no answer}"
+      return 1
+    fi
+    cursor="${BASH_REMATCH[1]}"
+    total=$((total + BASH_REMATCH[2]))
+    [ "$cursor" = 0 ] && break
+  done
+  echo "$total"
+}
+
+# A response cached before a person was hidden keeps linking to them until it is
+# deleted, so a key left behind is an error, not a warning.
 clear_caches() {
-  if command -v redis-cli >/dev/null 2>&1 && [ "${REDIS_DISABLED:-false}" != "true" ]; then
-    local cli=(redis-cli -h "${REDIS_HOST:-localhost}" -p "${REDIS_PORT:-6379}")
-    [ -n "${REDIS_PASSWORD:-}" ] && cli+=(-a "$REDIS_PASSWORD" --no-auth-warning)
-    local prefix
+  local failed=0 prefix count total=0 d
+  if [ "${REDIS_DISABLED:-false}" = "true" ]; then
+    log "Redis disabled by config; no shared cache to clear"
+  elif ! command -v redis-cli >/dev/null 2>&1; then
+    err "redis-cli not found; the API cache was not cleared"
+    failed=1
+  else
     for prefix in "${API_CACHE_PREFIXES[@]}"; do
-      "${cli[@]}" --scan --pattern "${prefix}:*" 2>/dev/null \
-        | xargs -r -n 500 "${cli[@]}" UNLINK >/dev/null 2>&1 || true
+      if count=$(unlink_redis_keys "${prefix}:*"); then
+        total=$((total + count))
+      else
+        failed=1
+      fi
     done
+    if [ "$failed" -eq 0 ]; then
+      log "Deleted ${total} cached API entries"
+    else
+      err "The API cache was not fully cleared; cached responses can still be served (a running API without Redis caches in memory until it restarts)"
+    fi
   fi
-  local d
   for d in node_modules/.cache .tmp tmp temp logs/cache; do
     [ -d "$ROOT_DIR/$d" ] && rm -rf "${ROOT_DIR:?}/$d" 2>/dev/null || true
   done
+  return "$failed"
 }
 
 install_deps() {
-  log "Installing dependencies"
-  npm install --include=dev --no-fund --prefer-offline 2>&1 | tail -3
+  log "Installing dependencies (package-lock.json)"
+  npm_install_locked 2>&1 | tail -5
 }
 
 generate_docs() {
   log "Generating documentation"
-  npm run docs:generate >/dev/null 2>&1 || warn "Swagger generation failed"
+  npm_scrubbed run docs:generate >/dev/null 2>&1 || warn "Swagger generation failed"
+}
+
+run_unit_tests() {
+  step "Test suite"
+  npm_scrubbed run test 2>&1
 }
 
 # ─── Validation summary ─────────────────────────────────────────────────────
@@ -405,15 +473,14 @@ generate_docs() {
 # the operator adds them, it answers 500 on every person and work page.
 REQUIRED_DB_COLUMNS=(persons.profile_hidden)
 
+# Prints the missing columns (empty when none); fails when the schema cannot be
+# read at all, which must never pass for "nothing missing" nor for "all missing".
 missing_db_columns() {
-  local db_client db_host="${DB_HOST:-localhost}" entry found missing=()
-  [ "$db_host" = "localhost" ] && db_host="127.0.0.1"
-  db_client=$(command -v mariadb || command -v mysql || true)
+  local entry found missing=()
   for entry in "${REQUIRED_DB_COLUMNS[@]}"; do
-    found=$("$db_client" -h "$db_host" -P "${DB_PORT:-3306}" -u "${DB_USER}" --password="${DB_PASSWORD}" \
-      -D "${DB_NAME:-data}" --batch --skip-column-names \
-      -e "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${entry%%.*}' AND COLUMN_NAME = '${entry#*.}'" \
-      2>/dev/null || echo 0)
+    found=$(db_client --batch --skip-column-names \
+      -e "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${entry%%.*}' AND COLUMN_NAME = '${entry#*.}'") \
+      || return 1
     [ "$found" = 1 ] || missing+=("$entry")
   done
   echo "${missing[*]:-}"
@@ -421,7 +488,10 @@ missing_db_columns() {
 
 require_db_schema() {
   local missing
-  missing=$(missing_db_columns)
+  if ! missing=$(missing_db_columns); then
+    err "Cannot read the database schema (information_schema); the running API was left untouched."
+    return 1
+  fi
   if [ -n "$missing" ]; then
     err "The database lacks ${missing}, which this API version reads; the operator applies database/required_objects.sql first. The running API was left untouched."
     return 1
@@ -459,8 +529,10 @@ validate_all() {
   done
 
   local missing_columns
-  missing_columns=$(missing_db_columns)
-  if [ -z "$missing_columns" ]; then
+  if ! missing_columns=$(missing_db_columns); then
+    echo -e "  [FAIL] database schema: cannot query information_schema"
+    fail=$((fail + 1))
+  elif [ -z "$missing_columns" ]; then
     echo -e "  [OK] database schema (${REQUIRED_DB_COLUMNS[*]})"
     ok=$((ok + 1))
   else
@@ -546,25 +618,37 @@ validate_all() {
 
 # ─── Commands ────────────────────────────────────────────────────────────────
 
-cmd_restart() {
-  step "Restart"
-  load_env
-  require_db_schema
-
-  ensure_nginx
-
+stop_api() {
   log "Stopping API"
   as_root systemctl stop "$SERVICE_NAME" || true
   kill_rogue_api_processes
+}
 
-  clean_repo_logs
-  clear_caches
-  install_deps
-  generate_docs
-
+# Everything that can fail without touching the running API comes first: the
+# database and Redis checks, the dependency install, the docs and (on deploy) the
+# unit tests. The API is stopped only once they pass, and the cache is cleared
+# only after it is back up, so a failed run leaves the old API serving.
+prepare_release() {
   check_mariadb
+  require_db_schema
   check_redis
+  if ! install_deps; then
+    err "Dependency install failed; the running API was left untouched"
+    return 1
+  fi
+  generate_docs
+}
+
+cmd_restart() {
+  step "Restart"
+  load_env
+  prepare_release
+  ensure_nginx
+
+  stop_api
+  clean_repo_logs
   check_api
+  clear_caches || true
 
   validate_all
 }
@@ -572,29 +656,17 @@ cmd_restart() {
 cmd_deploy() {
   step "Deploy"
   load_env
-  require_db_schema
-
-  ensure_nginx
-
-  log "Stopping API"
-  as_root systemctl stop "$SERVICE_NAME" || true
-  kill_rogue_api_processes
-
-  clean_repo_logs
-  clear_caches
-  install_deps
-  generate_docs
-
-  check_mariadb
-  check_redis
-
-  step "Test suite"
-  if ! npm run test 2>&1; then
-    err "Unit tests failed — deploy aborted before the API was started"
+  prepare_release
+  if ! run_unit_tests; then
+    err "Unit tests failed; deploy aborted and the running API was left untouched"
     return 1
   fi
+  ensure_nginx
 
+  stop_api
+  clean_repo_logs
   check_api
+  clear_caches || true
 
   validate_all
 }
@@ -612,8 +684,7 @@ cmd_start() {
 cmd_stop() {
   load_env
   step "Stopping API"
-  as_root systemctl stop "$SERVICE_NAME" || true
-  kill_rogue_api_processes
+  stop_api
   log "API stopped"
 }
 
@@ -627,7 +698,7 @@ cmd_cache_clear() {
   load_env
   step "Clearing API caches"
   clear_caches
-  log "API cache prefixes cleared; search analytics and the root snapshot are kept"
+  log "Search analytics and the root snapshot are kept"
 }
 
 cmd_nginx() {
@@ -672,9 +743,17 @@ cmd_systemd_install() {
   as_root install -m 0644 -o root -g root "$rendered" "$SYSTEM_UNIT" || { rm -f "$rendered"; return 1; }
   rm -f "$rendered"
   as_root systemctl daemon-reload
-  as_root systemctl enable "$SERVICE_NAME"
 
-  log "Installed $SERVICE_NAME → $SYSTEM_UNIT (runs as $run_user)"
+  # Production serves from boot; the dev server runs the API on demand.
+  if [ "$HOST_ROLE" = prod ]; then
+    as_root systemctl enable "$SERVICE_NAME"
+    log "Installed $SERVICE_NAME → $SYSTEM_UNIT (runs as $run_user), enabled at boot"
+  else
+    if systemctl is-enabled --quiet "$SERVICE_NAME" 2>/dev/null; then
+      as_root systemctl disable "$SERVICE_NAME"
+    fi
+    log "Installed $SERVICE_NAME → $SYSTEM_UNIT (runs as $run_user), not started at boot on $HOST_ROLE: run scripts/manage.sh start"
+  fi
 }
 
 cmd_uninstall() {
@@ -682,8 +761,7 @@ cmd_uninstall() {
   load_env
 
   step "Stopping API"
-  as_root systemctl stop "$SERVICE_NAME" || true
-  kill_rogue_api_processes
+  stop_api
 
   step "Removing systemd service"
   remove_stray_user_unit
@@ -705,7 +783,7 @@ cmd_uninstall() {
   fi
 
   step "Clearing caches and logs"
-  clear_caches
+  clear_caches || true
   clean_repo_logs
 
   step "Removing nginx vhost"
@@ -733,7 +811,7 @@ cmd_uninstall() {
 
 cmd_test_endpoints() {
   log "Running endpoint test suite"
-  npm run test
+  npm_scrubbed run test
 }
 
 cmd_test_data() {
@@ -744,21 +822,9 @@ cmd_test_data() {
     return 1
   fi
 
-  local db_client
-  db_client=$(command -v mariadb || command -v mysql || true)
-  if [ -z "$db_client" ]; then
-    err "No database client available"
-    return 1
-  fi
-
-  local db_host="${DB_HOST:-localhost}"
-  [ "$db_host" = "localhost" ] && db_host="127.0.0.1"
-
   log "Validating database structures"
   local output
-  output=$("$db_client" -h "$db_host" -P "${DB_PORT:-3306}" \
-    -u "${DB_USER}" --password="${DB_PASSWORD}" \
-    -D "${DB_NAME:-data}" --batch --skip-column-names < "$precheck_sql") || {
+  output=$(db_client --batch --skip-column-names < "$precheck_sql") || {
     err "Precheck SQL execution failed"
     return 1
   }
@@ -788,11 +854,14 @@ Ethnos API — unified control script
 Usage: manage.sh <command> [options] [--dev|--prod]
 
 The host role defaults to ETHNOS_HOST_ROLE in /etc/node-backend.env; a flag that
-contradicts it is refused. It decides the nginx listen default (loopback on dev).
+contradicts it is refused. It decides the nginx listen default (loopback on dev)
+and whether the API unit starts at boot (prod only).
 
 Lifecycle (with automatic infrastructure verification):
-  deploy              Full deploy: stop API → clean → deps → docs → test → nginx → start + validate
-  restart             Restart: stop API → clean → deps → docs → verify infra → nginx → start + validate
+  deploy              Full deploy: verify infra → deps → docs → test → nginx → stop API → start →
+                      clear the API cache → validate (a failure before the stop leaves the API serving)
+  restart             Restart: verify infra → deps → docs → nginx → stop API → start →
+                      clear the API cache → validate
   start               Verify all infrastructure, install/repair the nginx vhost, start API, validate
   stop                Stop API service and kill rogue processes (nginx keeps the public port)
   status              Validate all infrastructure and report (never writes to /etc)
@@ -805,7 +874,8 @@ Nginx (the API is only ever published through it):
 
 Systemd:
   systemd:install     Install the system unit /etc/systemd/system/ethnos-api.service (needs sudo;
-                      removes any user-scope copy — the API runs as exactly one system unit)
+                      removes any user-scope copy — the API runs as exactly one system unit);
+                      enabled at boot on prod only, the dev server starts it on demand
   uninstall           Stop all processes, remove service, vhost, deps, caches, and generated files
 
 Test:

@@ -26,9 +26,17 @@ fi
 OUTPUT_PATH="${HOST_ARGS[1]:-backups/data.schema.$(date +%Y-%m-%d).sql}"
 mkdir -p "$(dirname "$OUTPUT_PATH")"
 
+# The dump goes to a temporary file beside the target and replaces it only when
+# complete, so a failed run never truncates the snapshot of record.
+partial="$(mktemp "$(dirname "$OUTPUT_PATH")/.$(basename "$OUTPUT_PATH").XXXXXX")"
+trap 'rm -f "$partial"' EXIT
+
 mysqldump -d --routines --events --order-by-primary --single-transaction \
   --compact --skip-comments --skip-tz-utc --default-character-set=utf8mb4 \
-  "$DB_NAME" > "$OUTPUT_PATH"
+  "$DB_NAME" > "$partial"
+[ -s "$partial" ] || { echo "mysqldump wrote nothing; $OUTPUT_PATH left as it was" >&2; exit 1; }
+chmod 0644 "$partial"
+mv -f "$partial" "$OUTPUT_PATH"
 
 printf 'Schema dump written to %s (%d lines).\n' \
   "$OUTPUT_PATH" "$(wc -l < "$OUTPUT_PATH")"

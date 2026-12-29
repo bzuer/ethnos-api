@@ -41,7 +41,7 @@ sudo scripts/manticore/reindex.sh init
 
 ```bash
 git clone https://github.com/bzuer/ethnos_api api && cd api
-npm install --include=dev
+npm ci --include=dev
 ```
 
 2. Create the runtime environment file `/etc/node-backend.env` (the single source of truth; never commit it). It holds the database connection (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`), Redis (`REDIS_HOST`, `REDIS_PORT`, `REDIS_PASSWORD`), Manticore (`MANTICORE_HOST`, `MANTICORE_PORT`), the listeners (`PORT`, default `1201`; `API_BIND_HOST`, default `127.0.0.1`; `NGINX_PUBLIC_PORT`, default `1211`; `NGINX_LISTEN_ADDRESS`), `CORS_ORIGINS`, the host role (`ETHNOS_HOST_ROLE`: `dev` for the server that holds the MariaDB master and builds the search index, also the choice for a single server; `prod` for a replica that pulls the built index), and at least one access key (`API_KEY`). Keep it readable only by its owner and group:
@@ -58,7 +58,7 @@ sudo mariadb -e "CREATE USER IF NOT EXISTS '${DB_USER}'@'localhost' IDENTIFIED B
 sudo mariadb -e "GRANT SELECT ON ${DB_NAME}.* TO '${DB_USER}'@'localhost';"
 ```
 
-4. Install the system unit and the nginx vhost, then start:
+4. Install the system unit and the nginx vhost, then start (the unit starts at boot only where `ETHNOS_HOST_ROLE=prod`; a dev server runs the API on demand with `scripts/manage.sh start` / `stop`):
 
 ```bash
 scripts/manage.sh systemd:install
@@ -71,9 +71,10 @@ scripts/manage.sh start
 `scripts/manage.sh` verifies and repairs the infrastructure (MariaDB, Redis, nginx, the API unit) on every command:
 
 - `start` / `stop` / `restart` / `status`
-- `deploy`: stop, clean, install dependencies, generate the OpenAPI documents, run the unit tests (a failure aborts), install the vhost, start and validate
+- `deploy`: check MariaDB, the schema and Redis, install the dependencies of `package-lock.json`, generate the OpenAPI documents and run the unit tests while the running API keeps serving (any failure aborts and leaves it untouched), then install the vhost, stop, start, clear the API cache and validate; `restart` is the same without the tests
+- `cache:clear`: delete the API's cache entries in Redis (after hiding a person, for instance); search analytics and the root snapshot are kept
 - `nginx` (or `nginx --print` to review the rendered vhost without root)
-- `systemd:install`
+- `systemd:install` (enabled at boot on `prod` only)
 - `test --endpoints` (unit suite) / `test --data` (read-only structural precheck)
 
 Manticore is not checked by `manage.sh`; verify it with `systemctl status manticore` and `GET /search/health`, and rebuild the index operator-side with `scripts/manticore/reindex.sh` (`delta` within 48 hours of any data change, `all` for a full rebuild). On a host whose role is `prod` the same command pulls the index built on the dev server instead of rebuilding it (see `scripts/manticore/pull-index.sh`).

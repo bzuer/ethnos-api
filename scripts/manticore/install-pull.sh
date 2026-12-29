@@ -17,6 +17,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PULL_DIR="/var/lib/manticore/pull"
 UNIT="/etc/systemd/system/manticore-ethnos-pull.service"
+TIMER="/etc/systemd/system/manticore-ethnos-pull.timer"
 HELPER="/usr/local/bin/manticore-ethnos-pull"
 
 # shellcheck source=scripts/lib/host-role.sh
@@ -27,9 +28,10 @@ resolve_host_role "$@" || exit 2
 set -- ${HOST_ARGS[@]+"${HOST_ARGS[@]}"}
 
 if [ "${1:-}" = "--uninstall" ]; then
-  rm -f "$UNIT" "$HELPER" "$PULL_DIR/id_ed25519" "$PULL_DIR/known_hosts"
+  systemctl disable --now "$(basename "$TIMER")" 2>/dev/null || true
+  rm -f "$TIMER" "$UNIT" "$HELPER" "$PULL_DIR/id_ed25519" "$PULL_DIR/known_hosts"
   systemctl daemon-reload
-  echo "removed the index pull; $PULL_DIR/incoming is left in place"
+  echo "removed the index pull and its timer; $PULL_DIR/incoming is left in place"
   exit 0
 fi
 

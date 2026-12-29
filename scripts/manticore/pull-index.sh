@@ -8,6 +8,10 @@
 #   manticore-ethnos-pull --fetch-only  copy and verify only; nothing goes live
 #   manticore-ethnos-pull --check       report which tables differ from the source
 #
+# Exit 75 means "try later": another build or pull holds the lock, or the dev
+# server does not answer (it runs on demand). The unit counts it as success;
+# every other failure, a failed verification above all, stays a failure.
+#
 # searchd accepts a truncated data file as a successful rotation and silently
 # loses matches, so no file reaches the data directory before the whole set has
 # passed a checksum comparison against the source.
@@ -64,6 +68,13 @@ exec 9>"$LOCK_FILE"
 flock -n 9 || { echo "[pull] another index build or pull holds $LOCK_FILE" >&2; exit 75; }
 
 source_rsync() { rsync -e "$SSH_COMMAND" --timeout=120 "$@"; }
+
+SOURCE_HOST="${SOURCE#*@}"
+SOURCE_HOST="${SOURCE_HOST%%:*}"
+if ! timeout 10 bash -c 'exec 3<>"/dev/tcp/$1/22"' _ "$SOURCE_HOST" 2>/dev/null; then
+  log "the dev server ($SOURCE_HOST:22) does not answer; the local index stays as it is"
+  exit 75
+fi
 
 fetch_headers() {
   local dest="$1" t filters=()

@@ -28,14 +28,26 @@ DATA_DIR="${MANTICORE_DATA_DIR:-/var/lib/manticore/ethnos}"
 [ -f "$SRC" ] || { echo "missing source config: $SRC" >&2; exit 1; }
 [ -f "$ENV_FILE" ] || { echo "missing env file: $ENV_FILE" >&2; exit 1; }
 
-PASS="$(grep -E '^DB_PASSWORD=' "$ENV_FILE" | head -1 | cut -d= -f2-)"
+# Read the value the way the other scripts and systemd do (export prefix, quotes),
+# in a child shell so nothing else of the file reaches this one.
+PASS="$(bash -c 'unset DB_PASSWORD; set -a; . "$1" >/dev/null 2>&1 || exit 1; printf "%s" "${DB_PASSWORD-}"' _ "$ENV_FILE")" \
+  || { echo "cannot read $ENV_FILE" >&2; exit 1; }
 [ -n "$PASS" ] || { echo "DB_PASSWORD not found in $ENV_FILE" >&2; exit 1; }
+# `#` opens a comment in a Manticore config value unless escaped.
+PASS="${PASS//\#/\\#}"
 
 content="$(cat "$SRC")"
 content="${content//__DB_PASSWORD__/$PASS}"
-printf '%s\n' "$content" > "$DEST"
-chmod 640 "$DEST"
-chown root:manticore "$DEST" 2>/dev/null || true
+
+# mktemp creates the file 0600, so the password is never readable by others; it
+# takes its final owner and mode before one rename replaces the live config.
+rendered="$(mktemp "${DEST}.XXXXXX")"
+trap 'rm -f "$rendered"' EXIT
+printf '%s\n' "$content" > "$rendered"
+chown root:manticore "$rendered" 2>/dev/null || true
+chmod 640 "$rendered"
+mv -f "$rendered" "$DEST"
+trap - EXIT
 
 mkdir -p "$DATA_DIR" /var/log/manticore /run/manticore
 chown -R manticore:manticore "$DATA_DIR" /var/log/manticore /run/manticore 2>/dev/null || true
