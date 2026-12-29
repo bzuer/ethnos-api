@@ -4,9 +4,7 @@ const { logger } = require('../middleware/errorHandler');
 const { createPagination, normalizePagination } = require('../utils/pagination');
 const { formatPersonDetails, formatPersonListItem } = require('../dto/person.dto');
 const { authorshipRoleOrderSql, toOptionalInteger } = require('../dto/helpers');
-const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
-
-const escapeLikeTerm = (value) => String(value).replace(/[\\%_]/g, (ch) => `\\${ch}`);
+const { withTimeout, isStatementTimeout, latestPublicationJoin, escapeLikeTerm } = require('../utils/db');
 
 const toVerifiedFlag = (value) => {
   if (value === true || value === 'true' || value === '1' || value === 1) return 1;

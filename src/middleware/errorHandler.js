@@ -2,6 +2,7 @@ const path = require('path');
 const winston = require('winston');
 const DailyRotateFile = require('winston-daily-rotate-file');
 const { buildErrorResponse, ERROR_CODES } = require('../utils/responseBuilder');
+const { isStatementTimeout } = require('../utils/db');
 
 const escapeRegExp = (str) => str.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
 
@@ -288,14 +289,10 @@ const httpStatusOf = (err) => {
   return null;
 };
 
-const isStatementTimeoutError = (err) => {
-  const src = err.original || err.parent || err;
-  return src.code === 'ER_STATEMENT_TIMEOUT' || src.errno === 1969 || /max_statement_time/i.test(String(err.message || ''));
-};
 
 const normalizeError = (err) => {
   if (err.isOperational) return err;
-  if (isStatementTimeoutError(err)) {
+  if (isStatementTimeout(err)) {
     return new AppError('The query exceeded its time budget; narrow the filters or request a shallower page', 503, ERROR_CODES.TIMEOUT);
   }
   const status = httpStatusOf(err);
@@ -345,57 +342,10 @@ const notFoundHandler = (req, res, next) => {
   next(err);
 };
 
-const handleError = (res, error) => {
-  logger.error('Controller Error:', {
-    message: error.message,
-    stack: error.stack,
-    name: error.name
-  });
-
-  if (res && typeof res.fail === 'function') {
-    if (error.name === 'ValidationError') {
-      return res.fail('Validation failed', {
-        statusCode: 400,
-        code: ERROR_CODES.VALIDATION,
-        meta: { details: sanitizePathString(error.message || 'Validation failed') }
-      });
-    }
-
-    if (error.code === 'ER_NO_SUCH_TABLE' || error.code === 'ER_BAD_TABLE_ERROR') {
-      return res.fail('Database schema issue', {
-        statusCode: 500,
-        code: ERROR_CODES.INTERNAL,
-        meta: { reason: 'Table not found or database schema issue' }
-      });
-    }
-
-    return res.fail(
-      process.env.NODE_ENV === 'development'
-        ? sanitizePathString(error.message || 'Unexpected error')
-        : 'Something went wrong',
-      {
-        statusCode: 500,
-        code: ERROR_CODES.INTERNAL
-      }
-    );
-  }
-
-  const fallbackPayload = buildErrorResponse({
-    status: 'error',
-    message: process.env.NODE_ENV === 'development'
-      ? sanitizePathString(error.message || 'Unexpected error')
-      : 'Something went wrong',
-    code: ERROR_CODES.INTERNAL
-  });
-
-  return res.status(500).json(fallbackPayload);
-};
-
 module.exports = {
   AppError,
   globalErrorHandler,
   catchAsync,
   notFoundHandler,
   logger,
-  handleError,
 };

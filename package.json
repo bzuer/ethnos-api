@@ -8,9 +8,9 @@
     "deploy": "bash scripts/process.sh deploy",
     "dev": "bash scripts/process.sh dev",
     "dev:server": "node --watch src/app.js",
-    "test": "cross-env NODE_ENV=test TEST_FAST=1 node --test --test-concurrency=1 -r ./tests/bootstrap.js ./tests/api.endpoints.test.js",
-    "test:watch": "cross-env NODE_ENV=test TEST_FAST=1 node --test --watch --test-concurrency=1 -r ./tests/bootstrap.js ./tests/api.endpoints.test.js",
-    "test:coverage": "cross-env NODE_ENV=test TEST_FAST=1 node --test --experimental-test-coverage --test-concurrency=1 -r ./tests/bootstrap.js ./tests/api.endpoints.test.js",
+    "test": "cross-env NODE_ENV=test TEST_FAST=1 node --test --test-concurrency=1 -r ./tests/bootstrap.js ./tests/api.endpoints.test.js ./tests/unit/*.test.js",
+    "test:watch": "cross-env NODE_ENV=test TEST_FAST=1 node --test --watch --test-concurrency=1 -r ./tests/bootstrap.js ./tests/api.endpoints.test.js ./tests/unit/*.test.js",
+    "test:coverage": "cross-env NODE_ENV=test TEST_FAST=1 node --test --experimental-test-coverage --test-concurrency=1 -r ./tests/bootstrap.js ./tests/api.endpoints.test.js ./tests/unit/*.test.js",
     "test:integration": "node --test ./tests/integration.smoke.test.js",
     "docs:generate": "node scripts/generate-swagger.js",
     "docs:generate:yaml": "node scripts/generate-swagger.js --yaml-only"

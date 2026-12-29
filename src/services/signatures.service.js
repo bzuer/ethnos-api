@@ -1,13 +1,12 @@
 const { sequelize } = require('../models');
 const cacheService = require('./cache.service');
 const { logger } = require('../middleware/errorHandler');
-const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
+const { withTimeout, isStatementTimeout, latestPublicationJoin, likeContains } = require('../utils/db');
 const { hydrateAuthorNamesForWorks } = require('../utils/hydration');
 const { visiblePersonSql } = require('../utils/personVisibility');
 const { authorshipRoleOrderSql } = require('../dto/helpers');
 const { formatSignatureDetails, formatSignatureListItem, formatSignatureWork } = require('../dto/signatures.dto');
 
-const escapeLikeTerm = (value) => String(value).replace(/[\\%_]/g, (ch) => `\\${ch}`);
 const { formatPersonListItem } = require('../dto/person.dto');
 const { createPagination } = require('../utils/pagination');
 
@@ -334,7 +333,7 @@ class SignaturesService {
     if (cached) return cached;
 
     const condition = exact ? 's.signature = ?' : 's.signature LIKE ?';
-    const value = exact ? term : `%${escapeLikeTerm(term)}%`;
+    const value = exact ? term : likeContains(term);
 
     const [rows, counted] = await Promise.all([
       sequelize.query(withTimeout(`
