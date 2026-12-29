@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const coursesController = require('../controllers/courses.controller');
 const { query, param } = require('express-validator');
+const { READING_TYPES, INSTRUCTOR_ROLES, upperCaseEnum } = require('../utils/queryValidators');
 
 
 /**
@@ -11,7 +12,7 @@ const { query, param } = require('express-validator');
  *     summary: List courses
  *     description: >-
  *       Paginated list of courses with instructor/bibliography rollup counts and a preview of up to
- *       three instructor names. Sort is fixed (year DESC, semester, name) and not client-controllable.
+ *       three instructor names. Sort is fixed (year DESC, semester, name, id) and not client-controllable.
  *       Default page size is 10; an explicit offset is served as given. Every query parameter is
  *       validated and an out-of-range value returns 400 VALIDATION_ERROR. List rows carry only
  *       instructor_count and bibliography_count under metrics (subject_count is detail-only).
@@ -129,26 +130,20 @@ const validateNestedPagination = [
     .withMessage('Offset must be non-negative')
 ];
 
-const upperCaseEnum = (field, values) => query(field)
-  .optional({ values: 'falsy' })
-  .customSanitizer((value) => String(value).trim().toUpperCase())
-  .isIn(values)
-  .withMessage(`${field} must be one of ${values.join(', ')}`);
-
 const validateCourseInstructors = [
   ...validateCourseId,
   ...validateNestedPagination,
-  upperCaseEnum('role', ['PROFESSOR', 'ASSISTANT', 'TA', 'GUEST'])
+  upperCaseEnum('role', INSTRUCTOR_ROLES)
 ];
 
 const validateCourseBibliography = [
   ...validateCourseId,
   ...validateNestedPagination,
-  upperCaseEnum('reading_type', ['REQUIRED', 'RECOMMENDED', 'SUPPLEMENTARY']),
+  upperCaseEnum('reading_type', READING_TYPES),
   query('week_number')
     .optional({ values: 'falsy' })
-    .isInt({ min: 0, max: 1000 })
-    .withMessage('week_number must be a non-negative integer')
+    .isInt({ min: 1, max: 1000 })
+    .withMessage('week_number must be a positive integer')
 ];
 
 const validateCourseSubjects = [
@@ -300,8 +295,9 @@ router.get('/:id', validateCourseDetail, coursesController.getCourseById);
  *   get:
  *     summary: List course instructors
  *     description: >-
- *       Paginated instructors for a course. Sort is fixed (role, preferred_name); default page size is 10
- *       (a limit above 100 is clamped to 100). Returns 404 COURSE_NOT_FOUND when the course id does not
+ *       Paginated instructors for a course, one row per person with their highest role. Sort is fixed
+ *       (role rank PROFESSOR, ASSISTANT, TA, GUEST, then preferred_name, then person id); default page
+ *       size is 10 and limit is 1..100 (400 otherwise). Returns 404 COURSE_NOT_FOUND when the course id does not
  *       exist. Cached for 30 minutes.
  *     tags: [Courses]
  *     parameters:
@@ -357,8 +353,8 @@ router.get('/:id/instructors', validateCourseInstructors, coursesController.getC
  *     description: >-
  *       Paginated bibliography (reading list) for a course. Each row carries the work's latest
  *       publication (DOI first, then latest year, then highest id) and every contributor name (authors_preview, not capped).
- *       Sort is fixed (week_number, reading_type, title); default page size is 10 (a limit above 100 is
- *       clamped to 100). No existence guard: an unknown course id returns HTTP 200 with an empty page.
+ *       Sort is fixed (week_number, reading_type, title, work id); default page size is 10 and limit is
+ *       1..100 (400 otherwise). No existence guard: an unknown course id returns HTTP 200 with an empty page.
  *       Cached for 30 minutes.
  *     tags: [Courses]
  *     parameters:
@@ -415,7 +411,7 @@ router.get('/:id/bibliographies', validateCourseBibliography, coursesController.
  *     summary: List course subjects
  *     description: >-
  *       Subjects derived from the course's bibliography works (course_bibliography -> work_subjects -> subjects).
- *       Sort is fixed (work_count DESC, term); default page size is 10 (a limit above 100 is clamped to 100).
+ *       Sort is fixed (work_count DESC, term, subject id); default page size is 10 and limit is 1..100 (400 otherwise).
  *       No existence guard: an unknown course id returns HTTP 200 with an empty page. Cached for 30 minutes.
  *     tags: [Courses]
  *     parameters:

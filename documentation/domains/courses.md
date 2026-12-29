@@ -231,7 +231,7 @@ GET /courses/11111?instructors_limit=1&bibliography_limit=100
 
 ## `GET /courses/{id}/instructors`
 
-Paginated instructor roster for a course, sorted by `role, preferred_name`. Returns **404 `COURSE_NOT_FOUND`** when the course does not exist. Cached 30 minutes.
+Paginated instructor roster for a course, one row per person (two `person_id` rows that resolve to one canonical person are one entry, with the highest role), sorted by role rank (`PROFESSOR`, `ASSISTANT`, `TA`, `GUEST`), then `preferred_name`, then person id; `total` counts persons. Returns **404 `COURSE_NOT_FOUND`** when the course does not exist. Cached 30 minutes.
 
 **Query parameters**
 
@@ -333,7 +333,7 @@ Subjects derived from the course's bibliography works (`course_bibliography → 
 
 ## `GET /courses/{id}/bibliographies`
 
-Paginated reading list for a course, sorted by `week_number, reading_type, title`. An unknown course id returns HTTP 200 with an empty page. Cached 30 minutes.
+Paginated reading list for a course, sorted by `week_number, reading_type, title`, then work id. An unknown course id returns HTTP 200 with an empty page. Cached 30 minutes.
 
 **Query parameters**
 
@@ -341,7 +341,7 @@ Paginated reading list for a course, sorted by `week_number, reading_type, title
 |---|---|---|---|
 | `page` / `limit` / `offset` | integer | 1 / 10 / — | Pagination; `page` ≥ 1, `limit` 1..100, `offset` ≥ 0 (400 otherwise). |
 | `reading_type` | string | — | Case-insensitive: `REQUIRED`, `RECOMMENDED` or `SUPPLEMENTARY` (400 otherwise). |
-| `week_number` | integer | — | Exact match on the syllabus week (0..1000; 400 otherwise). |
+| `week_number` | integer | — | Exact match on the syllabus week (1..1000; 400 otherwise, as on `/bibliographies`). |
 
 **Example response** (empty today)
 

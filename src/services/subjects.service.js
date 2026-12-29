@@ -5,6 +5,8 @@ const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../u
 const { excludeHiddenPersonSql } = require('../utils/personVisibility');
 const { formatSubjectListItem, formatSubjectDetails, formatSubjectWork, formatSubjectCourse } = require('../dto/subjects.dto');
 
+const SUBJECT_HIERARCHY_MAX_DEPTH = 32;
+
 class SubjectsService {
 
   async getSubjectById(id) {
@@ -90,9 +92,11 @@ class SubjectsService {
     if (cached) return cached;
 
     const hierarchy = [];
+    const visited = new Set();
     let currentId = id;
 
-    while (currentId) {
+    while (currentId && !visited.has(Number(currentId)) && visited.size < SUBJECT_HIERARCHY_MAX_DEPTH) {
+      visited.add(Number(currentId));
       const query = `
         SELECT
           s.id,
@@ -141,7 +145,7 @@ class SubjectsService {
     const relevanceFloor = min_relevance !== undefined && min_relevance !== null && min_relevance !== ''
       ? parseFloat(min_relevance)
       : null;
-    if (Number.isFinite(relevanceFloor)) {
+    if (Number.isFinite(relevanceFloor) && relevanceFloor > 0) {
       conditions.push('(SELECT r.relevance_score FROM work_subjects r WHERE r.work_id = ws.work_id AND r.subject_id = ws.subject_id) >= ?');
       conditionParams.push(relevanceFloor);
     }

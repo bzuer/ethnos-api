@@ -3,6 +3,7 @@ const router = express.Router();
 const { query, param } = require('express-validator');
 const instructorsController = require('../controllers/instructors.controller');
 const { commonValidations } = require('../middleware/validation');
+const { READING_TYPES, INSTRUCTOR_ROLES, upperCaseEnum } = require('../utils/queryValidators');
 
 
 const validateInstructorId = [
@@ -14,10 +15,7 @@ const validateInstructorId = [
 
 const validateInstructorList = [
   ...commonValidations.pagination,
-  query('role')
-    .optional({ values: 'falsy' })
-    .isLength({ min: 1, max: 100 })
-    .withMessage('Role must be between 1 and 100 characters'),
+  upperCaseEnum('role', INSTRUCTOR_ROLES),
   query('program_id')
     .optional({ values: 'falsy' })
     .isInt({ min: 1 })
@@ -61,10 +59,7 @@ const validateInstructorCourses = [
     .optional({ values: 'falsy' })
     .isLength({ min: 1, max: 20 })
     .withMessage('Semester must be between 1 and 20 characters'),
-  query('role')
-    .optional({ values: 'falsy' })
-    .isLength({ min: 1, max: 100 })
-    .withMessage('Role must be between 1 and 100 characters')
+  upperCaseEnum('role', INSTRUCTOR_ROLES)
 ];
 
 const validateInstructorSubjects = [
@@ -79,10 +74,7 @@ const validateInstructorSubjects = [
 const validateInstructorBibliography = [
   ...validateInstructorId,
   ...commonValidations.pagination,
-  query('reading_type')
-    .optional({ values: 'falsy' })
-    .isLength({ min: 1, max: 50 })
-    .withMessage('Reading type must be between 1 and 50 characters'),
+  upperCaseEnum('reading_type', READING_TYPES),
   query('year_from')
     .optional({ values: 'falsy' })
     .isInt({ min: 1900, max: new Date().getFullYear() + 1 })

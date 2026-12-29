@@ -19,7 +19,7 @@ List instructors (persons teaching at least one course), ranked by number of cou
 | `page` | integer | 1 | 1..1000 | Page number. |
 | `limit` | integer | 10 | 1..100 | Page size. |
 | `offset` | integer | — | ≥ 0 | Rows to skip; takes precedence over `page`. |
-| `role` | string | — | length 1–100 | Exact, case-insensitive match on `course_instructors.role` (`PROFESSOR`, `ASSISTANT`, `TA`, `GUEST`). |
+| `role` | enum | — | `PROFESSOR`, `ASSISTANT`, `TA`, `GUEST`, case-insensitive (400 otherwise) | Exact match on `course_instructors.role`. |
 | `program_id` | integer | — | ≥ 1 | Exact match on `courses.program_id`. |
 | `year_from` | integer | — | 1900 .. next year | Keep instructors teaching a course with `year >=` this. |
 | `year_to` | integer | — | 1900 .. next year | Keep instructors teaching a course with `year <=` this. |
@@ -122,7 +122,7 @@ Corpus-wide instructor aggregates plus a top-instructors leaderboard. No paramet
 
 | field (dot-path) | type | notes |
 |---|---|---|
-| `data.total_instructors` | integer | Distinct instructors. |
+| `data.total_instructors` | integer | Distinct instructors with a public profile (as `/instructors` `total`); `avg_courses_per_instructor` and `role_distribution` count the same persons. |
 | `data.total_courses_taught` | integer | Distinct courses that have an instructor. |
 | `data.programs_with_instructors` | integer | Distinct programs. |
 | `data.avg_courses_per_instructor` | string | Mean of each instructor's distinct-course count, as a decimal **string** (e.g. `"1.0000"`); parse before display. |
@@ -185,7 +185,7 @@ GET /instructors/99999999999   # -> 404 INSTRUCTOR_NOT_FOUND
 
 ## `GET /instructors/{id}/courses`
 
-Courses taught by the instructor, ordered `year DESC, semester, name`. An unknown or non-instructor id, or a person without a public profile, returns HTTP 200 with an empty page, not 404. Cached 30 minutes.
+Courses taught by the instructor, ordered `year DESC, semester, name`, then course id and role. An unknown or non-instructor id, or a person without a public profile, returns HTTP 200 with an empty page, not 404. Cached 30 minutes.
 
 **Query parameters** (all optional)
 
@@ -195,7 +195,7 @@ Courses taught by the instructor, ordered `year DESC, semester, name`. An unknow
 | `year_from` / `year_to` | integer | — | 1900 .. next year | Bounds on `courses.year`. |
 | `program_id` | integer | — | ≥ 1 | Exact `courses.program_id`. |
 | `semester` | string | — | length 1–20 | Exact `courses.semester`. |
-| `role` | string | — | length 1–100 | Exact instructor role in the course. |
+| `role` | enum | — | `PROFESSOR`, `ASSISTANT`, `TA`, `GUEST`, case-insensitive (400 otherwise) | Exact instructor role in the course. |
 
 **Example response**
 
@@ -235,7 +235,7 @@ Courses taught by the instructor, ordered `year DESC, semester, name`. An unknow
 | `data[].semester` | string \| null | e.g. `"1"`. |
 | `data[].role` | string \| null | The instructor's role in this course. |
 | `data[].metrics.bibliography_count` | integer | Distinct bibliography works for the course. |
-| `data[].metrics.co_instructors_count` | integer | Distinct other instructors on the course. |
+| `data[].metrics.co_instructors_count` | integer | Distinct other instructors on the course with a public profile. |
 | `meta.instructor_id` / `meta.filters` | — | Echo of the path id and filters. |
 
 ---
@@ -300,7 +300,7 @@ Combined teaching and authorship analytics for one instructor. Returns **404 `IN
 |---|---|---|
 | `courses_taught` / `programs_count` | integer | Distinct courses / programs. |
 | `bibliography_items_used` | integer | Distinct bibliography works across the instructor's courses. |
-| `unique_collaborators` | integer | Distinct co-instructors. |
+| `unique_collaborators` | integer | Distinct co-instructors with a public profile (the same persons as `teaching_collaborators`). |
 | `teaching_span.{start_year,end_year,span_years}` | integer \| null | `span_years = end - start + 1`. |
 | `teaching_roles` | string[] | Distinct roles. |
 
@@ -369,7 +369,7 @@ Subject expertise derived from the works in the instructor's course bibliographi
 | `data[].id` / `term` / `vocabulary` / `parent_id` | — | Subject attributes; see [subjects](./subjects.md). |
 | `data[].expertise_metrics.courses_count` | integer | Distinct courses using the subject. |
 | `data[].expertise_metrics.works_count` | integer | Distinct works carrying the subject. |
-| `data[].expertise_metrics.avg_relevance` | string \| null | Average `work_subjects.relevance_score`, as a string with two decimals. |
+| `data[].expertise_metrics.avg_relevance` | null | Always `null`, as `avg_relevance_score` on subject detail: `work_subjects.relevance_score` is a uniform placeholder. |
 
 ---
 
@@ -382,7 +382,7 @@ Works used as bibliography across the instructor's courses, one row per work. Or
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
 | `page` / `limit` / `offset` | integer | 1 / 10 / — | page 1..1000, limit 1..100, offset ≥ 0 | Pagination. |
-| `reading_type` | string | — | length 1–50 | Keep only bibliography entries of this type (`REQUIRED`, `RECOMMENDED`, `SUPPLEMENTARY`; case-insensitive). |
+| `reading_type` | enum | — | `REQUIRED`, `RECOMMENDED`, `SUPPLEMENTARY`, case-insensitive (400 otherwise) | Keep only bibliography entries of this type. |
 | `year_from` / `year_to` | integer | — | 1900 .. next year | Keep works with a publication dated in the range; the row then shows one of those publications. |
 
 **Example response** (empty today)
@@ -434,4 +434,4 @@ With `reading_type`, only the matching entries count toward `reading_types` and 
 | `GET /instructors/{id}/subjects` | no (empty page) | yes | 30 min |
 | `GET /instructors/{id}/bibliographies` | no (empty page) | yes | 30 min |
 
-Decimal-string fields to parse client-side: `avg_courses_per_instructor`, `combined_statistics.academic_productivity_ratio`, `expertise_metrics.avg_relevance`.
+Decimal-string fields to parse client-side: `avg_courses_per_instructor`, `combined_statistics.academic_productivity_ratio`.

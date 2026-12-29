@@ -276,9 +276,9 @@ Works tagged with this subject (via `work_subjects`), newest work id first. Cach
 | limit | int | 10 | 1–100 | Page size. |
 | offset | int | — | ≥ 0 | Rows to skip; takes precedence over `page`. |
 | min_relevance | float | — | ≥ 0 | Keep tags with `work_subjects.relevance_score >= value`. The score is a uniform `1.00` today, so a value ≤ 1 keeps every work and a value > 1 keeps none. |
-| year_from | int | — | 1900–2030 | Keep works with at least one publication whose `year >=` this. |
-| year_to | int | — | 1900–2030 | Keep works with at least one publication whose `year <=` this. |
-| document_type | string | — | len 1–50 | Keep works with at least one publication of this `type` (`ARTICLE`, `BOOK`, `CHAPTER`, `THESIS`, …). |
+| year_from | int | — | 1000–next year | Keep works with at least one publication whose `year >=` this. |
+| year_to | int | — | 1000–next year | Keep works with at least one publication whose `year <=` this. |
+| document_type | enum | — | the 12 publication types, case-insensitive (400 otherwise) | Keep works with at least one publication of this `type` (`ARTICLE`, `BOOK`, `CHAPTER`, `THESIS`, …). |
 | language | string | — | len 2–10 | Exact match on `works.language` (ISO 639-1, e.g. `en`, `pt`). |
 
 `year_from`, `year_to` and `document_type` must all hold for the **same** publication. Ordering is fixed at `work_id DESC`, and the endpoint has no `sort_by`.
@@ -353,10 +353,10 @@ GET /subjects/2539705/works?year_from=2020&limit=2     # small subject: exact fi
 |---|---|---|
 | data[].id | int | Work id (link to [`/works/{id}`](./works.md)). |
 | data[].title | string \| null | Work title. |
-| data[].publication_year | int \| null | `MAX(year)` over the work's publications. When `year_*` / `document_type` filters are set, only the publications that satisfy them count. |
+| data[].publication_year | int \| null | `year` of the [shown publication](../00-conventions.md#publication-shown-for-a-work); when `year_*` / `document_type` filters are set, it is chosen among the publications that satisfy them. Matches `/works/{id}` without filters (it used to be `MAX(year)` over every publication, so a work dated 2011 by its registered publication could show 2012). |
 | data[].language | string \| null | `works.language` (ISO 639-1). |
 | data[].document_type | string \| null | `type` of the [shown publication](../00-conventions.md#publication-shown-for-a-work) among those publications. |
-| data[].open_access | bool \| null | `true` if any of those publications is open access. |
+| data[].open_access | bool \| null | `open_access` of that shown publication. |
 | data[].relevance_score | number \| null | `work_subjects.relevance_score`; a uniform placeholder `1` today. |
 | data[].assigned_by | string \| null | Provenance of the tag, e.g. `AUTHOR`. |
 | data[].used_in_courses | int | Always `0`. |
@@ -378,8 +378,8 @@ Courses whose bibliography includes a work tagged with this subject, one row per
 | page | int | 1 | ≥ 1 | Page number. |
 | limit | int | 10 | 1–100 | Page size. |
 | offset | int | — | ≥ 0 | Rows to skip; takes precedence over `page`. |
-| year_from | int | — | 1900–2030 | Lower bound (inclusive) on `courses.year`. |
-| year_to | int | — | 1900–2030 | Upper bound (inclusive) on `courses.year`. |
+| year_from | int | — | 1900–next year | Lower bound (inclusive) on `courses.year`. |
+| year_to | int | — | 1900–next year | Upper bound (inclusive) on `courses.year`. |
 | program_id | int | — | ≥ 1 | Restrict to courses in this program. |
 | reading_type | string | — | len 1–50 | Keep only bibliography entries of this type (`REQUIRED`, `RECOMMENDED`, `SUPPLEMENTARY`; case-insensitive). The row's `reading_type` / `reading_types` then reflect only those entries. |
 

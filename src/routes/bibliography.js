@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const bibliographyController = require('../controllers/bibliography.controller');
 const { query } = require('express-validator');
+const { READING_TYPES, COURSE_MIN_YEAR, upperCaseEnum, yearQuery } = require('../utils/queryValidators');
 
 
 const validatePagination = [
@@ -33,22 +34,13 @@ const validateBibliographyList = [
     .optional({ values: 'falsy' })
     .isInt({ min: 1 })
     .withMessage('instructor_id must be a positive integer'),
-  query('reading_type')
-    .optional({ values: 'falsy' })
-    .isLength({ min: 1, max: 50 })
-    .withMessage('reading_type must be between 1 and 50 characters'),
+  upperCaseEnum('reading_type', READING_TYPES),
   query('week_number')
     .optional({ values: 'falsy' })
     .isInt({ min: 1 })
     .withMessage('week_number must be a positive integer'),
-  query('year_from')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1900, max: 2030 })
-    .withMessage('year_from must be a valid year'),
-  query('year_to')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1900, max: 2030 })
-    .withMessage('year_to must be a valid year'),
+  yearQuery('year_from', COURSE_MIN_YEAR),
+  yearQuery('year_to', COURSE_MIN_YEAR),
   query('program_id')
     .optional({ values: 'falsy' })
     .isInt({ min: 1 })
@@ -64,22 +56,13 @@ const validateBibliographyList = [
 ];
 
 const validateBibliographyAnalysis = [
-  query('year_from')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1900, max: 2030 })
-    .withMessage('year_from must be a valid year'),
-  query('year_to')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1900, max: 2030 })
-    .withMessage('year_to must be a valid year'),
+  yearQuery('year_from', COURSE_MIN_YEAR),
+  yearQuery('year_to', COURSE_MIN_YEAR),
   query('program_id')
     .optional({ values: 'falsy' })
     .isInt({ min: 1 })
     .withMessage('program_id must be a positive integer'),
-  query('reading_type')
-    .optional({ values: 'falsy' })
-    .isLength({ min: 1, max: 50 })
-    .withMessage('reading_type must be between 1 and 50 characters'),
+  upperCaseEnum('reading_type', READING_TYPES),
   query('limit')
     .optional({ values: 'falsy' })
     .isInt({ min: 1, max: 100 })
@@ -141,14 +124,12 @@ const validateBibliographyAnalysis = [
  *         schema:
  *           type: integer
  *           minimum: 1900
- *           maximum: 2030
  *       - in: query
  *         name: year_to
  *         description: Upper bound on courses.year.
  *         schema:
  *           type: integer
  *           minimum: 1900
- *           maximum: 2030
  *       - in: query
  *         name: program_id
  *         description: Filter by courses.program_id.
@@ -216,14 +197,12 @@ router.get('/', validateBibliographyList, bibliographyController.getBibliography
  *         schema:
  *           type: integer
  *           minimum: 1900
- *           maximum: 2030
  *       - in: query
  *         name: year_to
  *         description: Upper bound on courses.year, applied to all four aggregations.
  *         schema:
  *           type: integer
  *           minimum: 1900
- *           maximum: 2030
  *       - in: query
  *         name: program_id
  *         description: Filter by courses.program_id.
@@ -276,8 +255,8 @@ router.get('/analyses', validateBibliographyAnalysis, bibliographyController.get
  *     summary: Bibliography statistics
  *     description: >-
  *       Global rollup counts over course bibliographies, including reading-type distribution and a
- *       nested year_range block. avg_works_per_course is averaged over bibliography rows (courses with
- *       longer lists weigh more) and year_range spans every publication of the bibliography works;
+ *       nested year_range block. avg_works_per_course is the mean of the per-course work counts and
+ *       year_range takes each entry's shown publication (DOI first, then latest year, then highest id);
  *       averages and percentages are DECIMAL strings. No query parameters; returns a single object
  *       (no pagination envelope). Cached for 1 hour.
  *     tags: [Bibliography]

@@ -20,11 +20,11 @@ List bibliography entries, one row per `(course_id, work_id)`. Public. Cached 30
 | `course_id` | integer | — | ≥ 1 | Filter on `cb.course_id`. |
 | `work_id` | integer | — | ≥ 1 | Filter on `cb.work_id`. |
 | `instructor_id` | integer | — | ≥ 1 | Keep rows whose course has this instructor (`course_instructors.canonical_person_id`). |
-| `reading_type` | string | — | 1..50 chars | Exact, case-insensitive match: `REQUIRED`, `RECOMMENDED` or `SUPPLEMENTARY`. |
+| `reading_type` | enum | — | `REQUIRED`, `RECOMMENDED`, `SUPPLEMENTARY`, case-insensitive (400 otherwise) | Exact match. |
 | `week_number` | integer | — | ≥ 1 | Filter on `cb.week_number`. |
-| `year_from` / `year_to` | integer | — | 1900..2030 | Bounds on `courses.year`. |
+| `year_from` / `year_to` | integer | — | 1900..next year | Bounds on `courses.year`. |
 | `program_id` | integer | — | ≥ 1 | Filter on `courses.program_id`. |
-| `search` | string | — | 1..255 chars | `LIKE` across `works.title`, `courses.name`, `courses.code`. |
+| `search` | string | — | 1..255 chars | Substring match across `works.title`, `courses.name`, `courses.code`; `%`, `_` and `\` are literal. |
 | `light` | boolean | auto | `true` / `false` / `1` / `0` | `true` or `1` forces the lightweight query, which leaves `author_count` and `instructors` `null`. |
 
 The sort is fixed at `courses.year DESC, semester, week_number, reading_type, title`, then course id and work id.
@@ -115,9 +115,9 @@ Aggregate analytics over course bibliographies: most-reused works, per-year tren
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `year_from` / `year_to` | integer | — | 1900..2030 | Bounds on `courses.year`, applied to all four aggregations. |
+| `year_from` / `year_to` | integer | — | 1900..next year | Bounds on `courses.year`, applied to all four aggregations. |
 | `program_id` | integer | — | ≥ 1 | `courses.program_id =`, applied to all four. |
-| `reading_type` | string | — | 1..50 chars | `cb.reading_type =`, applied to all four. |
+| `reading_type` | enum | — | `REQUIRED`, `RECOMMENDED`, `SUPPLEMENTARY`, case-insensitive (400 otherwise) | `cb.reading_type =`, applied to all four. |
 | `limit` | integer | 20 | 1..100 | Caps `most_used_works` only. |
 
 **Example requests**

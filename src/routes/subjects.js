@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const subjectsController = require('../controllers/subjects.controller');
 const { query, param } = require('express-validator');
+const { WORK_TYPES, READING_TYPES, PUBLICATION_MIN_YEAR, COURSE_MIN_YEAR, upperCaseEnum, yearQuery } = require('../utils/queryValidators');
 
 
 const validatePagination = [
@@ -23,6 +24,7 @@ const validateSubjectId = [
   param('id')
     .isInt({ min: 1 })
     .withMessage('Subject ID must be a positive integer')
+    .toInt()
 ];
 
 const validateSubjectWorks = [
@@ -31,18 +33,9 @@ const validateSubjectWorks = [
     .optional({ values: 'falsy' })
     .isFloat({ min: 0 })
     .withMessage('min_relevance must be a positive number'),
-  query('year_from')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1900, max: 2030 })
-    .withMessage('year_from must be a valid year'),
-  query('year_to')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1900, max: 2030 })
-    .withMessage('year_to must be a valid year'),
-  query('document_type')
-    .optional({ values: 'falsy' })
-    .isLength({ min: 1, max: 50 })
-    .withMessage('document_type must be between 1 and 50 characters'),
+  yearQuery('year_from', PUBLICATION_MIN_YEAR),
+  yearQuery('year_to', PUBLICATION_MIN_YEAR),
+  upperCaseEnum('document_type', WORK_TYPES),
   query('language')
     .optional({ values: 'falsy' })
     .isLength({ min: 2, max: 10 })
@@ -51,22 +44,13 @@ const validateSubjectWorks = [
 
 const validateSubjectCourses = [
   ...validatePagination,
-  query('year_from')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1900, max: 2030 })
-    .withMessage('year_from must be a valid year'),
-  query('year_to')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 1900, max: 2030 })
-    .withMessage('year_to must be a valid year'),
+  yearQuery('year_from', COURSE_MIN_YEAR),
+  yearQuery('year_to', COURSE_MIN_YEAR),
   query('program_id')
     .optional({ values: 'falsy' })
     .isInt({ min: 1 })
     .withMessage('program_id must be a positive integer'),
-  query('reading_type')
-    .optional({ values: 'falsy' })
-    .isLength({ min: 1, max: 50 })
-    .withMessage('reading_type must be between 1 and 50 characters')
+  upperCaseEnum('reading_type', READING_TYPES)
 ];
 
 /**
@@ -275,25 +259,24 @@ router.get('/:id/hierarchy', validateSubjectId, subjectsController.getSubjectHie
  *         name: year_from
  *         description: >-
  *           Keep works with at least one publication whose year is >= this value. Combined
- *           year/document_type filters must hold for the same publication.
+ *           year/document_type filters must hold for the same publication. 1000 to next year.
  *         schema:
  *           type: integer
- *           minimum: 1900
- *           maximum: 2030
+ *           minimum: 1000
  *       - in: query
  *         name: year_to
- *         description: Keep works with at least one publication whose year is <= this value.
+ *         description: Keep works with at least one publication whose year is <= this value. 1000 to next year.
  *         schema:
  *           type: integer
- *           minimum: 1900
- *           maximum: 2030
+ *           minimum: 1000
  *       - in: query
  *         name: document_type
- *         description: Keep works with at least one publication of this type (e.g. ARTICLE, BOOK).
+ *         description: >-
+ *           Keep works with at least one publication of this type (case-insensitive; 400 outside the
+ *           enum). The row shows the shown publication among the matching ones.
  *         schema:
  *           type: string
- *           minLength: 1
- *           maxLength: 50
+ *           enum: [ARTICLE, BOOK, CHAPTER, THESIS, CONFERENCE, CONFERENCE_PAPER, REPORT, DATASET, PREPRINT, REVIEW, EDITORIAL, OTHER]
  *       - in: query
  *         name: language
  *         description: Exact match against works.language (ISO 639-1).
@@ -368,14 +351,12 @@ router.get('/:id/works', [...validateSubjectId, ...validateSubjectWorks], subjec
  *         schema:
  *           type: integer
  *           minimum: 1900
- *           maximum: 2030
  *       - in: query
  *         name: year_to
  *         description: Upper bound (inclusive) on the course year.
  *         schema:
  *           type: integer
  *           minimum: 1900
- *           maximum: 2030
  *       - in: query
  *         name: program_id
  *         description: Restrict to courses in this program.
