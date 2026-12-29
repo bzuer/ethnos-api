@@ -415,9 +415,10 @@ Validação comum a todo o bloco: instância temporária em `PORT=1210` com o c�
 
 ---
 
-## Bloco K — Pessoas sem perfil público (`profile_hidden`) — CÓDIGO PRONTO 2026-12-29, AGUARDA O OPERADOR
+## Bloco K — Pessoas sem perfil público (`profile_hidden`) — COLUNA APLICADA 2026-12-29, AGUARDA REINDEXAÇÃO E DEPLOY
 
 ### P57 · 🟡 Quem pediu para não ter perfil continuava exposto como pessoa
+- **Atualização (2026-12-29, noite):** o operador aplicou `add_person_rules.sql` (5.495 pessoas ocultas, quase todas organizações creditadas como autor) e o grupo `Hidden persons` dos testes de integração passa contra a coluna real. Falta reconstruir o índice Manticore no dev e puxá-lo em produção, o deploy e um `cache:clear` com o script corrigido (P63).
 - **Problema:** o pipeline passou a marcar `persons.profile_hidden` (`pipeline/transform/add_person_rules.sql`, commit 3f18083 do repositório do pipeline) em quem se opõe ao próprio perfil (`hide_profile`) e no autor único Anonymous, que recebe os créditos anônimos. A API não lia a marca: a página da pessoa, as listagens, as buscas, as redes de coautoria e o link e o ORCID na página da obra continuariam a mostrar essas pessoas.
 - **Regra** (contrato do pipeline): a pessoa nunca é mostrada como pessoa, e a assinatura de cada obra continua a nomeá-la.
 - **Solução:** `src/utils/personVisibility.js` concentra a regra. `visiblePersonSql(alias)` gera `alias.profile_hidden = 0`. `excludeHiddenPersonSql(expr)` gera um `NOT IN` sobre o pequeno conjunto de pessoas ocultas, usado antes do `LIMIT` nos rankings que agregam `authorships` sem ler `persons`. `publicPersonValueSql(alias, expr)` anula o id e os identificadores na própria consulta. `isVisiblePerson(id)` consulta a chave primária.
@@ -431,6 +432,54 @@ Validação comum a todo o bloco: instância temporária em `PORT=1210` com o c�
   - Chaves de cache trocadas: `person:v5`, `persons:v3`, `persons:search:v5`, `search:persons:v4`, `search:global:v6`, `search:works:v8`, `work:v9`, `works:list:v11`, `works:vitrine:v9`, `publication:{id}:v8`, `publications:list:v7`, `venue:v12`, `venue:{id}:works:v6`, `organization:v10`, `collaborators:v4`, `network:v3`, `top_collaborations:v5`, `metrics:persons:v7`, `metrics:collaborations:v7`, `autocomplete:v4`, além das de assinaturas, instrutores, cursos, `bibliography:list:v4` e `subject:{id}:courses:v3`.
 - **Validação:** a coluna ainda não existe no banco. Os 156 testes unitários passam (9 novos). Uma instância em 1210 com um preload que reescreve `x.profile_hidden = 0|1` como `x.id NOT IN|IN (<id>)`, sem escrever no banco, simulou uma pessoa real de `hide_profile` (o id fica fora do git, como a regra). Nela passaram os 74 testes de smoke e uma varredura de 31 URLs. A pessoa e suas sub-rotas respondem 404, e a obra dela a nomeia sem `person_id`, sem ORCID e com a afiliação impressa. Nenhuma resposta traz o id ou o ORCID. O novo grupo de smoke `Hidden persons (2026-12-29)` lê as pessoas ocultas no banco, sem gravá-las no git, e passa nessa instância. Contra a mesma instância sem ninguém oculto, falha nos três testes.
 - **Pendente (operador e usuário), nesta ordem:** aplicar `add_person_rules.sql` e a regra da pessoa no banco; renderizar a configuração e reconstruir o índice Manticore no dev, depois puxar em produção; fazer o deploy da API; limpar o Redis (`scripts/manage.sh cache:clear`) e as URLs das pessoas no Cloudflare. Até a reconstrução do índice, a busca de pessoas pode devolver uma página incompleta e um total que ainda conta a pessoa oculta (a linha nunca é mostrada).
+
+
+## Bloco L — Revisão completa do código (2026-12-29)
+
+Sete revisões paralelas leram todo o `src/` e os scripts; cada achado foi reproduzido antes de corrigido. Testes ao fim: 278 unitários e 85 de integração (77 anteriores e 8 novos do grupo `Code review fixes (2026-12-29)`) passam.
+
+### P58 · 🟢 Todo erro de SQL era tratado como estouro de tempo
+- **Problema:** `isStatementTimeout` procurava `max_statement_time` em qualquer parte da mensagem, e o conector `mariadb` acrescenta à mensagem o SQL que falhou, que começa com `SET STATEMENT max_statement_time=…`. Erros reais viravam páginas vazias "degradadas", totais estimados ou 503, e nunca apareciam (ex.: `/publications?venue=-anthropology` respondia 200 vazio).
+- **Solução:** a detecção confia no código do driver (`ER_STATEMENT_TIMEOUT`, errno 1969/3024) ou no texto do servidor; `errorHandler` usa a mesma função; `handleError` (que respondia 500 a um estouro) foi removido.
+- **Validação:** erros reais de coluna inexistente nos dois pools são erros; estouros continuam 503.
+
+### P59 · 🟢 Listagens de obras com páginas curtas ou vazias
+- **Problema:** desde 2026-12-29 há 3.594 obras sem publicação (`language='ru'`); a seleção por índice de `works` e a contagem só de `works` não exigiam publicação. `/works?language=ru` dava 0 linhas com total 4.157.
+- **Solução:** todos os planos exigem publicação; contagem `_countPublishedWorks`; orçamento comum de 3,5 s para a seleção (uma ordenação profunda por citações com filtro de publicação dava 503); a chave de cache inclui o offset.
+- **Validação:** `language=ru` 563 obras em páginas cheias; `sort_by=id` 100 linhas; a página profunda degrada em 3,5 s.
+
+### P60 · 🟢 Citações divergentes entre obra e publicação; tipo nulo
+- **Solução:** um único construtor (`fetchCitationBlocks`) para `/works/{id}` e `/publications/{id}`, com todos os DOIs da obra; `citation_type` nulo é NEUTRAL em toda parte (os tipos de `/metrics` somam o total: 45.200 = 45.200); `citation_velocity` nulo sem ano; `type=ALL` aceito; a janela de citações tem limite de rodadas e tempo.
+
+### P61 · 🟢 `/publications`: filtros depois do teto, filtro de venue quebrado
+- **Solução:** com texto livre, tipo, anos, idioma, OA e citações entram no Manticore antes do teto de 5.000 obras (`q=history&type=PREPRINT` 0 → 255); o filtro de venue ignora palavras curtas e stopwords e não quebra com operadores ("Revista de Antropologia" 0 → 13.739); DOI vazio não casa nada; ordenação ascendente por ano usa índice e põe os sem ano no fim; `_links.self` no detalhe; blocos de citações e arquivos que falham saem vazios, nomeados em `meta.degraded_blocks` e fora do cache; parâmetro de texto sem palavra pesquisável é 400.
+
+### P62 · 🟢 Venues e instituições
+- **Solução:** relações de instituição listadas (até 200) e contadas à parte (CNRS: 200 filhos de 1.709 e nenhum pai → 31 / 1.709 / 25); busca de venue literal (`q=%` devolvia tudo); `search=` vazio não esconde `q=` (`pickParam`); contagem de `/institutions` com `rememberCount`, orçamento de página e `meta.sort` fiel; ordenações inversas de venues percorrem os índices (`newest ASC` 0,65 → 0,02 s); `first_publish_year` exposto.
+
+### P63 · 🟢 `cache:clear` não limpava a maior parte do cache (privacidade)
+- **Problema:** as chaves passavam por `xargs` padrão, que descarta aspas, separa espaços e aborta no primeiro apóstrofo; quase todas as chaves da API têm JSON ou texto de consulta. Os erros eram ocultados. Depois de ocultar uma pessoa, listas em cache continuavam a apontar para ela; `restart` e `deploy` também deixavam o cache.
+- **Solução:** SCAN + UNLINK dentro do Redis (Lua), falha explícita. `deploy`/`restart` só param a API depois de dependências, documentação e testes; npm roda sem segredos no ambiente.
+- **Validação:** 2.508 chaves de teste com aspas, espaços, apóstrofos e quebras de linha apagadas (antes: nenhuma); no dev apagou exatamente a entrada da API e manteve analytics e o snapshot da raiz.
+- **Pendente:** rodar `scripts/manage.sh cache:clear` em produção depois do deploy.
+
+### P64 · 🟢 Índice Manticore: delta não via novos créditos nem publicações
+- **Solução:** `works_delta` inclui obras que ganharam autoria AUTHOR ou publicação na janela; alvo da kill-list `works_main` (sem remoção sem substituto); obras indexadas precisam de publicação. Build de teste: 16.785 documentos, 18,7 s (antes 25,6 s).
+- **Pendente:** reconstruir no dev antes de 2026-12-31 02:00 (48 h dos créditos movidos para Anonymous) e puxar em produção.
+
+### P65 · 🟢 Pessoas, colaborações e métricas
+- **Solução:** rede `/persons/{id}/network` ranqueada em SQL com orçamento comum (depth=3: 503 → 1,4 s); blocos do perfil que falham nomeados e fora do cache; mesma forma de linha em todos os caminhos de lista de pessoas; filtros de ano não casam publicações sem ano; `/metrics/institutions` com orçamento e ordem servida pelo índice.
+
+### P66 · 🟢 Ensino (cursos, instrutores, bibliografias, assuntos)
+- **Solução:** estouro de tempo é 503; linha de `/subjects/{id}/works` vem de uma só publicação (obra 20004606: 2012 → 2011, como em `/works/{id}`); contagens de instrutor excluem pessoas ocultas; contagens de curso sem multiplicação de linhas; `/bibliographies` pagina antes de hidratar; enums e anos validados uma vez (`queryValidators.js`); hierarquia de assuntos protegida contra ciclos.
+
+### P67 · 🟢 Infraestrutura
+- **Solução:** URL malformada dava 500 (agora 404); `hasNext`/`hasPrev` pelo offset servido e sem teto de página; Redis e pools limitados ao orçamento da requisição; desligamento limpo; códigos de erro sempre conhecidos e chaves de acesso nunca refletidas; redação de logs restrita a segredos; o limitador de velocidade, que nunca agia, removido; ~2.500 linhas mortas removidas, incluindo validadores que escapavam HTML.
+
+### P68 · 🔵 Para o projeto do banco (não causados pela API)
+- Os erros "Lock wait timeout exceeded" não vêm da API nem do Manticore: nenhuma sessão da API mantém transação entre comandos (1.141 amostras sob carga) e o `searchd` não conecta ao MariaDB. O binlog mostra só o trabalho do operador naquela hora (`OPTIMIZE TABLE` em todas as tabelas, `ALTER TABLE venues WAIT 10`, `DELETE` em massa).
+- O histórico do cliente MariaDB contém um `DELETE FROM publications WHERE type <> 'book' AND NOT EXISTS (… title like '%П%')` invertido, que apagaria quase todas as publicações; não foi efetivado.
+- As 3.594 obras `ru` sem publicação mantêm `latest_publication_year = 2026`; `works.citation_count` está defasado (7539537: 21.493 contra 45.200 obras citantes); "none none" é uma pessoa visível com 1.227 obras; o delta do índice só verá edições de publicações, autorias apagadas e `work_subjects` se `works.updated_at` for tocado nessas mudanças.
 
 ---
 
