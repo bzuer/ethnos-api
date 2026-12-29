@@ -97,7 +97,9 @@ module.exports = {
         "description": "Always an AUTHOR-role contributor; falls back to the highest-ranked role only when the work credits no author.",
         "properties": {
           "person_id": {
-            "type": "integer"
+            "type": "integer",
+            "nullable": true,
+            "description": "Person id; null when the person has no public profile (persons.profile_hidden)."
           },
           "name": {
             "type": "string"
@@ -107,7 +109,7 @@ module.exports = {
       "first_author_id": {
         "type": "integer",
         "nullable": true,
-        "description": "Duplicate of first_author.person_id."
+        "description": "Duplicate of first_author.person_id; null when the first author has no public profile."
       },
       "first_author_identifiers": {
         "type": "object",
@@ -1071,7 +1073,9 @@ module.exports = {
     "description": "An author of the work with role, position, and affiliation.",
     "properties": {
       "person_id": {
-        "type": "integer"
+        "type": "integer",
+        "nullable": true,
+        "description": "Person id; null when the person has no public profile (persons.profile_hidden): the entry keeps the name, roles and position and is rendered as plain text."
       },
       "preferred_name": {
         "type": "string",
@@ -1100,7 +1104,8 @@ module.exports = {
             "type": "string",
             "nullable": true
           }
-        }
+        },
+        "description": "Person identifiers; every field is null when the person has no public profile."
       },
       "role": {
         "type": "string",
@@ -1343,7 +1348,8 @@ module.exports = {
     "properties": {
       "person_id": {
         "type": "integer",
-        "nullable": true
+        "nullable": true,
+        "description": "Person id; null when the person has no public profile (persons.profile_hidden): the entry keeps the name, roles and position and is rendered as plain text."
       },
       "name": {
         "type": "string",
@@ -1385,7 +1391,8 @@ module.exports = {
     "properties": {
       "person_id": {
         "type": "integer",
-        "nullable": true
+        "nullable": true,
+        "description": "Person id; null when the person has no public profile (persons.profile_hidden): the entry keeps the name, roles and position and is rendered as plain text."
       },
       "preferred_name": {
         "type": "string",
@@ -1401,7 +1408,8 @@ module.exports = {
       },
       "identifiers": {
         "type": "object",
-        "nullable": true
+        "nullable": true,
+        "description": "Person identifiers; every field is null when the person has no public profile."
       },
       "roles": {
         "type": "array",
@@ -2278,7 +2286,9 @@ module.exports = {
     "description": "First author of the parent work, or null.",
     "properties": {
       "person_id": {
-        "type": "integer"
+        "type": "integer",
+        "nullable": true,
+        "description": "Person id; null when the person has no public profile (persons.profile_hidden): the entry keeps the name, roles and position and is rendered as plain text."
       },
       "name": {
         "type": "string"

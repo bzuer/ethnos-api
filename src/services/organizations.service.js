@@ -9,6 +9,7 @@ const {
 } = require('../dto/organization.dto');
 const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
 const { hydrateAuthorNamesForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
+const { excludeHiddenPersonSql } = require('../utils/personVisibility');
 const homepageStats = require('./homepageStats.service');
 
 const ORG_TYPES = new Set(['UNIVERSITY', 'INSTITUTE', 'PUBLISHER', 'FUNDER', 'COMPANY', 'OTHER']);
@@ -284,7 +285,7 @@ class OrganizationsService {
     const includeWorks = toBooleanFlag(options.include_works, true);
     const includeRelationships = toBooleanFlag(options.include_relationships, true);
 
-    const cacheKey = `organization:v9:${id}:${[
+    const cacheKey = `organization:v10:${id}:${[
       includeProduction ? 1 : 0,
       includeAuthors ? 1 : 0,
       includeWorks ? 1 : 0,
@@ -400,6 +401,7 @@ class OrganizationsService {
         SELECT a.person_id, COUNT(DISTINCT a.work_id) AS works_count
         FROM authorships a
         WHERE a.affiliation_id = :id
+          AND ${excludeHiddenPersonSql('a.person_id')}
         GROUP BY a.person_id
         ORDER BY works_count DESC, a.person_id ASC
         LIMIT ${TOP_AUTHORS_LIMIT}

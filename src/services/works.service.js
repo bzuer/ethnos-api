@@ -16,6 +16,7 @@ const { withTimeout, isStatementTimeout, latestPublicationJoin, primaryPublicati
 const { AppError } = require('../middleware/errorHandler');
 const { ERROR_CODES } = require('../utils/responseBuilder');
 const { hydrateAuthorsForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
+const { publicPersonValueSql, visiblePersonSql } = require('../utils/personVisibility');
 const { fetchReviewRelations } = require('../utils/reviewRelations');
 const { fetchCitingRows } = require('../utils/citations');
 const searchEngine = require('./searchEngine.service');
@@ -299,7 +300,7 @@ class WorksService {
       throw new AppError('venue_id cannot be combined with full-text terms (q, author, subject, venue_name); use venue_name instead', 400, ERROR_CODES.VALIDATION);
     }
 
-    const cacheKey = worksListCacheKey('works:list:v10', page, effectiveLimit, f);
+    const cacheKey = worksListCacheKey('works:list:v11', page, effectiveLimit, f);
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;
 
@@ -319,7 +320,7 @@ class WorksService {
     const { page, limit, offset } = normalizePagination(filters);
     const effectiveLimit = Math.min(limit, 100);
     const f = normalizeWorksListFilters({ ...filters, search: null, venue_name: null, author: null, subject: null });
-    const cacheKey = worksListCacheKey('works:vitrine:v8', page, effectiveLimit, f);
+    const cacheKey = worksListCacheKey('works:vitrine:v9', page, effectiveLimit, f);
 
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;
@@ -563,7 +564,7 @@ class WorksService {
   async getWorkById(id, options = {}) {
     const includeCitations = options.includeCitations !== false;
     const includeReferences = options.includeReferences !== false;
-    const cacheKey = `work:v8:${id}:c${includeCitations ? 1 : 0}:r${includeReferences ? 1 : 0}`;
+    const cacheKey = `work:v9:${id}:c${includeCitations ? 1 : 0}:r${includeReferences ? 1 : 0}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -623,16 +624,16 @@ class WorksService {
     ] = await Promise.all([
       sequelize.query(`
         SELECT
-          a.person_id,
+          ${publicPersonValueSql('p', 'a.person_id')} AS person_id,
           a.role,
           a.position,
           a.is_corresponding,
           p.preferred_name,
           p.given_names,
           p.family_name,
-          p.orcid,
-          p.scopus_id,
-          p.lattes_id,
+          ${publicPersonValueSql('p', 'p.orcid')} AS orcid,
+          ${publicPersonValueSql('p', 'p.scopus_id')} AS scopus_id,
+          ${publicPersonValueSql('p', 'p.lattes_id')} AS lattes_id,
           o.id AS affiliation_id,
           o.name AS affiliation_name,
           o.type AS affiliation_type,
@@ -1106,7 +1107,7 @@ class WorksService {
     const pagination = normalizePagination(filters);
     const { page, limit, offset } = pagination;
     const { reading_type, year_from, year_to } = filters;
-    const cacheKey = `work:${workId}:bibliography:v3:${JSON.stringify(filters)}`;
+    const cacheKey = `work:${workId}:bibliography:v4:${JSON.stringify(filters)}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -1126,12 +1127,12 @@ class WorksService {
           c.year as course_year,
           c.program_id,
           cb.reading_type,
-          COUNT(DISTINCT ci.canonical_person_id) as instructor_count,
+          COUNT(DISTINCT p.id) as instructor_count,
           GROUP_CONCAT(DISTINCT p.preferred_name ORDER BY p.preferred_name SEPARATOR '; ') as instructors
         FROM course_bibliography cb
         JOIN courses c ON cb.course_id = c.id
         LEFT JOIN course_instructors ci ON c.id = ci.course_id
-        LEFT JOIN persons p ON ci.canonical_person_id = p.id
+        LEFT JOIN persons p ON ci.canonical_person_id = p.id AND ${visiblePersonSql('p')}
         WHERE cb.work_id = ?
       `;
 

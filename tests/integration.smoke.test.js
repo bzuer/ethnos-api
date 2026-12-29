@@ -984,5 +984,144 @@ describe('Integration smoke (real DB)', () => {
     });
   });
 
+  describe('Hidden persons (2026-12-29)', () => {
+    let db = null;
+    let hidden = [];
+    let credits = [];
+    let skipReason = null;
+
+    const personIdsIn = (value, found = new Set()) => {
+      if (Array.isArray(value)) {
+        for (const item of value) personIdsIn(item, found);
+        return found;
+      }
+      if (typeof value === 'string') {
+        const link = value.match(/^\/persons\/(\d+)/);
+        if (link) found.add(Number(link[1]));
+        return found;
+      }
+      if (!value || typeof value !== 'object') return found;
+      for (const key of ['person_id', 'first_author_id', 'collaborator_id', 'central_person_id', 'source', 'target']) {
+        if (Number.isSafeInteger(value[key])) found.add(value[key]);
+      }
+      const personShaped = 'preferred_name' in value || 'level' in value;
+      if (personShaped && Number.isSafeInteger(value.id)) found.add(value.id);
+      for (const key of ['person_1', 'person_2']) {
+        if (value[key] && Number.isSafeInteger(value[key].id)) found.add(value[key].id);
+      }
+      for (const nested of Object.values(value)) personIdsIn(nested, found);
+      return found;
+    };
+
+    const assertNoHiddenPerson = async (path) => {
+      const result = await fetchJson(path);
+      assert.ok([200, 404].includes(result.status), `${path} answered ${result.status}`);
+      const ids = personIdsIn(result.body?.data);
+      for (const person of hidden) assert.ok(!ids.has(person.id), `${path} returns hidden person ${person.id}`);
+      return result.body?.data;
+    };
+
+    const unlessSkipped = (fn) => async (t) => {
+      if (skipReason) return t.skip(skipReason);
+      return fn(t);
+    };
+
+    before(async () => {
+      if (!process.env.DB_USER) {
+        skipReason = 'no database credentials in the environment';
+        return;
+      }
+      const mysql = require('mysql2/promise');
+      db = await mysql.createConnection({
+        host: process.env.DB_HOST || 'localhost',
+        port: Number(process.env.DB_PORT || 3306),
+        user: process.env.DB_USER,
+        password: process.env.DB_PASSWORD,
+        database: process.env.DB_NAME || 'data'
+      });
+      let ids = (process.env.INTEGRATION_HIDDEN_PERSON_IDS || '')
+        .split(',').map(Number).filter((id) => Number.isSafeInteger(id) && id > 0);
+      if (ids.length === 0) {
+        try {
+          const [rows] = await db.query('SELECT id FROM persons WHERE profile_hidden = 1 ORDER BY id LIMIT 20');
+          ids = rows.map((row) => row.id);
+        } catch (error) {
+          if (error.code !== 'ER_BAD_FIELD_ERROR') throw error;
+          skipReason = 'persons.profile_hidden does not exist yet';
+          return;
+        }
+      }
+      if (ids.length === 0) {
+        skipReason = 'no hidden person in the database';
+        return;
+      }
+      [hidden] = await db.query('SELECT id, preferred_name, signature_id FROM persons WHERE id IN (?)', [ids]);
+      [credits] = await db.query(
+        'SELECT work_id, person_id, role, affiliation_id FROM authorships WHERE person_id IN (?) ORDER BY work_id DESC LIMIT 5',
+        [ids]
+      );
+    });
+
+    after(async () => {
+      if (db) await db.end();
+    });
+
+    test('a hidden person is answered as an unknown id', unlessSkipped(async () => {
+      for (const { id } of hidden.slice(0, 5)) {
+        for (const path of [`/persons/${id}`, `/persons/${id}/works`, `/persons/${id}/signatures`,
+          `/persons/${id}/collaborators`, `/persons/${id}/network`, `/instructors/${id}`]) {
+          const result = await fetchJson(path);
+          assert.equal(result.status, 404, `${path} must be 404, got ${result.status}`);
+        }
+      }
+    }));
+
+    test('a work names its hidden contributor without a link or an identifier, affiliation kept', unlessSkipped(async () => {
+      for (const credit of credits) {
+        const person = hidden.find((entry) => entry.id === credit.person_id);
+        const body = await assertNoHiddenPerson(`/works/${credit.work_id}`);
+        const entries = body.authors.filter((author) => author.preferred_name === person.preferred_name);
+        assert.ok(entries.length > 0, `work ${credit.work_id} still names ${person.id}`);
+        for (const entry of entries) {
+          assert.equal(entry.person_id, null);
+          assert.deepEqual(entry.identifiers, { orcid: null, scopus_id: null, lattes_id: null });
+        }
+        const credited = entries.find((entry) => entry.role === credit.role);
+        assert.equal(credited?.affiliation?.id ?? null, credit.affiliation_id, `work ${credit.work_id} keeps the printed affiliation`);
+        const contributor = body.contributors.find((entry) => entry.preferred_name === person.preferred_name);
+        assert.equal(contributor.person_id, null);
+        await assertNoHiddenPerson(`/publications?work_id=${credit.work_id}`);
+      }
+    }));
+
+    test('no listing returns a hidden person', unlessSkipped(async () => {
+      const paths = ['/persons?limit=100', '/metrics/persons?limit=100', '/collaborations/top?limit=100', '/instructors?limit=100'];
+      const workIds = credits.map((credit) => credit.work_id);
+      if (workIds.length > 0) {
+        const hiddenIds = hidden.map((person) => person.id);
+        const [venues] = await db.query('SELECT DISTINCT venue_id FROM publications WHERE work_id IN (?) AND venue_id IS NOT NULL LIMIT 3', [workIds]);
+        const [coauthors] = await db.query(
+          'SELECT DISTINCT person_id FROM authorships WHERE work_id IN (?) AND person_id NOT IN (?) LIMIT 3', [workIds, hiddenIds]
+        );
+        for (const { venue_id: venueId } of venues) paths.push(`/venues/${venueId}`, `/venues/${venueId}/works?limit=100`);
+        for (const { person_id: personId } of coauthors) {
+          paths.push(`/persons/${personId}`, `/persons/${personId}/collaborators?min_collaborations=1&limit=100`,
+            `/persons/${personId}/network?depth=2`);
+        }
+        for (const { affiliation_id: organizationId } of credits) {
+          if (organizationId) paths.push(`/institutions/${organizationId}`);
+        }
+      }
+      for (const person of hidden.slice(0, 5)) {
+        const name = encodeURIComponent(person.preferred_name);
+        paths.push(`/search/persons?q=${name}`, `/persons?q=${name}`, `/search/global?q=${name}`);
+        if (person.signature_id) paths.push(`/signatures/${person.signature_id}/persons`, `/signatures/${person.signature_id}/works`);
+        const suggestions = assertSuccess(await fetchJson(`/search/autocomplete?q=${name}&type=authors`), 'autocomplete').data.suggestions;
+        assert.ok(!suggestions.some((entry) => entry.text === person.preferred_name), `autocomplete suggests hidden person ${person.id}`);
+      }
+      for (const path of paths) await assertNoHiddenPerson(path);
+    }));
+  });
+
   after(() => {});
 });

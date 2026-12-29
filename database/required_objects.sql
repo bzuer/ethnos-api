@@ -29,6 +29,37 @@
 -- =============================================================================
 
 -- -----------------------------------------------------------------------------
+-- PENDING (2026-12-29): persons.profile_hidden, persons without a public profile.
+-- REQUIRED before the next API deploy. The API reads persons.profile_hidden in
+-- every person query (page, listings, search, collaborations, top authors, and
+-- the byline of every work), so an API started without the column answers 500
+-- on persons and works. scripts/manage.sh deploy / restart / start refuse to run
+-- until it exists, and leave the running API untouched.
+--
+-- The pipeline owns the definition: source
+--   /home/ubuntu/data_/pipeline/transform/add_person_rules.sql
+-- (person_rules, persons.profile_hidden TINYINT(1) NOT NULL DEFAULT 0,
+-- idx_persons_profile_hidden, fn_person_rule_action, the two persons triggers
+-- and sp_apply_person_rules). Its two ALTER TABLE persons statements take a
+-- metadata lock: stop the pipeline and check INNODB_TRX first (see the header).
+-- Then enter each person's rule in the database, never in git, and apply it:
+--   INSERT INTO person_rules (orcid, action, note) VALUES (..., 'hide_profile', ...);
+--   CALL sp_apply_person_rules(1);   -- preview
+--   CALL sp_apply_person_rules(0);   -- apply
+--
+-- After that, in this order:
+--   1. regenerate the schema snapshot (backups/);
+--   2. sudo scripts/manticore/render-config.sh && sudo scripts/manticore/reindex.sh all
+--      on dev, then the same on production (it pulls dev's build): the persons
+--      tables of config/manticore.conf read the column, and the indexer fails
+--      while it is missing (the live index keeps serving);
+--   3. scripts/manage.sh deploy on each host (the user's decision);
+--   4. scripts/manage.sh cache:clear after every later rule, and purge the
+--      person's URLs from Cloudflare.
+-- The column is checked by scripts/manage.sh test --data
+-- (persons_profile_hidden_exists, idx_persons_profile_hidden_exists).
+
+-- -----------------------------------------------------------------------------
 -- PENDING (2026-12-23): indexes for the /venues browse sorts the frontend offers.
 -- RECOMMENDED. Without them, sort_by=cited_by_count, newest and oldest read the
 -- whole venues table (467,581 rows, 417 MB because summary is stored in the row)

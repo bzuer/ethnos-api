@@ -6,6 +6,7 @@ const {
   authorshipRoleOrderSql,
   contributorNames
 } = require('../dto/helpers');
+const { publicPersonValueSql } = require('./personVisibility');
 
 const hydrateAuthorsForWorks = async (workIds, perWorkCap = Infinity) => {
   const map = new Map();
@@ -14,7 +15,7 @@ const hydrateAuthorsForWorks = async (workIds, perWorkCap = Infinity) => {
   const rows = await sequelize.query(`
     SELECT
       a.work_id,
-      a.person_id,
+      ${publicPersonValueSql('p', 'a.person_id')} AS person_id,
       a.role,
       a.position,
       a.is_corresponding,

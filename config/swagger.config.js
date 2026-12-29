@@ -15,7 +15,8 @@ const options = {
         '- Read-only by design. The only mutating endpoint is `POST /security/unblock/{ip}`.',
         '- Standard response envelope: `{ status, data, pagination?, meta? }`. Errors: `{ status: "error", message, code, timestamp }`.',
         '- Pagination accepts `page/limit` or `offset/limit`; an explicit `offset` is served as given and wins over `page`. Default page size 10, `limit` 1..100.',
-        '- Supported identifier families: DOI, ORCID, ROR, ISSN / eISSN, Scopus, OpenAlex, Wikidata, Handle, PMID, PMCID, arXiv.'
+        '- Supported identifier families: DOI, ORCID, ROR, ISSN / eISSN, Scopus, OpenAlex, Wikidata, Handle, PMID, PMCID, arXiv.',
+        '- Persons without a public profile (`persons.profile_hidden`: a person who objected to their profile, and the one Anonymous author that anonymous credits go to) are never returned as persons. `/persons/{id}`, its sub-routes and `/instructors/{id}` answer 404, as for an unknown id, and they are left out of every person listing, person search, global search, autocomplete, signature, collaboration ranking, collaborator list, network, top-author list, instructor and course list, and metrics ranking. A work still names them in its byline: `authors[]`, `contributors[]`, `contributors_preview[]`, `authors_preview[]`, `first_author` and `author_string` keep the name, roles, position and printed affiliation, with `person_id` and `first_author_id` null and every person identifier (`orcid`, `scopus_id`, `lattes_id`) null. Render such an entry as plain text, never as a link.'
       ].join('\n'),
       contact: {
         name: 'Bruno Cesar Cunha Cruz, PhD Student'
@@ -1946,7 +1947,7 @@ const options = {
       { name: 'Search', description: 'Full-text search across works, publications and persons served by Manticore Search, plus autocomplete and popular-terms helpers.' },
       { name: 'Works', description: 'Canonical academic works (articles, books, chapters, theses, conferences). Listings surface the latest matching publication per work.' },
       { name: 'Publications', description: 'Per-publication view over the `publications` + `works` + `venues` base tables, including DOI resolution and sibling navigation.' },
-      { name: 'Persons', description: 'Researcher profiles: preferred name, identifiers, affiliations, publication history, collaborators.' },
+      { name: 'Persons', description: 'Researcher profiles: preferred name, identifiers, affiliations, publication history, collaborators. A person without a public profile is answered 404 and is never listed (see the API description).' },
       { name: 'Institutions', description: 'Institutional entities (universities, institutes, companies, government, NGOs) exposed at `/institutions`.' },
       { name: 'Venues', description: 'Journals, conferences, repositories, and book series. Backed by the `venues` base table with ranking and bibliometric surface.' },
       { name: 'Citations', description: 'Citation and reference relationships, per-work metrics, and citation-network traversal.' },

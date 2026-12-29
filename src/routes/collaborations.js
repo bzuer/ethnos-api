@@ -88,7 +88,8 @@ const validateNetworkDepth = [
  *       `works.latest_publication_year`. `pagination.total` is the exact number of
  *       qualifying co-authors. A person who exists but has no co-author meeting
  *       `min_collaborations` gets 200 with an empty `collaborators[]`; 404 only when the
- *       person does not exist.
+ *       person does not exist or has no public profile. Co-authors without a public
+ *       profile are never listed.
  *     parameters:
  *       - name: id
  *         in: path
@@ -172,8 +173,9 @@ router.get('/persons/:id/collaborators', [...validatePersonId, ...validateCollab
  *       map keyed by stringified person-id; `edges` are undirected co-authorship links
  *       whose `weight` (shared works) is at least 2. The result is capped at 120 nodes
  *       with a per-node fan-out of 20 collaborators. Returns 404 when the person does
- *       not exist; a person without qualifying co-authors gets 200 with only the
- *       central node and no edges.
+ *       not exist or has no public profile; a person without qualifying co-authors gets
+ *       200 with only the central node and no edges. Persons without a public profile
+ *       are never a node.
  *     parameters:
  *       - name: id
  *         in: path

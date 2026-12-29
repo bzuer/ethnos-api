@@ -18,7 +18,7 @@ class SearchService {
     const trimmedQuery = (query || '').trim();
     const autocorrect = isAutocorrectEnabled(filters.autocorrect);
 
-    const cacheKey = `search:works:v7:${autocorrect ? 1 : 0}:${trimmedQuery}:${page}:${limit}:${offset}:${type || 'all'}:${language || 'all'}:${year_from || 'all'}:${year_to || 'all'}:${peer_reviewed === undefined ? 'all' : Number(Boolean(peer_reviewed))}:${open_access === undefined ? 'all' : Number(Boolean(open_access))}:${venue_name || 'all'}:${author || 'all'}:${subject || 'all'}:${citedByMin ?? 'all'}:${citedByMax ?? 'all'}:${sortBy || 'default'}:${sortOrder || 'desc'}`;
+    const cacheKey = `search:works:v8:${autocorrect ? 1 : 0}:${trimmedQuery}:${page}:${limit}:${offset}:${type || 'all'}:${language || 'all'}:${year_from || 'all'}:${year_to || 'all'}:${peer_reviewed === undefined ? 'all' : Number(Boolean(peer_reviewed))}:${open_access === undefined ? 'all' : Number(Boolean(open_access))}:${venue_name || 'all'}:${author || 'all'}:${subject || 'all'}:${citedByMin ?? 'all'}:${citedByMax ?? 'all'}:${sortBy || 'default'}:${sortOrder || 'desc'}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -93,7 +93,7 @@ class SearchService {
       : (filters.verified === 'false' || filters.verified === '0' || filters.verified === false ? false : undefined);
     const trimmedQuery = (query || '').trim();
     const autocorrect = isAutocorrectEnabled(filters.autocorrect);
-    const cacheKey = `search:persons:v3:${autocorrect ? 1 : 0}:${trimmedQuery}:${page}:${limit}:${offset}:${verified ?? 'all'}`;
+    const cacheKey = `search:persons:v4:${autocorrect ? 1 : 0}:${trimmedQuery}:${page}:${limit}:${offset}:${verified ?? 'all'}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -148,7 +148,7 @@ class SearchService {
     const trimmedQuery = (query || '').trim();
     const autocorrect = isAutocorrectEnabled(filters.autocorrect);
 
-    const cacheKey = `search:global:v5:${autocorrect ? 1 : 0}:${trimmedQuery}:${limit}`;
+    const cacheKey = `search:global:v6:${autocorrect ? 1 : 0}:${trimmedQuery}:${limit}`;
 
     try {
       const cached = await cacheService.get(cacheKey);

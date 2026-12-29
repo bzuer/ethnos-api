@@ -2,6 +2,7 @@ const { sequelize } = require('../models');
 const cacheService = require('./cache.service');
 const { logger } = require('../middleware/errorHandler');
 const { withTimeout, isStatementTimeout } = require('../utils/db');
+const { visiblePersonSql, isVisiblePerson } = require('../utils/personVisibility');
 const { createPagination, normalizePagination } = require('../utils/pagination');
 const { formatCollaborator, formatTopCollaboration } = require('../dto/collaborations.dto');
 
@@ -12,18 +13,10 @@ class CollaborationsService {
     const { page = 1, limit = 20, min_collaborations = 2, sort_by = 'collaboration_count' } = filters;
     const offset = Number.isFinite(parseInt(filters.offset, 10)) ? Math.max(0, parseInt(filters.offset, 10)) : (page - 1) * limit;
     
-    const cacheKey = `collaborators:v3:${personId}:${JSON.stringify(filters)}`;
-    
-    try {
-      const [exists] = await sequelize.query(
-        'SELECT 1 FROM persons WHERE id = ? LIMIT 1',
-        {
-          replacements: [parseInt(personId)],
-          type: sequelize.QueryTypes.SELECT
-        }
-      );
+    const cacheKey = `collaborators:v4:${personId}:${JSON.stringify(filters)}`;
 
-      if (!exists) {
+    try {
+      if (!(await isVisiblePerson(personId))) {
         return null;
       }
 
@@ -56,7 +49,7 @@ class CollaborationsService {
           WHERE a1.person_id = :id
         ) shared
         INNER JOIN works w ON w.id = shared.work_id
-        INNER JOIN persons p2 ON p2.id = shared.person_id
+        INNER JOIN persons p2 ON p2.id = shared.person_id AND ${visiblePersonSql('p2')}
         GROUP BY p2.id, p2.preferred_name
         HAVING collaboration_count >= :min
         ORDER BY ${orderByClause}, p2.id ASC
@@ -109,9 +102,13 @@ class CollaborationsService {
   async getCollaborationNetwork(personId, depth = 2) {
     const centralId = parseInt(personId);
     const maxDepth = Math.max(1, Math.min(parseInt(depth) || 1, 3));
-    const cacheKey = `network:v2:${centralId}:${maxDepth}`;
+    const cacheKey = `network:v3:${centralId}:${maxDepth}`;
 
     try {
+      if (!(await isVisiblePerson(centralId))) {
+        return null;
+      }
+
       const cached = await cacheService.get(cacheKey);
       if (cached) {
         logger.info(`Network for person ${centralId} retrieved from cache`);
@@ -119,7 +116,7 @@ class CollaborationsService {
       }
 
       const [central] = await sequelize.query(
-        'SELECT id, preferred_name FROM persons WHERE id = ? LIMIT 1',
+        `SELECT p.id, p.preferred_name FROM persons p WHERE p.id = ? AND ${visiblePersonSql('p')} LIMIT 1`,
         { replacements: [centralId], type: sequelize.QueryTypes.SELECT }
       );
       if (!central) {
@@ -142,7 +139,7 @@ class CollaborationsService {
                  COUNT(DISTINCT a1.work_id) AS weight
           FROM authorships a1
           INNER JOIN authorships a2 ON a1.work_id = a2.work_id AND a2.person_id <> a1.person_id
-          INNER JOIN persons p2 ON p2.id = a2.person_id
+          INNER JOIN persons p2 ON p2.id = a2.person_id AND ${visiblePersonSql('p2')}
           WHERE a1.person_id IN (${ph})
           GROUP BY a1.person_id, p2.id, p2.preferred_name
           HAVING weight >= 2
@@ -213,7 +210,10 @@ class CollaborationsService {
     try {
       pairs = await sequelize.query(withTimeout(`
         WITH top AS (
-          SELECT id FROM persons WHERE total_works >= 30 ORDER BY total_works DESC LIMIT ${COLLABORATION_RANKING_SCOPE}
+          SELECT p.id FROM persons p
+          WHERE p.total_works >= 30 AND ${visiblePersonSql('p')}
+          ORDER BY p.total_works DESC
+          LIMIT ${COLLABORATION_RANKING_SCOPE}
         ),
         pair_works AS (
           SELECT
@@ -280,7 +280,7 @@ class CollaborationsService {
     const minCollaborations = parseInt(filters.min_collaborations, 10) || 5;
     const yearFrom = filters.year_from ? parseInt(filters.year_from, 10) : null;
     const yearTo = filters.year_to ? parseInt(filters.year_to, 10) : null;
-    const cacheKey = `top_collaborations:v4:${JSON.stringify({ page, limit, offset, minCollaborations, yearFrom, yearTo })}`;
+    const cacheKey = `top_collaborations:v5:${JSON.stringify({ page, limit, offset, minCollaborations, yearFrom, yearTo })}`;
 
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;

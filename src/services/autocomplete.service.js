@@ -5,10 +5,11 @@ const POPULAR_TERMS_MAX = 50;
 const ANALYTICS_DAILY_CAP = 5000;
 const { sequelize } = require('../models');
 const searchEngine = require('./searchEngine.service');
+const { visiblePersonSql } = require('../utils/personVisibility');
 
 class AutocompleteService {
     constructor() {
-        this.cachePrefix = 'autocomplete:v3:';
+        this.cachePrefix = 'autocomplete:v4:';
         this.cacheTTL = 3600;
         this.minQueryLength = 2;
         this.maxSuggestions = 10;
@@ -186,6 +187,7 @@ class AutocompleteService {
              FROM authorships a
              INNER JOIN persons p ON p.id = a.person_id
              WHERE a.work_id IN (:ids)
+               AND ${visiblePersonSql('p')}
                AND p.preferred_name IS NOT NULL
                AND p.preferred_name != ''
              GROUP BY p.preferred_name

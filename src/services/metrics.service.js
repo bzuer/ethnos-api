@@ -3,6 +3,7 @@ const cacheService = require('./cache.service');
 const { logger } = require('../middleware/errorHandler');
 const { createPagination, normalizePagination } = require('../utils/pagination');
 const { withTimeout, isStatementTimeout } = require('../utils/db');
+const { visiblePersonSql } = require('../utils/personVisibility');
 const {
   formatAnnualStats,
   formatVenueRanking,
@@ -348,7 +349,7 @@ class MetricsService {
     const minWorks = filters.min_works !== undefined && filters.min_works !== null && filters.min_works !== ''
       ? parseInt(filters.min_works, 10)
       : null;
-    const cacheKey = `metrics:persons:v6:${JSON.stringify({ page, limit, offset, organization_id, minWorks })}`;
+    const cacheKey = `metrics:persons:v7:${JSON.stringify({ page, limit, offset, organization_id, minWorks })}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -357,7 +358,7 @@ class MetricsService {
         return cached;
       }
 
-      const whereConditions = ['p.total_works > 0'];
+      const whereConditions = ['p.total_works > 0', visiblePersonSql('p')];
       const replacements = { limit: parseInt(limit), offset: parseInt(offset) };
 
       if (Number.isFinite(minWorks) && minWorks > 0) {
@@ -450,7 +451,7 @@ class MetricsService {
     const pagination = normalizePagination(filters);
     const { page, limit, offset } = pagination;
     const minCollaborations = parseInt(filters.min_collaborations, 10) || 2;
-    const cacheKey = `metrics:collaborations:v6:${JSON.stringify({ page, limit, offset, minCollaborations })}`;
+    const cacheKey = `metrics:collaborations:v7:${JSON.stringify({ page, limit, offset, minCollaborations })}`;
 
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;

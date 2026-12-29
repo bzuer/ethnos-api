@@ -2,6 +2,7 @@ const { pool } = require('../config/database');
 const cache = require('./cache.service');
 const { createPagination } = require('../utils/pagination');
 const { withTimeout, isStatementTimeout, primaryPublicationOrder } = require('../utils/db');
+const { excludeHiddenPersonSql } = require('../utils/personVisibility');
 const { formatSubjectListItem, formatSubjectDetails, formatSubjectWork, formatSubjectCourse } = require('../dto/subjects.dto');
 
 class SubjectsService {
@@ -258,7 +259,7 @@ class SubjectsService {
   }
 
   async getSubjectCourses(id, filters = {}) {
-    const cacheKey = `subject:${id}:courses:v2:${JSON.stringify(filters)}`;
+    const cacheKey = `subject:${id}:courses:v3:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -287,7 +288,7 @@ class SubjectsService {
       FROM courses c
       JOIN course_bibliography cb ON c.id = cb.course_id
       JOIN work_subjects ws ON cb.work_id = ws.work_id
-      LEFT JOIN course_instructors ci ON c.id = ci.course_id
+      LEFT JOIN course_instructors ci ON c.id = ci.course_id AND ${excludeHiddenPersonSql('ci.canonical_person_id')}
       WHERE ws.subject_id = ?
     `;
 

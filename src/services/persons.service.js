@@ -16,12 +16,15 @@ const toVerifiedFlag = (value) => {
 const { hydrateAuthorNamesForWorks } = require('../utils/hydration');
 const searchEngine = require('./searchEngine.service');
 const { isAutocorrectEnabled } = require('../utils/spelling');
+const { visiblePersonSql, isVisiblePerson } = require('../utils/personVisibility');
 
 class PersonsService {
   async getPersonById(id) {
-    const cacheKey = `person:v4:${id}`;
-    
+    const cacheKey = `person:v5:${id}`;
+
     try {
+      if (!(await isVisiblePerson(id))) return null;
+
       const cached = await cacheService.get(cacheKey);
       if (cached) {
         logger.info(`Person ${id} retrieved from cache`);
@@ -32,7 +35,7 @@ class PersonsService {
         SELECT p.*, s.signature as name_signature
         FROM persons p
         LEFT JOIN signatures s ON p.signature_id = s.id
-        WHERE p.id = :id
+        WHERE p.id = :id AND ${visiblePersonSql('p')}
         LIMIT 1
       `), {
         replacements: { id },
@@ -136,7 +139,7 @@ class PersonsService {
           SELECT a2.person_id, p2.preferred_name, COUNT(DISTINCT a1.work_id) AS shared_works_count
           FROM authorships a1
           JOIN authorships a2 ON a1.work_id = a2.work_id AND a1.person_id <> a2.person_id
-          JOIN persons p2 ON p2.id = a2.person_id
+          JOIN persons p2 ON p2.id = a2.person_id AND ${visiblePersonSql('p2')}
           WHERE a1.person_id = :id
           GROUP BY a2.person_id, p2.preferred_name
           ORDER BY shared_works_count DESC, p2.preferred_name ASC
@@ -220,7 +223,7 @@ class PersonsService {
     const { page, limit, offset } = pagination;
     const { search, verified } = filters;
     
-    const cacheKey = `persons:v2:${JSON.stringify(filters)}`;
+    const cacheKey = `persons:v3:${JSON.stringify(filters)}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -229,7 +232,7 @@ class PersonsService {
         return cached;
       }
 
-      const whereConditions = [];
+      const whereConditions = [visiblePersonSql('p')];
       const replacements = { limit: parseInt(limit), offset: parseInt(offset) };
 
       if (search) {
@@ -304,7 +307,7 @@ class PersonsService {
         };
       }
 
-      const whereClause = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
+      const whereClause = `WHERE ${whereConditions.join(' AND ')}`;
       const countReplacements = Object.fromEntries(
         Object.entries(replacements).filter(([key]) => !['limit', 'offset'].includes(key))
       );
@@ -434,9 +437,11 @@ class PersonsService {
         orderClause = 'pub.year IS NULL, pub.year DESC, w.id DESC';
     }
 
-    const cacheKey = `person:${personId}:works:v5:${JSON.stringify({ page, limit, offset, role, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
+    const cacheKey = `person:${personId}:works:v6:${JSON.stringify({ page, limit, offset, role, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
 
     try {
+      if (!(await isVisiblePerson(personId))) return null;
+
       const cached = await cacheService.get(cacheKey);
       if (cached) {
         logger.info(`Person ${personId} works retrieved from cache`);
@@ -527,19 +532,6 @@ class PersonsService {
         })
       ]);
 
-      if (countResult[0].total === 0) {
-        const personExists = await sequelize.query(`
-          SELECT 1 FROM persons WHERE id = :personId LIMIT 1
-        `, {
-          replacements: { personId },
-          type: sequelize.QueryTypes.SELECT
-        });
-        
-        if (personExists.length === 0) {
-          return null;
-        }
-      }
-
       const total = countResult[0].total;
 
       const workIds = works.map(w => w.id).filter(Number.isFinite);
@@ -600,9 +592,11 @@ class PersonsService {
     const pagination = normalizePagination(options);
     const { page, limit, offset } = pagination;
     
-    const cacheKey = `person:${personId}:signatures:${JSON.stringify(options)}`;
-    
+    const cacheKey = `person:${personId}:signatures:v2:${JSON.stringify(options)}`;
+
     try {
+      if (!(await isVisiblePerson(personId))) return null;
+
       const cached = await cacheService.get(cacheKey);
       if (cached) {
         logger.info(`Person ${personId} signatures retrieved from cache`);
@@ -618,7 +612,7 @@ class PersonsService {
             COUNT(DISTINCT p2.id) as persons_count
           FROM persons p
           INNER JOIN signatures s ON p.signature_id = s.id
-          LEFT JOIN persons p2 ON s.id = p2.signature_id
+          LEFT JOIN persons p2 ON s.id = p2.signature_id AND ${visiblePersonSql('p2')}
           WHERE p.id = :personId
           GROUP BY s.id, s.signature, s.created_at
           ORDER BY s.signature ASC
@@ -638,19 +632,6 @@ class PersonsService {
           type: sequelize.QueryTypes.SELECT
         })
       ]);
-
-      if (countResult[0].total === 0) {
-        const personExists = await sequelize.query(`
-          SELECT 1 FROM persons WHERE id = :personId LIMIT 1
-        `, {
-          replacements: { personId },
-          type: sequelize.QueryTypes.SELECT
-        });
-        
-        if (personExists.length === 0) {
-          return null;
-        }
-      }
 
       const total = countResult[0].total;
 
@@ -675,7 +656,7 @@ class PersonsService {
     const { verified } = options;
     const autocorrect = isAutocorrectEnabled(options.autocorrect);
     const trimmed = (searchTerm || '').trim();
-    const cacheKey = `persons:search:v4:${autocorrect ? 1 : 0}:${trimmed}:${limit}:${offset}:${verified ?? 'all'}`;
+    const cacheKey = `persons:search:v5:${autocorrect ? 1 : 0}:${trimmed}:${limit}:${offset}:${verified ?? 'all'}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -686,7 +667,7 @@ class PersonsService {
     let people = [];
     if (mres.ids.length) {
       const rows = await sequelize.query(
-        withTimeout('SELECT p.id, p.preferred_name, p.given_names, p.family_name, p.orcid, p.is_verified, p.total_works, p.latest_publication_year FROM persons p WHERE p.id IN (:ids)'),
+        withTimeout(`SELECT p.id, p.preferred_name, p.given_names, p.family_name, p.orcid, p.is_verified, p.total_works, p.latest_publication_year FROM persons p WHERE p.id IN (:ids) AND ${visiblePersonSql('p')}`),
         { replacements: { ids: mres.ids }, type: sequelize.QueryTypes.SELECT }
       );
       const byId = new Map(rows.map(r => [r.id, r]));

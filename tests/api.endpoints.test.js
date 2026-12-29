@@ -1011,6 +1011,7 @@ describe('Publication shown for a work', () => {
   });
 
   test('the year bounds of an instructor bibliography bind before the person id', async () => {
+    stubResolved(sequelize, 'query', [{ ok: 1 }]);
     const statements = captureSql(pool, 'execute', (sql) => [sql.includes('COUNT(DISTINCT w.id)') ? [{ total: 0 }] : []]);
     await instructorsService.getInstructorBibliography(5, { year_from: 1990, year_to: 2000, reading_type: 'REQUIRED', limit: 10, offset: 0 });
     expect(statements.map(({ params }) => params)).toEqual([
@@ -2178,7 +2179,9 @@ describe('Search query revision', () => {
 
   test('works, persons and publications flag a degraded revision and never cache it', async () => {
     const cacheService = require('../src/services/cache.service');
+    const { sequelize } = require('../src/models');
     const writes = [];
+    stubResolved(sequelize, 'query', []);
     stubMethod(cacheService, 'get', async () => null);
     stubMethod(cacheService, 'set', async (key) => { writes.push(key); return true; });
     fakeManticore({ failKeywords: true });
@@ -2191,12 +2194,13 @@ describe('Search query revision', () => {
     expect(writes).toEqual([]);
 
     restoreStubs();
+    stubResolved(sequelize, 'query', []);
     stubMethod(cacheService, 'get', async () => null);
     stubMethod(cacheService, 'set', async (key) => { writes.push(key); return true; });
     fakeManticore();
     const healthy = await personsService.searchPersons('marcel mauss', { page: 1, limit: 10 });
     expect(healthy.meta.query_revision_degraded).toBeUndefined();
-    expect(writes).toEqual(['persons:search:v4:1:marcel mauss:10:0:all']);
+    expect(writes).toEqual(['persons:search:v5:1:marcel mauss:10:0:all']);
   });
 
   test('/publications full-text resolution is corrected too', async () => {
@@ -2538,5 +2542,182 @@ describe('Operator scripts host role', () => {
     expect(resolve('', '--prod', 'status')).toBe('prod|status');
     expect(resolve('', '--prod', '--dev')).toBe(2);
     expect(resolve('staging', 'status')).toBe(2);
+  });
+});
+
+describe('Hidden persons (profile_hidden)', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const { sequelize } = require('../src/models');
+  const cacheService = require('../src/services/cache.service');
+  const metricsService = require('../src/services/metrics.service');
+  const signaturesService = require('../src/services/signatures.service');
+  const autocompleteService = require('../src/services/autocomplete.service');
+  const searchEngine = require('../src/services/searchEngine.service');
+  const { hydrateAuthorsForWorks } = require('../src/utils/hydration');
+  const { formatWorkDetails } = require('../src/dto/work.dto');
+  const { contributorNames, countDistinctContributors } = require('../src/dto/helpers');
+
+  const HIDDEN = 70;
+  const VISIBLE = 71;
+  const maskedId = (sql, alias, expression) => sql.includes(`IF(${alias}.profile_hidden = 0, ${expression}, NULL)`);
+
+  const authorshipRows = (sql) => {
+    const mask = maskedId(sql, 'p', 'a.person_id');
+    const masked = (id) => (mask && id === HIDDEN ? null : id);
+    return [
+      { work_id: 1, person_id: masked(HIDDEN), role: 'AUTHOR', position: 1, is_corresponding: 0, preferred_name: 'Hidden Person' },
+      { work_id: 1, person_id: masked(VISIBLE), role: 'AUTHOR', position: 2, is_corresponding: 0, preferred_name: 'Visible Person' },
+      { work_id: 1, person_id: masked(HIDDEN), role: 'EDITOR', position: 1, is_corresponding: 0, preferred_name: 'Hidden Person' }
+    ];
+  };
+
+  const recordStatements = (respond = () => []) => {
+    const statements = [];
+    stubResolved(cacheService, 'get', null);
+    stubResolved(cacheService, 'set', true);
+    stubMethod(sequelize, 'query', async (sql, options = {}) => {
+      statements.push(sql);
+      return respond(sql, options);
+    });
+    return statements;
+  };
+
+  test('a byline keeps the hidden person\'s name and roles but never their id', async () => {
+    recordStatements((sql) => (sql.includes('FROM authorships a') ? authorshipRows(sql) : []));
+    const authors = (await hydrateAuthorsForWorks([1], 5)).get(1);
+    expect(authors.map((a) => a.person_id)).toEqual([null, VISIBLE, null]);
+    expect(contributorNames(authors)).toEqual(['Hidden Person', 'Visible Person']);
+    expect(countDistinctContributors(authors)).toBe(2);
+  });
+
+  test('a work card shows a hidden first author as plain text', async () => {
+    recordStatements((sql) => {
+      if (sql.includes('FROM authorships a')) return authorshipRows(sql);
+      if (sql.includes('COUNT(DISTINCT person_id)')) return [{ work_id: 1, total: 2 }];
+      if (sql.includes('WHERE w.id IN')) return [{ id: 1, title: 'A work', publication_id: 9, work_type: 'ARTICLE' }];
+      return [];
+    });
+    const [card] = await worksService._hydrateWorkList([1], { sql: '', params: [] }, { dataSource: 'test', engine: 'MariaDB' });
+    expect(card.first_author).toEqual({ person_id: null, name: 'Hidden Person' });
+    expect(card.first_author_id).toBeNull();
+    expect(card.authors_preview).toEqual(['Hidden Person', 'Visible Person']);
+    expect(card.contributors_preview[0]).toEqual({ person_id: null, name: 'Hidden Person', role: 'AUTHOR', roles: ['AUTHOR', 'EDITOR'], position: 1 });
+    expect(card.contributors_preview[1].person_id).toBe(VISIBLE);
+    expect(card.author_count).toBe(2);
+  });
+
+  test('the work page nulls the id and identifiers of a hidden author and keeps the affiliation', async () => {
+    recordStatements((sql) => {
+      if (/FROM works w\s+WHERE w\.id = \?/.test(sql)) return [{ id: 1, title: 'A work' }];
+      if (sql.includes('LEFT JOIN organizations o ON o.id = a.affiliation_id')) {
+        const hide = (expression, value) => (maskedId(sql, 'p', expression) ? null : value);
+        return [{
+          person_id: hide('a.person_id', HIDDEN), role: 'AUTHOR', position: 1, is_corresponding: 0,
+          preferred_name: 'Hidden Person', given_names: 'Hidden', family_name: 'Person',
+          orcid: hide('p.orcid', '0000-0000-0000-0001'), scopus_id: hide('p.scopus_id', '55'), lattes_id: hide('p.lattes_id', '66'),
+          affiliation_id: 4, affiliation_name: 'ETH Zurich', affiliation_type: 'UNIVERSITY', affiliation_country: 'CH'
+        }];
+      }
+      return [];
+    });
+    const result = await worksService.getWorkById(1);
+    const [author] = result.data.authors;
+    expect(author.person_id).toBeNull();
+    expect(author.identifiers).toEqual({ orcid: null, scopus_id: null, lattes_id: null });
+    expect(author.preferred_name).toBe('Hidden Person');
+    expect(author.affiliation.name).toBe('ETH Zurich');
+    expect(result.data.contributors[0].person_id).toBeNull();
+    expect(result.data.authors_count).toBe(1);
+  });
+
+  test('every person-scoped read answers as for an unknown id, before any cache', async () => {
+    const statements = recordStatements((sql) => (sql.includes('p.profile_hidden = 0 LIMIT 1') ? [] : [{ total: 1 }]));
+    stubResolved(cacheService, 'get', { id: HIDDEN, preferred_name: 'Stale cached copy' });
+    expect(await personsService.getPersonById(HIDDEN)).toBeNull();
+    expect(await personsService.getPersonWorks(HIDDEN, { page: 1, limit: 10 })).toBeNull();
+    expect(await personsService.getPersonSignatures(HIDDEN, { page: 1, limit: 10 })).toBeNull();
+    expect(await collaborationsService.getPersonCollaborators(HIDDEN, {})).toBeNull();
+    expect(await collaborationsService.getCollaborationNetwork(HIDDEN, 1)).toBeNull();
+    expect(await instructorsService.getInstructorById(HIDDEN)).toBeNull();
+    expect(await instructorsService.getInstructorStatistics(HIDDEN)).toBeNull();
+    expect((await instructorsService.getInstructorCourses(HIDDEN, { limit: 20, offset: 0 })).data).toEqual([]);
+    expect(statements.every((sql) => sql.includes('p.profile_hidden = 0 LIMIT 1'))).toBe(true);
+  });
+
+  test('the person routes answer 404 when the service finds no visible person', async () => {
+    const cases = [
+      { router: personsRouter, path: '/:id', url: '/persons/70', target: personsService, method: 'getPersonById' },
+      { router: personsRouter, path: '/:id/works', url: '/persons/70/works', target: personsService, method: 'getPersonWorks' },
+      { router: personsRouter, path: '/:id/signatures', url: '/persons/70/signatures', target: personsService, method: 'getPersonSignatures' },
+      { router: collaborationsRouter, path: '/persons/:id/collaborators', url: '/persons/70/collaborators', target: collaborationsService, method: 'getPersonCollaborators' },
+      { router: collaborationsRouter, path: '/persons/:id/network', url: '/persons/70/network', target: collaborationsService, method: 'getCollaborationNetwork' },
+      { router: instructorsRouter, path: '/:id', url: '/instructors/70', target: instructorsService, method: 'getInstructorById' }
+    ];
+    for (const entry of cases) {
+      stubResolved(entry.target, entry.method, null);
+      const req = createMockReq({ method: 'GET', path: entry.url, params: { id: '70' } });
+      const res = withResponseFormatter(req, createMockRes());
+      await invokeRouter({ router: entry.router, method: 'get', path: entry.path, req, res });
+      expect(res.statusCode).toBe(404);
+    }
+  });
+
+  test('person listings and rankings select visible persons only', async () => {
+    const statements = recordStatements((sql) => (sql.includes('COUNT(') ? [{ total: 0 }] : []));
+    stubResolved(searchEngine, 'searchPersonIds', { ids: [VISIBLE, HIDDEN], total: 2, exact: true });
+    stubResolved(autocompleteService, '_fetchWorkIdsByPrefix', [1]);
+
+    await personsService.getPersons({ page: 1, limit: 10 });
+    await personsService.getPersons({ page: 1, limit: 10, signature: 'SMITH J' });
+    await personsService.searchPersons('person', { page: 1, limit: 10 });
+    await metricsService.getPersonProduction({ page: 1, limit: 10 });
+    await collaborationsService.rankCollaborationPairs({ minCollaborations: 2, limit: 10, offset: 0 });
+    await signaturesService.getSignaturePersons(3, { limit: 10, offset: 0 });
+    await autocompleteService.getAuthorSuggestions('person', 5);
+    const personReads = statements.filter((sql) => /FROM persons p\b|JOIN persons p\b/.test(sql));
+    expect(personReads.length).toBeGreaterThanOrEqual(8);
+    for (const sql of personReads) expect(sql).toContain('p.profile_hidden = 0');
+
+    statements.length = 0;
+    await venuesService._loadTopAuthors(5, 10);
+    await orgsService.loadTopAuthors(5);
+    expect(statements).toHaveLength(2);
+    for (const sql of statements) {
+      expect(sql).toContain('a.person_id NOT IN (SELECT hp.id FROM persons hp WHERE hp.profile_hidden = 1)');
+    }
+  });
+
+  test('a person search hit that is hidden is never hydrated', async () => {
+    recordStatements((sql) => (sql.includes('p.profile_hidden = 0')
+      ? [{ id: VISIBLE, preferred_name: 'Visible Person', total_works: 3 }]
+      : [{ id: VISIBLE, preferred_name: 'Visible Person', total_works: 3 }, { id: HIDDEN, preferred_name: 'Hidden Person', total_works: 9 }]));
+    stubResolved(searchEngine, 'searchPersonIds', { ids: [HIDDEN, VISIBLE], total: 2, exact: true });
+    const result = await personsService.searchPersons('person', { page: 1, limit: 10 });
+    expect(result.data.map((person) => person.id)).toEqual([VISIBLE]);
+  });
+
+  test('the persons index leaves hidden persons out, and the delta kill-list still removes them from main', () => {
+    const conf = fs.readFileSync(path.join(__dirname, '../config/manticore.conf'), 'utf8');
+    const source = (name) => conf.slice(conf.indexOf(`source ${name} `), conf.indexOf('}', conf.indexOf(`source ${name} `)));
+    for (const name of ['persons_main', 'persons_delta']) {
+      const sqlQuery = source(name).split('sql_attr_uint')[0];
+      expect(sqlQuery).toContain('AND p.profile_hidden = 0');
+    }
+    expect(source('persons_delta').split('sql_query_killlist')[1]).not.toContain('profile_hidden');
+  });
+
+  test('a work page shows no hidden person\'s link even when the DTO receives one entry per role', () => {
+    const detail = formatWorkDetails({
+      id: 1,
+      authors: [
+        { person_id: null, preferred_name: 'Hidden Person', identifiers: { orcid: null, scopus_id: null, lattes_id: null }, role: 'AUTHOR', position: 1 },
+        { person_id: null, preferred_name: 'Hidden Person', identifiers: { orcid: null, scopus_id: null, lattes_id: null }, role: 'EDITOR', position: 1 }
+      ]
+    });
+    expect(detail.contributors).toHaveLength(1);
+    expect(detail.contributors[0].roles).toEqual(['AUTHOR', 'EDITOR']);
+    expect(detail.contributors[0].person_id).toBeNull();
+    expect(detail.contributor_roles).toEqual({ AUTHOR: 1, EDITOR: 1 });
   });
 });

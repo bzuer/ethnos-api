@@ -207,7 +207,7 @@ router.get('/statistics', instructorsController.getInstructorsStatistics);
  *     summary: Get instructor by ID
  *     description: >-
  *       Single instructor, with _links.self and _links.person. Returns 404 INSTRUCTOR_NOT_FOUND when the
- *       person id is not present in course_instructors. Cached for 1 hour.
+ *       person id is not present in course_instructors or the person has no public profile. Cached for 1 hour.
  *     tags: [Instructors]
  *     parameters:
  *       - in: path
@@ -246,7 +246,7 @@ router.get('/:id', validateInstructorId, instructorsController.getInstructorById
  * /instructors/{id}/courses:
  *   get:
  *     summary: List courses taught by an instructor
- *     description: Courses for the instructor, ordered by year DESC, semester, name. Unknown ids yield an empty page (no 404). Cached for 30 minutes.
+ *     description: Courses for the instructor, ordered by year DESC, semester, name. Unknown ids and persons without a public profile yield an empty page (no 404). Cached for 30 minutes.
  *     tags: [Instructors]
  *     parameters:
  *       - in: path
@@ -323,7 +323,7 @@ router.get('/:id', validateInstructorId, instructorsController.getInstructorById
  *     summary: Rich instructor teaching and authorship profile
  *     description: >-
  *       Combined teaching + authorship analytics for one instructor. Gates on course_instructors membership
- *       (404 INSTRUCTOR_NOT_FOUND for non-instructors). No pagination or query params. recent_authored_works
+ *       (404 INSTRUCTOR_NOT_FOUND for non-instructors and persons without a public profile). No pagination or query params. recent_authored_works
  *       lists up to 10 distinct works (one publication per work, works without a year last).
  *       Bibliography-derived sub-arrays are empty while course_bibliography holds no rows. Cached for 30 minutes.
  *     tags: [Instructors]

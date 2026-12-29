@@ -133,7 +133,7 @@ Corpus-wide instructor aggregates plus a top-instructors leaderboard. No paramet
 
 ## `GET /instructors/{id}`
 
-Single-instructor detail. Returns **404 `INSTRUCTOR_NOT_FOUND`** when the person id is not in `course_instructors`; a person who exists but teaches nothing is not an instructor. Cached 1 hour.
+Single-instructor detail. Returns **404 `INSTRUCTOR_NOT_FOUND`** when the person id is not in `course_instructors` or the person has no public profile ([conventions](../00-conventions.md#persons-without-a-public-profile)); a person who exists but teaches nothing is not an instructor. Cached 1 hour.
 
 **Path parameters:** `id` (integer ≥ 1, a `persons.id`).
 
@@ -185,7 +185,7 @@ GET /instructors/99999999999   # -> 404 INSTRUCTOR_NOT_FOUND
 
 ## `GET /instructors/{id}/courses`
 
-Courses taught by the instructor, ordered `year DESC, semester, name`. An unknown or non-instructor id returns HTTP 200 with an empty page, not 404. Cached 30 minutes.
+Courses taught by the instructor, ordered `year DESC, semester, name`. An unknown or non-instructor id, or a person without a public profile, returns HTTP 200 with an empty page, not 404. Cached 30 minutes.
 
 **Query parameters** (all optional)
 
@@ -242,7 +242,7 @@ Courses taught by the instructor, ordered `year DESC, semester, name`. An unknow
 
 ## `GET /instructors/{id}/statistics`
 
-Combined teaching and authorship analytics for one instructor. Returns **404 `INSTRUCTOR_NOT_FOUND`** when the person does not exist or is not in `course_instructors`. No parameters, no pagination. Cached 30 minutes.
+Combined teaching and authorship analytics for one instructor. Returns **404 `INSTRUCTOR_NOT_FOUND`** when the person does not exist, has no public profile or is not in `course_instructors`. `most_used_authors_in_courses` and `teaching_collaborators` leave out persons without a public profile. No parameters, no pagination. Cached 30 minutes.
 
 **Example response** (the analytical arrays are empty because this instructor has no bibliography or authorships)
 

@@ -19,6 +19,8 @@ Persons link outward to:
 
 Corpus (measured 2026-10-14): **4,903,220 persons**, **1,545,674 verified**. Most persons have a single work. Productive ones are the exception, for example id `3589585` (John C Campbell): 1,230 works, h-index 16.
 
+**Persons without a public profile** (`persons.profile_hidden`) are never returned by this domain: `/persons/{id}` and every nested route answer 404 as for an unknown id, and they are absent from `GET /persons` (list, `signature`, `search`), from `top_collaborators` and from every signature count. Their works still name them, without a link; see [../00-conventions.md](../00-conventions.md#persons-without-a-public-profile).
+
 Global conventions (envelope, pagination, rate limiting, error codes, normalization, shared citation and sort parameters) are in [../00-conventions.md](../00-conventions.md). The default page size is 10. An explicit `offset` is served as given and echoed in `meta.pagination_extras.offset`.
 
 ## Identifiers on person payloads
@@ -146,7 +148,7 @@ Full researcher profile: metrics, identifiers, primary affiliation, authorship p
 
 | param | type | notes |
 |---|---|---|
-| `id` | integer ≥ 1 | Person id. Non-existent → **404 NOT_FOUND**. |
+| `id` | integer ≥ 1 | Person id. Non-existent, or without a public profile → **404 NOT_FOUND**. |
 
 **Example response** (`GET /persons/3589585`, arrays trimmed to one element)
 

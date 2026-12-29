@@ -3,6 +3,7 @@ const cache = require('./cache.service');
 const { createPagination } = require('../utils/pagination');
 const { latestPublicationJoin } = require('../utils/db');
 const { authorshipRoleOrderSql, contributorNames } = require('../dto/helpers');
+const { visiblePersonSql, isVisiblePerson } = require('../utils/personVisibility');
 const {
   formatInstructorListItem,
   formatInstructorDetails,
@@ -12,10 +13,19 @@ const {
   formatInstructorStatistics
 } = require('../dto/instructor.dto');
 
+const emptyInstructorPage = ({ limit = 20, offset = 0 } = {}) => ({
+  data: [],
+  pagination: createPagination(
+    Math.floor(parseInt(offset) / parseInt(limit)) + 1,
+    parseInt(limit),
+    0
+  )
+});
+
 class InstructorsService {
   
   async getInstructors(filters = {}) {
-    const cacheKey = `instructors:list:v2:${JSON.stringify(filters)}`;
+    const cacheKey = `instructors:list:v3:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -48,7 +58,7 @@ class InstructorsService {
       FROM persons p
       JOIN course_instructors ci ON p.id = ci.canonical_person_id
       JOIN courses c ON ci.course_id = c.id
-      WHERE 1=1
+      WHERE ${visiblePersonSql('p')}
     `;
 
     const params = [];
@@ -101,7 +111,7 @@ class InstructorsService {
       FROM persons p
       JOIN course_instructors ci ON p.id = ci.canonical_person_id
       JOIN courses c ON ci.course_id = c.id
-      WHERE 1=1
+      WHERE ${visiblePersonSql('p')}
       ${role ? 'AND ci.role = ?' : ''}
       ${program_id ? 'AND c.program_id = ?' : ''}
       ${year_from ? 'AND c.year >= ?' : ''}
@@ -136,7 +146,8 @@ class InstructorsService {
   }
 
   async getInstructorById(personId) {
-    const cacheKey = `instructor:v3:${personId}`;
+    const cacheKey = `instructor:v4:${personId}`;
+    if (!(await isVisiblePerson(personId))) return null;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -162,7 +173,7 @@ class InstructorsService {
       JOIN course_instructors ci ON p.id = ci.canonical_person_id
       JOIN courses c ON ci.course_id = c.id
       LEFT JOIN course_bibliography cb ON c.id = cb.course_id
-      WHERE p.id = ?
+      WHERE p.id = ? AND ${visiblePersonSql('p')}
       GROUP BY p.id, p.preferred_name, p.given_names, p.family_name, p.orcid, p.lattes_id, p.scopus_id, p.is_verified, p.created_at
     `;
 
@@ -183,7 +194,8 @@ class InstructorsService {
   }
 
   async getInstructorCourses(personId, filters = {}) {
-    const cacheKey = `instructor:${personId}:courses:${JSON.stringify(filters)}`;
+    const cacheKey = `instructor:${personId}:courses:v2:${JSON.stringify(filters)}`;
+    if (!(await isVisiblePerson(personId))) return emptyInstructorPage(filters);
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -290,7 +302,8 @@ class InstructorsService {
   }
 
   async getInstructorSubjectsExpertise(personId, filters = {}) {
-    const cacheKey = `instructor:${personId}:subjects:${JSON.stringify(filters)}`;
+    const cacheKey = `instructor:${personId}:subjects:v2:${JSON.stringify(filters)}`;
+    if (!(await isVisiblePerson(personId))) return emptyInstructorPage(filters);
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -360,7 +373,8 @@ class InstructorsService {
   }
 
   async getInstructorBibliography(personId, filters = {}) {
-    const cacheKey = `instructor:${personId}:bibliography:v3:${JSON.stringify(filters)}`;
+    const cacheKey = `instructor:${personId}:bibliography:v4:${JSON.stringify(filters)}`;
+    if (!(await isVisiblePerson(personId))) return emptyInstructorPage(filters);
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -477,7 +491,8 @@ class InstructorsService {
   }
 
   async getInstructorStatistics(personId) {
-    const cacheKey = `instructor:${personId}:statistics:v4`;
+    const cacheKey = `instructor:${personId}:statistics:v5`;
+    if (!(await isVisiblePerson(personId))) return null;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -493,7 +508,7 @@ class InstructorsService {
         p.is_verified,
         p.created_at
       FROM persons p
-      WHERE p.id = ?
+      WHERE p.id = ? AND ${visiblePersonSql('p')}
     `;
 
     const [personInfo] = await pool.execute(personInfoQuery, [personId]);
@@ -597,7 +612,7 @@ class InstructorsService {
       FROM course_instructors ci
       INNER JOIN course_bibliography cb ON cb.course_id = ci.course_id
       INNER JOIN authorships a ON a.work_id = cb.work_id
-      INNER JOIN persons p ON p.id = a.person_id
+      INNER JOIN persons p ON p.id = a.person_id AND ${visiblePersonSql('p')}
       WHERE ci.canonical_person_id = ?
       GROUP BY p.id, p.preferred_name
       ORDER BY usage_count DESC, courses_count DESC, p.preferred_name ASC
@@ -631,7 +646,7 @@ class InstructorsService {
       FROM course_instructors ci1
       JOIN courses c ON ci1.course_id = c.id
       JOIN course_instructors ci2 ON c.id = ci2.course_id AND ci1.canonical_person_id != ci2.canonical_person_id
-      JOIN persons p2 ON ci2.canonical_person_id = p2.id
+      JOIN persons p2 ON ci2.canonical_person_id = p2.id AND ${visiblePersonSql('p2')}
       WHERE ci1.canonical_person_id = ?
       GROUP BY p2.id, p2.preferred_name
       ORDER BY shared_courses DESC
@@ -677,7 +692,7 @@ class InstructorsService {
   }
 
   async getInstructorsStatistics() {
-    const cacheKey = 'instructors:statistics:v2';
+    const cacheKey = 'instructors:statistics:v3';
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -719,6 +734,7 @@ class InstructorsService {
       FROM persons p
       JOIN course_instructors ci ON p.id = ci.canonical_person_id
       JOIN courses c ON ci.course_id = c.id
+      WHERE ${visiblePersonSql('p')}
       GROUP BY p.id, p.preferred_name
       ORDER BY courses_taught DESC
       LIMIT 10

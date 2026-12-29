@@ -88,6 +88,18 @@ WHERE TABLE_SCHEMA = DATABASE()
   AND TABLE_NAME = 'persons'
   AND INDEX_NAME = 'ft_persons_names'
 UNION ALL
+SELECT 'persons_profile_hidden_exists', COUNT(*)
+FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = DATABASE()
+  AND TABLE_NAME = 'persons'
+  AND COLUMN_NAME = 'profile_hidden'
+UNION ALL
+SELECT 'idx_persons_profile_hidden_exists', COUNT(DISTINCT INDEX_NAME)
+FROM information_schema.STATISTICS
+WHERE TABLE_SCHEMA = DATABASE()
+  AND TABLE_NAME = 'persons'
+  AND INDEX_NAME = 'idx_persons_profile_hidden'
+UNION ALL
 SELECT 'legacy_summary_publications_gone',
        CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END
 FROM information_schema.TABLES

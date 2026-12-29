@@ -442,6 +442,34 @@ generate_docs() {
 
 # ─── Validation summary ─────────────────────────────────────────────────────
 
+# Columns this API version reads in every query of its table: started before
+# the operator adds them, it answers 500 on every person and work page.
+REQUIRED_DB_COLUMNS=(persons.profile_hidden)
+
+missing_db_columns() {
+  local db_client db_host="${DB_HOST:-localhost}" entry found missing=()
+  [ "$db_host" = "localhost" ] && db_host="127.0.0.1"
+  db_client=$(command -v mariadb || command -v mysql || true)
+  for entry in "${REQUIRED_DB_COLUMNS[@]}"; do
+    found=$("$db_client" -h "$db_host" -P "${DB_PORT:-3306}" -u "${DB_USER}" --password="${DB_PASSWORD}" \
+      -D "${DB_NAME:-data}" --batch --skip-column-names \
+      -e "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${entry%%.*}' AND COLUMN_NAME = '${entry#*.}'" \
+      2>/dev/null || echo 0)
+    [ "$found" = 1 ] || missing+=("$entry")
+  done
+  echo "${missing[*]:-}"
+}
+
+require_db_schema() {
+  local missing
+  missing=$(missing_db_columns)
+  if [ -n "$missing" ]; then
+    err "The database lacks ${missing}, which this API version reads; the operator applies database/required_objects.sql first. The running API was left untouched."
+    return 1
+  fi
+  log "Database schema OK (${REQUIRED_DB_COLUMNS[*]})"
+}
+
 validate_all() {
   step "Final validation ($HOST_ROLE)"
   local ok=0 fail=0
@@ -476,6 +504,16 @@ validate_all() {
     ok=$((ok + 1))
   else
     echo -e "  [FAIL] MariaDB role for $HOST_ROLE: $DB_ROLE_STATUS"
+    fail=$((fail + 1))
+  fi
+
+  local missing_columns
+  missing_columns=$(missing_db_columns)
+  if [ -z "$missing_columns" ]; then
+    echo -e "  [OK] database schema (${REQUIRED_DB_COLUMNS[*]})"
+    ok=$((ok + 1))
+  else
+    echo -e "  [FAIL] database schema: missing ${missing_columns} — see database/required_objects.sql"
     fail=$((fail + 1))
   fi
 
@@ -560,6 +598,7 @@ validate_all() {
 cmd_restart() {
   step "Restart"
   load_env
+  require_db_schema
 
   ensure_nginx
 
@@ -582,6 +621,7 @@ cmd_restart() {
 cmd_deploy() {
   step "Deploy"
   load_env
+  require_db_schema
 
   ensure_nginx
 
@@ -611,6 +651,7 @@ cmd_deploy() {
 cmd_start() {
   load_env
   check_mariadb
+  require_db_schema
   check_redis
   ensure_nginx
   check_api
@@ -629,6 +670,13 @@ cmd_status() {
   load_env
   check_nginx || true
   validate_all
+}
+
+cmd_cache_clear() {
+  load_env
+  step "Clearing API caches"
+  clear_caches
+  log "API cache prefixes cleared; search analytics and the root snapshot are kept"
 }
 
 cmd_nginx() {
@@ -798,6 +846,8 @@ Lifecycle (with automatic infrastructure verification):
   start               Verify all infrastructure, install/repair the nginx vhost, start API, validate
   stop                Stop API service and kill rogue processes (nginx keeps the public port)
   status              Validate all infrastructure and report (never writes to /etc)
+  cache:clear         Delete the API's Redis cache prefixes without restarting (e.g. after a
+                      person is hidden); search analytics and the root snapshot are kept
 
 Nginx (the API is only ever published through it):
   nginx               Render and install the vhost, nginx -t, reload (needs sudo)
@@ -831,6 +881,7 @@ main() {
     start)            cmd_start ;;
     stop)             cmd_stop ;;
     status)           cmd_status ;;
+    cache:clear)      cmd_cache_clear ;;
     systemd:install)  cmd_systemd_install ;;
     nginx|nginx:install) cmd_nginx "${1:-}" ;;
     uninstall)        cmd_uninstall ;;

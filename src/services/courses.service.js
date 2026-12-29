@@ -3,6 +3,7 @@ const cache = require('./cache.service');
 const { createPagination } = require('../utils/pagination');
 const { latestPublicationJoin } = require('../utils/db');
 const { authorshipRoleOrderSql, contributorNames } = require('../dto/helpers');
+const { visiblePersonSql } = require('../utils/personVisibility');
 const {
   formatCourseListItem,
   formatCourseDetails,
@@ -14,7 +15,7 @@ const {
 class CoursesService {
   
   async getCourses(filters = {}) {
-    const cacheKey = `courses:list:${JSON.stringify(filters)}`;
+    const cacheKey = `courses:list:v2:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -38,12 +39,12 @@ class CoursesService {
         c.year,
         c.created_at,
         c.source_file,
-        COUNT(DISTINCT ci.canonical_person_id) as instructor_count,
+        COUNT(DISTINCT p.id) as instructor_count,
         COUNT(DISTINCT cb.work_id) as bibliography_count,
         GROUP_CONCAT(DISTINCT p.preferred_name ORDER BY p.preferred_name SEPARATOR '; ') as instructors
       FROM courses c
       LEFT JOIN course_instructors ci ON c.id = ci.course_id
-      LEFT JOIN persons p ON ci.canonical_person_id = p.id
+      LEFT JOIN persons p ON ci.canonical_person_id = p.id AND ${visiblePersonSql('p')}
       LEFT JOIN course_bibliography cb ON c.id = cb.course_id
       WHERE 1=1
     `;
@@ -113,7 +114,7 @@ class CoursesService {
   }
 
   async getCourseById(id) {
-    const cacheKey = `course:v2:${id}`;
+    const cacheKey = `course:v3:${id}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -128,13 +129,13 @@ class CoursesService {
         c.year,
         c.created_at,
         c.source_file,
-        COUNT(DISTINCT ci.canonical_person_id) as instructor_count,
+        COUNT(DISTINCT pi.id) as instructor_count,
         COUNT(DISTINCT cb.work_id) as bibliography_count,
         COUNT(DISTINCT ws.subject_id) as subject_count,
         GROUP_CONCAT(DISTINCT pi.preferred_name ORDER BY pi.preferred_name SEPARATOR '; ') as instructors
       FROM courses c
       LEFT JOIN course_instructors ci ON c.id = ci.course_id
-      LEFT JOIN persons pi ON pi.id = ci.canonical_person_id
+      LEFT JOIN persons pi ON pi.id = ci.canonical_person_id AND ${visiblePersonSql('pi')}
       LEFT JOIN course_bibliography cb ON c.id = cb.course_id
       LEFT JOIN course_bibliography cb2 ON c.id = cb2.course_id
       LEFT JOIN work_subjects ws ON cb2.work_id = ws.work_id
@@ -151,7 +152,7 @@ class CoursesService {
   }
 
   async getCourseDetailsById(id, options = {}) {
-    const cacheKey = `course:details:v3:${id}:${JSON.stringify(options)}`;
+    const cacheKey = `course:details:v4:${id}:${JSON.stringify(options)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -215,12 +216,13 @@ class CoursesService {
       result.instructors = instructors.data;
 
       const instructorStatsQuery = `
-        SELECT 
-          role,
+        SELECT
+          ci.role,
           COUNT(*) as count
-        FROM course_instructors 
-        WHERE course_id = ?
-        GROUP BY role
+        FROM course_instructors ci
+        JOIN persons p ON p.id = ci.canonical_person_id AND ${visiblePersonSql('p')}
+        WHERE ci.course_id = ?
+        GROUP BY ci.role
       `;
       const [instructorStats] = await pool.execute(instructorStatsQuery, [id]);
       
@@ -267,7 +269,7 @@ class CoursesService {
   }
 
   async getCourseInstructors(courseId, filters = {}) {
-    const cacheKey = `course:${courseId}:instructors:${JSON.stringify(filters)}`;
+    const cacheKey = `course:${courseId}:instructors:v2:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -288,7 +290,7 @@ class CoursesService {
         p.orcid,
         p.is_verified
       FROM course_instructors ci
-      JOIN persons p ON ci.canonical_person_id = p.id
+      JOIN persons p ON ci.canonical_person_id = p.id AND ${visiblePersonSql('p')}
       WHERE ci.course_id = ?
     `;
 
@@ -307,7 +309,7 @@ class CoursesService {
     const countQuery = `
       SELECT COUNT(*) as total
       FROM course_instructors ci
-      JOIN persons p ON ci.canonical_person_id = p.id
+      JOIN persons p ON ci.canonical_person_id = p.id AND ${visiblePersonSql('p')}
       WHERE ci.course_id = ?
       ${role ? 'AND ci.role = ?' : ''}
     `;

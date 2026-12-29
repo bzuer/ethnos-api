@@ -22,6 +22,14 @@ A work credits people through `authorships`, which is keyed `(work_id, person_id
 
 Counts follow the person, not the row: `authors_count` (detail) and `author_count` (listings) report **distinct people**.
 
+**A contributor can have no public profile** ([conventions](../00-conventions.md#persons-without-a-public-profile)). The entry keeps its name, roles, position and affiliation, but `person_id` (and `first_author.person_id` / `first_author_id` when it is the first author) and every identifier are `null`. Show the name as plain text. Example on `/works/{id}`:
+
+```json
+{ "person_id": null, "preferred_name": "…", "identifiers": { "orcid": null, "scopus_id": null, "lattes_id": null },
+  "role": "AUTHOR", "position": 1, "is_corresponding": false,
+  "affiliation": { "id": 1234, "name": "Example University", "type": "UNIVERSITY", "country": "CH", "_links": { "self": "/institutions/1234" } } }
+```
+
 On listings, `authors_preview[]` is an array of plain strings (deduplicated by person, AUTHOR first) and `contributors_preview[]` carries the same people with their `role`, so a translator is distinguishable from an author. `first_author` always resolves to an `AUTHOR`-role contributor, falling back to the highest-ranked role only when the work credits no author at all.
 
 ---
@@ -554,10 +562,10 @@ GET /works/19121098                       # a PREPRINT + ARTICLE work
 
 | field | type | notes |
 |---|---|---|
-| `person_id` | int | → `/persons/{person_id}`. |
+| `person_id` | int \| null | → `/persons/{person_id}`; `null` for a person without a public profile (render the name as plain text). |
 | `preferred_name` | string | |
 | `given_names` / `family_name` | string \| null | |
-| `identifiers` | object | `{ orcid, scopus_id, lattes_id }`, each string or null. |
+| `identifiers` | object | `{ orcid, scopus_id, lattes_id }`, each string or null; all null for a person without a public profile. |
 | `role` | string | `AUTHOR` \| `EDITOR` \| `TRANSLATOR` \| `REVIEWER`. |
 | `position` | int | 1-based **within the role**. |
 | `is_corresponding` | bool | |

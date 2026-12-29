@@ -3,11 +3,12 @@ const cache = require('./cache.service');
 const { formatBibliographyItem } = require('../dto/bibliography.dto');
 const { authorshipRoleOrderSql, contributorNames } = require('../dto/helpers');
 const { latestPublicationJoin, primaryPublicationId } = require('../utils/db');
+const { visiblePersonSql, excludeHiddenPersonSql } = require('../utils/personVisibility');
 
 class BibliographyService {
   
   async getBibliography(filters = {}) {
-    const cacheKey = `bibliography:list:v3:${JSON.stringify(filters)}`;
+    const cacheKey = `bibliography:list:v4:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -89,7 +90,7 @@ class BibliographyService {
         FROM course_bibliography cb
         LEFT JOIN publications latest ON latest.id = (${primaryPublicationId('cb.work_id')})
         LEFT JOIN course_instructors ci ON cb.course_id = ci.course_id
-        LEFT JOIN persons p ON ci.canonical_person_id = p.id
+        LEFT JOIN persons p ON ci.canonical_person_id = p.id AND ${visiblePersonSql('p')}
         GROUP BY cb.course_id, cb.work_id, latest.year, latest.open_access
       ) bm ON cb.course_id = bm.course_id AND cb.work_id = bm.work_id
       WHERE 1=1
@@ -108,7 +109,7 @@ class BibliographyService {
     }
 
     if (instructor_id) {
-      baseQuery += ' AND EXISTS (SELECT 1 FROM course_instructors ci2 WHERE ci2.course_id = cb.course_id AND ci2.canonical_person_id = ?)';
+      baseQuery += ` AND EXISTS (SELECT 1 FROM course_instructors ci2 WHERE ci2.course_id = cb.course_id AND ci2.canonical_person_id = ? AND ${excludeHiddenPersonSql('ci2.canonical_person_id')})`;
       params.push(instructor_id);
     }
 

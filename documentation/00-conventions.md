@@ -227,6 +227,14 @@ A work can hold several publications, and it is normal for one to have a DOI and
 - With filters, the row shows a publication that matches them, so it can differ from the work page.
 - The shown year is not always the work's latest: a registered 2024 edition is shown before an unregistered 2026 one. The year sorts of `/works`, `/venues/{id}/works` and `/institutions/{id}/works` use the latest year (42 works had an older year shown, measured 2026-12-20).
 
+### Persons without a public profile
+Some persons are never shown as persons (`persons.profile_hidden`, set by the data pipeline): a person who objected to their profile, and the one **Anonymous** author that anonymous credits are moved to. For them:
+
+- `/persons/{id}` and every `/persons/{id}/*` route (works, signatures, collaborators, network) and `/instructors/{id}` answer **404**, exactly as for an unknown id. `/instructors/{id}/{courses,subjects,bibliographies}` answer an empty page, as they do for an unknown id.
+- They are left out of person lists, person search, global search, author autocomplete, signatures, `/collaborations/top`, other people's collaborators and networks, the top authors of venues and institutions, instructor and course lists, and `/metrics/persons`.
+- A work still names them, because its byline does: `authors[]`, `contributors[]`, `contributors_preview[]`, `authors_preview[]`, `first_author` and `author_string` keep the **name, roles, position and printed affiliation** (the Anonymous author has none). `person_id`, `first_author_id` and every person identifier (`identifiers.orcid`, `scopus_id`, `lattes_id`) are **null**. Render such an entry as plain text, never as a link, and do not fall back to another id field.
+- A contributor with a null `person_id` is keyed by name: no two persons share a stored name, so the same hidden person holding two roles on a work is still one entry in `contributors[]` with both roles.
+
 ---
 
 ## 8. Search-engine model

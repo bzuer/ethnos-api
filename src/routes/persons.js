@@ -162,7 +162,9 @@ router.get('/', validatePersonsQuery, personsController.getPersons);
  *       affiliation, authorship profile, top 10 subjects, top 10 collaborators and up to
  *       10 recent works. `recent_works` has one row per work with the highest-ranked
  *       `role`, every role in `roles[]` and the position within that role, ordered by
- *       publication year (newest first, NULL years last).
+ *       publication year (newest first, NULL years last). A person without a public
+ *       profile (`persons.profile_hidden`) is answered 404, as an unknown id, here and
+ *       on every `/persons/{id}/*` route, and never appears in `top_collaborators`.
  *     tags: [Persons]
  *     parameters:
  *       - in: path
@@ -203,8 +205,9 @@ router.get('/:id', validatePersonId, personsController.getPerson);
  *     summary: Get signatures linked to a person
  *     description: >-
  *       The name signature linked to the person through `persons.signature_id` (0 or 1
- *       row), with `persons_count` = persons sharing that signature. 404 when the person
- *       does not exist.
+ *       row), with `persons_count` = persons sharing that signature (persons without a
+ *       public profile are not counted). 404 when the person does not exist or has no
+ *       public profile.
  *     tags: [Persons]
  *     parameters:
  *       - in: path
@@ -267,7 +270,7 @@ const validateSignaturesQuery = [
  *       `authorship.role` is the highest-ranked role held, `authorship.roles` lists every
  *       role (complete even under a `role` filter) and `authorship.position` is the
  *       position within that role. Displayed publication fields come from one
- *       publication: DOI first, then latest year, then highest id. Counts are exact; 404 when the person does not exist.
+ *       publication: DOI first, then latest year, then highest id. Counts are exact; 404 when the person does not exist or has no public profile.
  *     tags: [Persons]
  *     parameters:
  *       - in: path

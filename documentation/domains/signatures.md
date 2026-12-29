@@ -204,7 +204,7 @@ Paginated list of the `persons` that share this signature (`persons.signature_id
 | `metrics.works_count` | integer | `persons.total_works`. |
 | `metrics.latest_publication_year` | integer \| null | Most recent publication year for the person. |
 
-**Notes:** `pagination.total` is an exact count of persons with this `signature_id`. A non-existent signature returns **404** `NOT_FOUND` (`"Signature not found"`).
+**Notes:** `pagination.total` is an exact count of persons with this `signature_id`. Persons without a public profile are left out of the list, the count, `persons_count` and `/signatures/{id}/works` ([conventions](../00-conventions.md#persons-without-a-public-profile)). A non-existent signature returns **404** `NOT_FOUND` (`"Signature not found"`).
 
 ---
 

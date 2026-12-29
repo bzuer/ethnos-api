@@ -3,6 +3,7 @@ const cacheService = require('./cache.service');
 const { logger } = require('../middleware/errorHandler');
 const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
 const { hydrateAuthorNamesForWorks } = require('../utils/hydration');
+const { visiblePersonSql } = require('../utils/personVisibility');
 const { authorshipRoleOrderSql } = require('../dto/helpers');
 const { formatSignatureDetails, formatSignatureListItem, formatSignatureWork } = require('../dto/signatures.dto');
 
@@ -12,7 +13,7 @@ const { createPagination } = require('../utils/pagination');
 
 class SignaturesService {
   async getSignatureById(id) {
-    const cacheKey = `signature:v2:${id}`;
+    const cacheKey = `signature:v3:${id}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -28,7 +29,7 @@ class SignaturesService {
           s.created_at,
           COUNT(p.id) as persons_count
         FROM signatures s
-        LEFT JOIN persons p ON s.id = p.signature_id
+        LEFT JOIN persons p ON s.id = p.signature_id AND ${visiblePersonSql('p')}
         WHERE s.id = ?
         GROUP BY s.id, s.signature, s.created_at
       `;
@@ -56,7 +57,7 @@ class SignaturesService {
 
   async getSignaturePersons(signatureId, options = {}) {
     const { limit = 20, offset = 0 } = options;
-    const cacheKey = `signature:${signatureId}:persons:v2:${JSON.stringify(options)}`;
+    const cacheKey = `signature:${signatureId}:persons:v3:${JSON.stringify(options)}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -78,7 +79,7 @@ class SignaturesService {
           p.total_works AS works_count,
           p.latest_publication_year
         FROM persons p
-        WHERE p.signature_id = ?
+        WHERE p.signature_id = ? AND ${visiblePersonSql('p')}
         ORDER BY p.preferred_name ASC, p.id ASC
         LIMIT ? OFFSET ?
       `;
@@ -91,7 +92,7 @@ class SignaturesService {
       const countQuery = `
         SELECT COUNT(*) as total
         FROM persons p
-        WHERE p.signature_id = ?
+        WHERE p.signature_id = ? AND ${visiblePersonSql('p')}
       `;
 
       const [countResult] = await sequelize.query(countQuery, {
@@ -134,7 +135,7 @@ class SignaturesService {
   }
 
   async getSignatureStatistics() {
-    const cacheKey = 'signatures:statistics:v2';
+    const cacheKey = 'signatures:statistics:v3';
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -159,8 +160,8 @@ class SignaturesService {
         sequelize.query(`
           SELECT 
             COUNT(DISTINCT signature_id) as linked_signatures
-          FROM persons
-          WHERE signature_id IS NOT NULL
+          FROM persons p
+          WHERE p.signature_id IS NOT NULL AND ${visiblePersonSql('p')}
         `, {
           type: sequelize.QueryTypes.SELECT
         })
@@ -188,7 +189,7 @@ class SignaturesService {
     const offset = Math.max(0, parseInt(options.offset, 10) || 0);
     const page = Math.floor(offset / limit) + 1;
 
-    const cacheKey = `signature:${signatureId}:works:v4:${limit}:${offset}`;
+    const cacheKey = `signature:${signatureId}:works:v5:${limit}:${offset}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -230,7 +231,7 @@ class SignaturesService {
               ROW_NUMBER() OVER (PARTITION BY a.work_id ORDER BY ${authorshipRoleOrderSql('a')}, a.position, a.person_id) AS rn
             FROM persons p
             INNER JOIN authorships a ON a.person_id = p.id
-            WHERE p.signature_id = ?
+            WHERE p.signature_id = ? AND ${visiblePersonSql('p')}
           ) rep
           INNER JOIN works w ON w.id = rep.work_id
           ${latestPublicationJoin('pub', 'LEFT')}
@@ -247,7 +248,7 @@ class SignaturesService {
           SELECT COUNT(DISTINCT a.work_id) AS total
           FROM persons p
           INNER JOIN authorships a ON a.person_id = p.id
-          WHERE p.signature_id = ?
+          WHERE p.signature_id = ? AND ${visiblePersonSql('p')}
         `), {
           replacements: [signatureId],
           type: sequelize.QueryTypes.SELECT
@@ -327,7 +328,7 @@ class SignaturesService {
     const offset = Math.max(0, parseInt(options.offset, 10) || 0);
     const exact = options.exact === true;
     const term = String(searchTerm || '').trim();
-    const cacheKey = `signatures:search:v2:${term}:${limit}:${offset}:${exact ? 1 : 0}`;
+    const cacheKey = `signatures:search:v3:${term}:${limit}:${offset}:${exact ? 1 : 0}`;
 
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;
@@ -358,10 +359,10 @@ class SignaturesService {
     const personCounts = new Map();
     if (ids.length > 0) {
       const counts = await sequelize.query(withTimeout(`
-        SELECT signature_id, COUNT(*) AS persons_count
-        FROM persons
-        WHERE signature_id IN (:ids)
-        GROUP BY signature_id
+        SELECT p.signature_id, COUNT(*) AS persons_count
+        FROM persons p
+        WHERE p.signature_id IN (:ids) AND ${visiblePersonSql('p')}
+        GROUP BY p.signature_id
       `), { replacements: { ids }, type: sequelize.QueryTypes.SELECT });
       for (const row of counts) personCounts.set(row.signature_id, parseInt(row.persons_count, 10) || 0);
     }

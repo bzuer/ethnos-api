@@ -11,6 +11,7 @@ const {
 } = require('../dto/helpers');
 const { withTimeout, isStatementTimeout, primaryPublicationOrder } = require('../utils/db');
 const { hydrateAuthorCountsByWork } = require('../utils/hydration');
+const { excludeHiddenPersonSql, publicPersonValueSql } = require('../utils/personVisibility');
 const homepageStats = require('./homepageStats.service');
 
 const VENUE_WORK_AUTHOR_CAP = 100;
@@ -491,7 +492,8 @@ class VenuesService {
         type: sequelize.QueryTypes.SELECT
       }),
       withAuthors ? sequelize.query(withTimeout(`
-        SELECT ranked.work_id, ranked.person_id, ranked.role, ranked.position, ranked.is_corresponding,
+        SELECT ranked.work_id, ${publicPersonValueSql('pr', 'ranked.person_id')} AS person_id,
+          ranked.role, ranked.position, ranked.is_corresponding,
           COALESCE(
             pr.preferred_name,
             TRIM(CONCAT(COALESCE(pr.given_names, ''), ' ', COALESCE(pr.family_name, '')))
@@ -679,6 +681,7 @@ class VenuesService {
         FROM publications p
         INNER JOIN authorships a ON a.work_id = p.work_id
         WHERE p.venue_id = :venueId
+          AND ${excludeHiddenPersonSql('a.person_id')}
         GROUP BY a.person_id
         ORDER BY works_count DESC, best_position ASC, a.person_id ASC
         LIMIT :lim
@@ -1062,7 +1065,7 @@ class VenuesService {
     const includeTopAuthors = options.includeTopAuthors !== false;
     const includeRecentWorks = options.includeRecentWorks !== false;
 
-    const cacheKey = `venue:v11:${venueId}:${JSON.stringify({
+    const cacheKey = `venue:v12:${venueId}:${JSON.stringify({
       includeSubjects,
       includeYearly,
       includeTopAuthors,
@@ -1154,7 +1157,7 @@ class VenuesService {
 
     const orderSql = resolveVenueWorkOrder(sortKey, sortDir);
 
-    const cacheKey = `venue:${venueId}:works:v5:${JSON.stringify({ page, limit, offset, year, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
+    const cacheKey = `venue:${venueId}:works:v6:${JSON.stringify({ page, limit, offset, year, citedByMin, citedByMax, yearFrom, yearTo, sortKey, sortDir })}`;
 
     const cached = await cacheService.get(cacheKey);
     if (cached) {

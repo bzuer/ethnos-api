@@ -97,7 +97,7 @@ GET /collaborations/top?limit=2&offset=3
 
 Co-authors of one person, in **any contributor role**, ranked by shared works with the person id as tiebreak. `pagination.total` is the exact number of co-authors meeting `min_collaborations`, also on a page past the end. Single-person scope: 5–20 ms (measured 2026-10-14). Cached 5 min (`collaborators:v3`).
 
-**404 only when the person does not exist.** A person who exists but has no co-author meeting `min_collaborations` (including one with no co-authors at all) returns **200** with `collaborators: []` and `total: 0`.
+**404 only when the person does not exist or has no public profile.** A person who exists but has no co-author meeting `min_collaborations` (including one with no co-authors at all) returns **200** with `collaborators: []` and `total: 0`. Co-authors without a public profile are never listed ([conventions](../00-conventions.md#persons-without-a-public-profile)), here, in the network or in the pair rankings.
 
 ### Query parameters
 
@@ -169,7 +169,7 @@ A query that exceeds its time budget returns 503 `REQUEST_TIMEOUT`; other unexpe
 
 Co-authorship **ego-network**: a BFS outward from the central person, returning graph `nodes` and `edges`. Hard caps: **120 nodes**, **20 collaborators per expanded node**, and an edge needs `weight` (shared works) ≥ 2. No pagination. 5–200 ms (measured 2026-10-14).
 
-**404 only when the person does not exist.** A person without qualifying co-authors returns 200 with just the central node and `edges: []`.
+**404 only when the person does not exist or has no public profile.** A person without qualifying co-authors returns 200 with just the central node and `edges: []`. A person without a public profile is never a node.
 
 ### Query parameters
 
