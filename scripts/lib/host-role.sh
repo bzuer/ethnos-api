@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# Host role shared by every operator script: `dev` holds the MariaDB master and
-# builds the search index; `prod` holds a replica and pulls the built index.
+# Host role shared by every operator script: `dev` builds the search index and
+# serves development on demand; `prod` serves the public API and pulls the index.
 #
 #   resolve_host_role "$@"   sets HOST_ROLE (dev|prod) and HOST_ARGS (other args)
 #

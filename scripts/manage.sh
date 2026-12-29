@@ -109,47 +109,6 @@ check_mariadb() {
   log "MariaDB OK (port ${DB_PORT:-3306}, database ${DB_NAME:-data})"
 }
 
-# dev must hold the writable master and production a running, read-only replica.
-# Sets DB_ROLE_STATUS; a mismatch means a wrong role or a production serving
-# data that stopped following the master.
-verify_db_role() {
-  local db_client db_host="${DB_HOST:-localhost}" state read_only io sql lag
-  [ "$db_host" = "localhost" ] && db_host="127.0.0.1"
-  db_client=$(command -v mariadb || command -v mysql || true)
-  if ! state=$("$db_client" -h "$db_host" -P "${DB_PORT:-3306}" -u "${DB_USER}" --password="${DB_PASSWORD}" \
-    -e 'SELECT @@read_only AS read_only\G SHOW SLAVE STATUS\G' 2>/dev/null); then
-    DB_ROLE_STATUS="could not read the replication state"
-    return 1
-  fi
-  read_only=$(awk '$1=="read_only:"{print $2; exit}' <<< "$state")
-  io=$(awk '$1=="Slave_IO_Running:"{print $2; exit}' <<< "$state")
-  sql=$(awk '$1=="Slave_SQL_Running:"{print $2; exit}' <<< "$state")
-  lag=$(awk '$1=="Seconds_Behind_Master:"{print $2; exit}' <<< "$state")
-
-  if [ "$HOST_ROLE" = prod ]; then
-    if [ -z "$io" ]; then
-      DB_ROLE_STATUS="production expects a replica, but this server follows no master"
-      return 1
-    fi
-    if [ "$io" != Yes ] || [ "$sql" != Yes ]; then
-      DB_ROLE_STATUS="replication is stopped (IO $io, SQL $sql); production is serving frozen data"
-      return 1
-    fi
-    [ "$read_only" = 1 ] || warn "The production replica accepts writes (read_only=$read_only)"
-    if [ "$lag" != NULL ] && [ "${lag:-0}" -gt 300 ]; then
-      warn "The production replica is ${lag}s behind the master"
-    fi
-    DB_ROLE_STATUS="replica, ${lag}s behind the master"
-    return 0
-  fi
-
-  if [ -n "$io" ] || [ "$read_only" != 0 ]; then
-    DB_ROLE_STATUS="dev expects the writable master, but this server is a replica or read-only"
-    return 1
-  fi
-  DB_ROLE_STATUS="writable master"
-}
-
 check_redis() {
   step "Redis"
   local redis_host="${REDIS_HOST:-localhost}"
@@ -499,14 +458,6 @@ validate_all() {
     fi
   done
 
-  if verify_db_role; then
-    echo -e "  [OK] MariaDB role for $HOST_ROLE ($DB_ROLE_STATUS)"
-    ok=$((ok + 1))
-  else
-    echo -e "  [FAIL] MariaDB role for $HOST_ROLE: $DB_ROLE_STATUS"
-    fail=$((fail + 1))
-  fi
-
   local missing_columns
   missing_columns=$(missing_db_columns)
   if [ -z "$missing_columns" ]; then
@@ -837,8 +788,7 @@ Ethnos API — unified control script
 Usage: manage.sh <command> [options] [--dev|--prod]
 
 The host role defaults to ETHNOS_HOST_ROLE in /etc/node-backend.env; a flag that
-contradicts it is refused. It decides the nginx listen default (loopback on dev)
-and the expected MariaDB role (writable master on dev, running replica on prod).
+contradicts it is refused. It decides the nginx listen default (loopback on dev).
 
 Lifecycle (with automatic infrastructure verification):
   deploy              Full deploy: stop API → clean → deps → docs → test → nginx → start + validate
