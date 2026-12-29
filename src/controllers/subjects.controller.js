@@ -1,5 +1,5 @@
 const subjectsService = require('../services/subjects.service');
-const { handleError } = require('../middleware/errorHandler');
+const { logger } = require('../middleware/errorHandler');
 const { ERROR_CODES } = require('../utils/responseBuilder');
 const { normalizePagination } = require('../utils/pagination');
 const { validationResult } = require('express-validator');
@@ -28,7 +28,8 @@ class SubjectsController {
 
       return res.success(subject);
     } catch (error) {
-      handleError(res, error);
+      logger.error('subjects controller getSubjectById failed', { error: error.message });
+      return res.error(error);
     }
   }
 
@@ -55,7 +56,8 @@ class SubjectsController {
         pagination: children.pagination
       });
     } catch (error) {
-      handleError(res, error);
+      logger.error('subjects controller getSubjectChildren failed', { error: error.message });
+      return res.error(error);
     }
   }
 
@@ -80,7 +82,8 @@ class SubjectsController {
       }
       return res.success(hierarchy);
     } catch (error) {
-      handleError(res, error);
+      logger.error('subjects controller getSubjectHierarchy failed', { error: error.message });
+      return res.error(error);
     }
   }
 
@@ -113,7 +116,8 @@ class SubjectsController {
         meta: works.meta
       });
     } catch (error) {
-      handleError(res, error);
+      logger.error('subjects controller getSubjectWorks failed', { error: error.message });
+      return res.error(error);
     }
   }
 
@@ -144,7 +148,8 @@ class SubjectsController {
         pagination: courses.pagination
       });
     } catch (error) {
-      handleError(res, error);
+      logger.error('subjects controller getSubjectCourses failed', { error: error.message });
+      return res.error(error);
     }
   }
 
@@ -163,7 +168,8 @@ class SubjectsController {
       const statistics = await subjectsService.getSubjectsStatistics();
       return res.success(statistics);
     } catch (error) {
-      handleError(res, error);
+      logger.error('subjects controller getSubjectsStatistics failed', { error: error.message });
+      return res.error(error);
     }
   }
 }

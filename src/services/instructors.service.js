@@ -1,9 +1,9 @@
 const { pool } = require('../config/database');
 const cache = require('./cache.service');
 const { createPagination } = require('../utils/pagination');
-const { latestPublicationJoin } = require('../utils/db');
-const { authorshipRoleOrderSql, contributorNames } = require('../dto/helpers');
-const { visiblePersonSql, isVisiblePerson } = require('../utils/personVisibility');
+const { latestPublicationJoin, likeContains } = require('../utils/db');
+const { hydrateAuthorNamesForWorks } = require('../utils/hydration');
+const { visiblePersonSql, excludeHiddenPersonSql, isVisiblePerson } = require('../utils/personVisibility');
 const {
   formatInstructorListItem,
   formatInstructorDetails,
@@ -25,7 +25,7 @@ const emptyInstructorPage = ({ limit = 20, offset = 0 } = {}) => ({
 class InstructorsService {
   
   async getInstructors(filters = {}) {
-    const cacheKey = `instructors:list:v3:${JSON.stringify(filters)}`;
+    const cacheKey = `instructors:list:v4:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -85,12 +85,12 @@ class InstructorsService {
 
     if (search) {
       query += ' AND (p.preferred_name LIKE ? OR p.given_names LIKE ? OR p.family_name LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      params.push(likeContains(search), likeContains(search), likeContains(search));
     }
 
     query += `
       GROUP BY p.id, p.preferred_name, p.given_names, p.family_name, p.orcid, p.lattes_id, p.scopus_id, p.is_verified
-      ORDER BY courses_taught DESC, p.preferred_name
+      ORDER BY courses_taught DESC, p.preferred_name, p.id
       LIMIT ? OFFSET ?
     `;
     params.push(parseInt(limit), parseInt(offset));
@@ -124,7 +124,7 @@ class InstructorsService {
     if (program_id) countParams.push(program_id);
     if (year_from) countParams.push(year_from);
     if (year_to) countParams.push(year_to);
-    if (search) countParams.push(`%${search}%`, `%${search}%`, `%${search}%`);
+    if (search) countParams.push(likeContains(search), likeContains(search), likeContains(search));
 
     const [countResult] = await pool.execute(countQuery, countParams);
     const total = countResult[0].total;
@@ -194,7 +194,7 @@ class InstructorsService {
   }
 
   async getInstructorCourses(personId, filters = {}) {
-    const cacheKey = `instructor:${personId}:courses:v2:${JSON.stringify(filters)}`;
+    const cacheKey = `instructor:${personId}:courses:v3:${JSON.stringify(filters)}`;
     if (!(await isVisiblePerson(personId))) return emptyInstructorPage(filters);
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
@@ -225,6 +225,7 @@ class InstructorsService {
       JOIN course_instructors ci ON c.id = ci.course_id
       LEFT JOIN course_bibliography cb ON c.id = cb.course_id
       LEFT JOIN course_instructors ci2 ON c.id = ci2.course_id AND ci2.canonical_person_id != ci.canonical_person_id
+        AND ${excludeHiddenPersonSql('ci2.canonical_person_id')}
       WHERE ci.canonical_person_id = ?
     `;
 
@@ -257,7 +258,7 @@ class InstructorsService {
 
     query += `
       GROUP BY c.id, c.program_id, c.code, c.name, c.credits, c.semester, c.year, ci.role
-      ORDER BY c.year DESC, c.semester, c.name
+      ORDER BY c.year DESC, c.semester, c.name, c.id, ci.role
       LIMIT ? OFFSET ?
     `;
     params.push(parseInt(limit), parseInt(offset));
@@ -265,7 +266,7 @@ class InstructorsService {
     const [courses] = await pool.execute(query, params);
 
     const countQuery = `
-      SELECT COUNT(*) as total
+      SELECT COUNT(DISTINCT c.id, ci.role) as total
       FROM courses c
       JOIN course_instructors ci ON c.id = ci.course_id
       WHERE ci.canonical_person_id = ?
@@ -302,7 +303,7 @@ class InstructorsService {
   }
 
   async getInstructorSubjectsExpertise(personId, filters = {}) {
-    const cacheKey = `instructor:${personId}:subjects:v2:${JSON.stringify(filters)}`;
+    const cacheKey = `instructor:${personId}:subjects:v3:${JSON.stringify(filters)}`;
     if (!(await isVisiblePerson(personId))) return emptyInstructorPage(filters);
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
@@ -317,7 +318,7 @@ class InstructorsService {
         s.parent_id,
         COUNT(DISTINCT cb.course_id) as courses_count,
         COUNT(DISTINCT cb.work_id) as works_count,
-        AVG(ws.relevance_score) as avg_relevance
+        NULL as avg_relevance
       FROM subjects s
       JOIN work_subjects ws ON s.id = ws.subject_id
       JOIN course_bibliography cb ON ws.work_id = cb.work_id
@@ -334,7 +335,7 @@ class InstructorsService {
 
     query += `
       GROUP BY s.id, s.term, s.vocabulary, s.parent_id
-      ORDER BY courses_count DESC, works_count DESC
+      ORDER BY courses_count DESC, works_count DESC, s.id
       LIMIT ? OFFSET ?
     `;
     params.push(parseInt(limit), parseInt(offset));
@@ -373,7 +374,7 @@ class InstructorsService {
   }
 
   async getInstructorBibliography(personId, filters = {}) {
-    const cacheKey = `instructor:${personId}:bibliography:v4:${JSON.stringify(filters)}`;
+    const cacheKey = `instructor:${personId}:bibliography:v5:${JSON.stringify(filters)}`;
     if (!(await isVisiblePerson(personId))) return emptyInstructorPage(filters);
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
@@ -431,28 +432,9 @@ class InstructorsService {
 
     const [bibliography] = await pool.execute(query, params);
 
-    const bibWorkIds = Array.from(new Set(bibliography.map(item => item.work_id).filter(Number.isFinite)));
-    const bibAuthorsByWork = {};
-    if (bibWorkIds.length > 0) {
-      const placeholders = bibWorkIds.map(() => '?').join(',');
-      const [authorRows] = await pool.execute(
-        `SELECT a.work_id, a.person_id, a.role, a.position, p.preferred_name
-           FROM authorships a
-           INNER JOIN persons p ON p.id = a.person_id
-           WHERE a.work_id IN (${placeholders})
-           ORDER BY a.work_id, ${authorshipRoleOrderSql('a')}, a.position, a.person_id`,
-        bibWorkIds
-      );
-      const bibContributorsByWork = {};
-      for (const row of authorRows) {
-        if (!bibContributorsByWork[row.work_id]) bibContributorsByWork[row.work_id] = [];
-        bibContributorsByWork[row.work_id].push(row);
-      }
-      for (const [workId, contributors] of Object.entries(bibContributorsByWork)) {
-        bibAuthorsByWork[workId] = contributorNames(contributors);
-      }
-    }
-
+    const bibAuthorsByWork = await hydrateAuthorNamesForWorks(
+      Array.from(new Set(bibliography.map(item => item.work_id).filter(Number.isFinite)))
+    );
     for (const item of bibliography) {
       const names = bibAuthorsByWork[item.work_id] || [];
       item.authors = names;
@@ -491,7 +473,7 @@ class InstructorsService {
   }
 
   async getInstructorStatistics(personId) {
-    const cacheKey = `instructor:${personId}:statistics:v5`;
+    const cacheKey = `instructor:${personId}:statistics:v6`;
     if (!(await isVisiblePerson(personId))) return null;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
@@ -506,7 +488,11 @@ class InstructorsService {
         p.lattes_id,
         p.scopus_id,
         p.is_verified,
-        p.created_at
+        p.created_at,
+        p.total_works AS works_authored,
+        CASE WHEN p.signature_id IS NOT NULL THEN 1 ELSE 0 END AS unique_signatures,
+        p.first_publication_year,
+        p.latest_publication_year
       FROM persons p
       WHERE p.id = ? AND ${visiblePersonSql('p')}
     `;
@@ -533,23 +519,26 @@ class InstructorsService {
       JOIN courses c ON ci.course_id = c.id
       LEFT JOIN course_bibliography cb ON c.id = cb.course_id
       LEFT JOIN course_instructors ci2 ON c.id = ci2.course_id AND ci2.canonical_person_id != ci.canonical_person_id
+        AND ${excludeHiddenPersonSql('ci2.canonical_person_id')}
       WHERE ci.canonical_person_id = ?
       GROUP BY ci.canonical_person_id
     `;
 
     const [teachingStats] = await pool.execute(teachingStatsQuery, [personId]);
 
-    const authorshipStatsQuery = `
-      SELECT
-        p.total_works AS works_authored,
-        CASE WHEN p.signature_id IS NOT NULL THEN 1 ELSE 0 END AS unique_signatures,
-        p.first_publication_year,
-        p.latest_publication_year
-      FROM persons p
-      WHERE p.id = ?
-    `;
-
-    const [authorshipStats] = await pool.execute(authorshipStatsQuery, [personId]);
+    const {
+      works_authored: worksAuthored,
+      unique_signatures: uniqueSignatures,
+      first_publication_year: firstPublicationYear,
+      latest_publication_year: latestPublicationYear,
+      ...person
+    } = personInfo[0];
+    const authorshipStats = [{
+      works_authored: worksAuthored,
+      unique_signatures: uniqueSignatures,
+      first_publication_year: firstPublicationYear,
+      latest_publication_year: latestPublicationYear
+    }];
 
     const signaturesQuery = `
       SELECT
@@ -575,7 +564,7 @@ class InstructorsService {
       JOIN course_bibliography cb ON ci.course_id = cb.course_id
       WHERE ci.canonical_person_id = ?
       GROUP BY cb.reading_type
-      ORDER BY works_count DESC
+      ORDER BY works_count DESC, cb.reading_type
     `;
 
     const [bibliographyUsage] = await pool.execute(bibliographyUsageQuery, [personId]);
@@ -633,7 +622,7 @@ class InstructorsService {
       JOIN subjects s ON ws.subject_id = s.id
       WHERE ci.canonical_person_id = ?
       GROUP BY s.vocabulary
-      ORDER BY subjects_count DESC
+      ORDER BY subjects_count DESC, s.vocabulary
     `;
 
     const [subjectsExpertise] = await pool.execute(subjectsExpertiseQuery, [personId]);
@@ -649,14 +638,14 @@ class InstructorsService {
       JOIN persons p2 ON ci2.canonical_person_id = p2.id AND ${visiblePersonSql('p2')}
       WHERE ci1.canonical_person_id = ?
       GROUP BY p2.id, p2.preferred_name
-      ORDER BY shared_courses DESC
+      ORDER BY shared_courses DESC, p2.id
       LIMIT 10
     `;
 
     const [collaborators] = await pool.execute(collaboratorsQuery, [personId]);
 
     const result = {
-      person: personInfo[0],
+      person,
       teaching_profile: {
         ...teachingStats[0],
         teaching_roles: teachingStats[0]?.teaching_roles?.split(',') || [],
@@ -692,7 +681,7 @@ class InstructorsService {
   }
 
   async getInstructorsStatistics() {
-    const cacheKey = 'instructors:statistics:v3';
+    const cacheKey = 'instructors:statistics:v4';
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -704,10 +693,12 @@ class InstructorsService {
         (SELECT AVG(per_instructor.course_count) FROM (
           SELECT canonical_person_id, COUNT(DISTINCT course_id) AS course_count
           FROM course_instructors
+          WHERE ${excludeHiddenPersonSql('canonical_person_id')}
           GROUP BY canonical_person_id
         ) per_instructor) as avg_courses_per_instructor
       FROM course_instructors ci
       JOIN courses c ON ci.course_id = c.id
+      WHERE ${excludeHiddenPersonSql('ci.canonical_person_id')}
     `;
 
     const [stats] = await pool.execute(query);
@@ -718,8 +709,9 @@ class InstructorsService {
         COUNT(DISTINCT canonical_person_id) as instructor_count,
         COUNT(*) as assignment_count
       FROM course_instructors
+      WHERE ${excludeHiddenPersonSql('canonical_person_id')}
       GROUP BY role
-      ORDER BY assignment_count DESC
+      ORDER BY assignment_count DESC, role
     `;
 
     const [roleDist] = await pool.execute(roleDistQuery);
@@ -736,7 +728,7 @@ class InstructorsService {
       JOIN courses c ON ci.course_id = c.id
       WHERE ${visiblePersonSql('p')}
       GROUP BY p.id, p.preferred_name
-      ORDER BY courses_taught DESC
+      ORDER BY courses_taught DESC, p.id
       LIMIT 10
     `;
 

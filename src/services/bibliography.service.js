@@ -1,14 +1,14 @@
 const { pool } = require('../config/database');
 const cache = require('./cache.service');
 const { formatBibliographyItem } = require('../dto/bibliography.dto');
-const { authorshipRoleOrderSql, contributorNames } = require('../dto/helpers');
-const { latestPublicationJoin, primaryPublicationId } = require('../utils/db');
+const { hydrateAuthorNamesForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
+const { latestPublicationJoin, primaryPublicationId, likeContains } = require('../utils/db');
 const { visiblePersonSql, excludeHiddenPersonSql } = require('../utils/personVisibility');
 
 class BibliographyService {
   
   async getBibliography(filters = {}) {
-    const cacheKey = `bibliography:list:v4:${JSON.stringify(filters)}`;
+    const cacheKey = `bibliography:list:v5:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -29,175 +29,90 @@ class BibliographyService {
 
     const limitValue = Math.min(100, Number.parseInt(limit, 10) || 20);
     const offsetValue = Math.max(0, Number.parseInt(offset, 10) || 0);
+    const lightMode = ['true', '1'].includes(String(light || 'false').toLowerCase())
+      || (!course_id && !instructor_id && !search);
 
-    const lightMode = ['true', '1'].includes(String(light || 'false').toLowerCase());
-
-    const shouldUseLightMode = lightMode || (!course_id && !instructor_id && !search);
-    
-    let baseQuery = shouldUseLightMode ? `
-      SELECT
-        cb.course_id,
-        cb.work_id,
-        cb.reading_type,
-        cb.week_number,
-        cb.notes,
-        c.code AS course_code,
-        c.name AS course_name,
-        c.year AS course_year,
-        c.semester,
-        c.program_id,
-        w.title,
-        pm.year AS publication_year,
-        pm.open_access AS open_access,
-        w.language,
-        pm.type AS document_type
+    const conditions = [];
+    const params = [];
+    if (course_id) { conditions.push('cb.course_id = ?'); params.push(course_id); }
+    if (work_id) { conditions.push('cb.work_id = ?'); params.push(work_id); }
+    if (instructor_id) {
+      conditions.push(`EXISTS (SELECT 1 FROM course_instructors ci2 WHERE ci2.course_id = cb.course_id AND ci2.canonical_person_id = ? AND ${excludeHiddenPersonSql('ci2.canonical_person_id')})`);
+      params.push(instructor_id);
+    }
+    if (reading_type) { conditions.push('cb.reading_type = ?'); params.push(reading_type); }
+    if (week_number) { conditions.push('cb.week_number = ?'); params.push(week_number); }
+    if (year_from) { conditions.push('c.year >= ?'); params.push(year_from); }
+    if (year_to) { conditions.push('c.year <= ?'); params.push(year_to); }
+    if (program_id) { conditions.push('c.program_id = ?'); params.push(program_id); }
+    if (search) {
+      conditions.push('(w.title LIKE ? OR c.name LIKE ? OR c.code LIKE ?)');
+      params.push(likeContains(search), likeContains(search), likeContains(search));
+    }
+    const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    const fromClause = `
       FROM course_bibliography cb
       JOIN courses c ON cb.course_id = c.id
-      JOIN works w ON cb.work_id = w.id
-      ${latestPublicationJoin('pm', 'LEFT')}
-      WHERE 1=1
-    ` : `
-      SELECT
-        cb.course_id,
-        cb.work_id,
-        cb.reading_type,
-        cb.week_number,
-        cb.notes,
-        c.code AS course_code,
-        c.name AS course_name,
-        c.year AS course_year,
-        c.semester,
-        c.program_id,
-        w.title,
-        COALESCE(bm.publication_year, NULL) AS publication_year,
-        COALESCE(bm.open_access, NULL) AS open_access,
-        w.language,
-        bm.document_type AS document_type,
-        COALESCE(bm.author_count, 0) AS author_count,
-        COALESCE(bm.instructors, '') AS instructors
-      FROM course_bibliography cb
-      JOIN courses c ON cb.course_id = c.id
-      JOIN works w ON cb.work_id = w.id
-      LEFT JOIN (
+      JOIN works w ON cb.work_id = w.id`;
+
+    const [[pageRows], [countRows]] = await Promise.all([
+      pool.execute(`
+        SELECT cb.course_id, cb.work_id
+        ${fromClause}
+        ${whereClause}
+        ORDER BY c.year DESC, c.semester, cb.week_number, cb.reading_type, w.title, cb.course_id, cb.work_id
+        LIMIT ? OFFSET ?`, [...params, limitValue, offsetValue]),
+      pool.execute(`SELECT COUNT(*) AS total ${fromClause} ${whereClause}`, params)
+    ]);
+
+    let bibliography = [];
+    if (pageRows.length > 0) {
+      const pairs = pageRows.map(() => '(?, ?)').join(', ');
+      const [rows] = await pool.execute(`
         SELECT
           cb.course_id,
           cb.work_id,
-          latest.year AS publication_year,
-          latest.open_access,
-          MAX(latest.type) AS document_type,
-          (SELECT COUNT(DISTINCT a.person_id) FROM authorships a WHERE a.work_id = cb.work_id) AS author_count,
-          GROUP_CONCAT(DISTINCT p.preferred_name ORDER BY p.preferred_name SEPARATOR '; ') AS instructors
+          cb.reading_type,
+          cb.week_number,
+          cb.notes,
+          c.code AS course_code,
+          c.name AS course_name,
+          c.year AS course_year,
+          c.semester,
+          c.program_id,
+          w.title,
+          w.language,
+          pm.year AS publication_year,
+          pm.open_access,
+          pm.type AS document_type
         FROM course_bibliography cb
-        LEFT JOIN publications latest ON latest.id = (${primaryPublicationId('cb.work_id')})
-        LEFT JOIN course_instructors ci ON cb.course_id = ci.course_id
-        LEFT JOIN persons p ON ci.canonical_person_id = p.id AND ${visiblePersonSql('p')}
-        GROUP BY cb.course_id, cb.work_id, latest.year, latest.open_access
-      ) bm ON cb.course_id = bm.course_id AND cb.work_id = bm.work_id
-      WHERE 1=1
-    `;
+        JOIN courses c ON cb.course_id = c.id
+        JOIN works w ON cb.work_id = w.id
+        ${latestPublicationJoin('pm', 'LEFT')}
+        WHERE (cb.course_id, cb.work_id) IN (${pairs})`,
+      pageRows.flatMap((row) => [row.course_id, row.work_id]));
+      const byKey = new Map(rows.map((row) => [`${row.course_id}:${row.work_id}`, row]));
+      bibliography = pageRows.map((row) => byKey.get(`${row.course_id}:${row.work_id}`)).filter(Boolean);
 
-    const params = [];
-
-    if (course_id) {
-      baseQuery += ' AND cb.course_id = ?';
-      params.push(course_id);
-    }
-
-    if (work_id) {
-      baseQuery += ' AND cb.work_id = ?';
-      params.push(work_id);
-    }
-
-    if (instructor_id) {
-      baseQuery += ` AND EXISTS (SELECT 1 FROM course_instructors ci2 WHERE ci2.course_id = cb.course_id AND ci2.canonical_person_id = ? AND ${excludeHiddenPersonSql('ci2.canonical_person_id')})`;
-      params.push(instructor_id);
-    }
-
-    if (reading_type) {
-      baseQuery += ' AND cb.reading_type = ?';
-      params.push(reading_type);
-    }
-
-    if (week_number) {
-      baseQuery += ' AND cb.week_number = ?';
-      params.push(week_number);
-    }
-
-    if (year_from) {
-      baseQuery += ' AND c.year >= ?';
-      params.push(year_from);
-    }
-
-    if (year_to) {
-      baseQuery += ' AND c.year <= ?';
-      params.push(year_to);
-    }
-
-    if (program_id) {
-      baseQuery += ' AND c.program_id = ?';
-      params.push(program_id);
-    }
-
-    if (search) {
-      baseQuery += ' AND (w.title LIKE ? OR c.name LIKE ? OR c.code LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
-    }
-
-    const groupedQuery = shouldUseLightMode ? `
-      ${baseQuery}
-      GROUP BY cb.course_id, cb.work_id, cb.reading_type, cb.week_number, cb.notes,
-               c.code, c.name, c.year, c.semester, c.program_id,
-               w.title, pm.year, w.language, pm.type, pm.open_access
-    ` : `
-      ${baseQuery}
-      GROUP BY cb.course_id, cb.work_id, cb.reading_type, cb.week_number, cb.notes,
-               c.code, c.name, c.year, c.semester, c.program_id,
-               w.title, bm.publication_year, w.language, bm.document_type,
-               bm.author_count, bm.instructors
-    `;
-
-    const paginatedQuery = `${groupedQuery}
-      ORDER BY c.year DESC, c.semester, cb.week_number, cb.reading_type, w.title, cb.course_id, cb.work_id
-      LIMIT ? OFFSET ?`;
-
-    const [bibliography] = await pool.execute(paginatedQuery, [...params, limitValue, offsetValue]);
-
-    if (bibliography.length > 0) {
-      const workIds = Array.from(new Set(bibliography.map(item => item.work_id).filter(Number.isFinite)));
-      const authorsByWork = {};
-      if (workIds.length > 0) {
-        const placeholders = workIds.map(() => '?').join(',');
-        const [authorRows] = await pool.execute(
-          `SELECT a.work_id, a.person_id, a.role, a.position, p.preferred_name
-             FROM authorships a
-             INNER JOIN persons p ON p.id = a.person_id
-             WHERE a.work_id IN (${placeholders})
-             ORDER BY a.work_id, ${authorshipRoleOrderSql('a')}, a.position, a.person_id`,
-          workIds
-        );
-        const contributorsByWork = {};
-        for (const row of authorRows) {
-          if (!contributorsByWork[row.work_id]) contributorsByWork[row.work_id] = [];
-          contributorsByWork[row.work_id].push(row);
-        }
-        for (const [workId, contributors] of Object.entries(contributorsByWork)) {
-          authorsByWork[workId] = contributorNames(contributors);
-        }
-      }
-      bibliography.forEach(item => {
+      const workIds = Array.from(new Set(bibliography.map((item) => item.work_id)));
+      const courseIds = Array.from(new Set(bibliography.map((item) => item.course_id)));
+      const [authorsByWork, countsByWork, instructorsByCourse] = await Promise.all([
+        hydrateAuthorNamesForWorks(workIds),
+        lightMode ? new Map() : hydrateAuthorCountsByWork(workIds),
+        lightMode ? new Map() : this._instructorNamesByCourse(courseIds)
+      ]);
+      for (const item of bibliography) {
         const names = authorsByWork[item.work_id] || [];
         item.authors = names;
         item.first_author_name = names[0] || null;
-        if (item.open_access !== undefined) {
-          item.open_access = item.open_access === 1 || item.open_access === true;
+        if (!lightMode) {
+          item.author_count = countsByWork.get(item.work_id) || 0;
+          item.instructors = instructorsByCourse.get(item.course_id) || '';
         }
-      });
+      }
     }
 
-    const countQuery = `SELECT COUNT(*) AS total FROM (${groupedQuery}) bibliography_grouped`;
-    const [countResult] = await pool.execute(countQuery, params);
-    const total = countResult[0]?.total ? Number.parseInt(countResult[0].total, 10) : 0;
-
+    const total = Number.parseInt(countRows[0]?.total ?? 0, 10);
     const result = {
       bibliography: bibliography.map(formatBibliographyItem),
       pagination: {
@@ -212,8 +127,21 @@ class BibliographyService {
     return result;
   }
 
+  async _instructorNamesByCourse(courseIds) {
+    const names = new Map();
+    if (courseIds.length === 0) return names;
+    const [rows] = await pool.execute(`
+      SELECT ci.course_id, GROUP_CONCAT(DISTINCT p.preferred_name ORDER BY p.preferred_name SEPARATOR '; ') AS instructors
+      FROM course_instructors ci
+      JOIN persons p ON p.id = ci.canonical_person_id AND ${visiblePersonSql('p')}
+      WHERE ci.course_id IN (${courseIds.map(() => '?').join(', ')})
+      GROUP BY ci.course_id`, courseIds);
+    for (const row of rows) names.set(row.course_id, row.instructors);
+    return names;
+  }
+
   async getBibliographyAnalysis(filters = {}) {
-    const cacheKey = `bibliography:analysis:v2:${JSON.stringify(filters)}`;
+    const cacheKey = `bibliography:analysis:v3:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -264,7 +192,7 @@ class BibliographyService {
         ${latestPublicationJoin('latest_pub', 'LEFT')}
         ${baseWhere}
         GROUP BY w.id, w.title, latest_pub.type, latest_pub.year, latest_pub.open_access
-        ORDER BY used_in_courses DESC, used_in_programs DESC
+        ORDER BY used_in_courses DESC, used_in_programs DESC, w.id
         LIMIT ?
       `, [...params, parseInt(limit)]),
 

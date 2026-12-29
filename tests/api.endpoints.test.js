@@ -36,39 +36,7 @@ const collaborationsService = require('../src/services/collaborations.service');
 const coursesService = require('../src/services/courses.service');
 const instructorsService = require('../src/services/instructors.service');
 const bibliographyService = require('../src/services/bibliography.service');
-const restoreStack = [];
-
-const pageMeta = (page = 1, limit = 10, total = 2) => ({
-  page,
-  limit,
-  total,
-  totalPages: Math.max(1, Math.ceil(total / limit)),
-  hasNext: page * limit < total,
-  hasPrev: page > 1,
-});
-
-const restoreStubs = () => {
-  while (restoreStack.length > 0) {
-    const restore = restoreStack.pop();
-    restore();
-  }
-};
-
-const stubMethod = (target, methodName, replacement) => {
-  const original = target[methodName];
-  target[methodName] = replacement;
-  restoreStack.push(() => {
-    target[methodName] = original;
-  });
-};
-
-const stubResolved = (target, methodName, value) => {
-  stubMethod(target, methodName, async () => value);
-};
-
-afterEach(() => {
-  restoreStubs();
-});
+const { stubMethod, stubResolved, restoreStubs, pageMeta } = require('./helpers/stubs');
 
 describe('Health', () => {
   test('GET /health/liveness returns alive', async () => {
@@ -1029,16 +997,17 @@ describe('Publication shown for a work', () => {
 
     const subject = captureSql(pool, 'query', (sql) => [sql.includes('ORDER BY ws.work_id DESC') ? [{ work_id: 10 }] : [{ total: 1 }]]);
     await subjectsService.getSubjectWorks(2, {});
-    expect(subject.some(({ sql }) => sql.includes('GROUP_CONCAT(pub.type ORDER BY pub.doi IS NULL, pub.year DESC, pub.id DESC)'))).toBe(true);
+    expect(subject.some(({ sql }) => sql.includes(primaryPublicationId('w.id')))).toBe(true);
     restoreStubs();
 
-    for (const read of [
-      () => bibliographyService.getBibliography({ course_id: 1 }),
-      () => bibliographyService.getBibliographyAnalysis({})
+    for (const [read, workRef] of [
+      [() => bibliographyService.getBibliography({ course_id: 1 }), 'w.id'],
+      [() => bibliographyService.getBibliographyAnalysis({}), 'cb.work_id']
     ]) {
-      const bibliography = captureSql(pool, 'execute', () => [[{ total: 0 }]]);
+      const bibliography = captureSql(pool, 'execute', (sql) => [sql.includes('COUNT(*) AS total') ? [{ total: 1 }] : [{ course_id: 1, work_id: 10, total: 1 }]]);
+      stubResolved(sequelize, 'query', []);
       await read();
-      expect(bibliography.some(({ sql }) => sql.includes(primaryPublicationId('cb.work_id')))).toBe(true);
+      expect(bibliography.some(({ sql }) => sql.includes(primaryPublicationId(workRef)))).toBe(true);
       restoreStubs();
     }
 

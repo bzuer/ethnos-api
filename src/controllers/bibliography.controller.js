@@ -1,5 +1,5 @@
 const bibliographyService = require('../services/bibliography.service');
-const { handleError } = require('../middleware/errorHandler');
+const { logger } = require('../middleware/errorHandler');
 const { normalizePagination } = require('../utils/pagination');
 const { validationResult } = require('express-validator');
 const { ERROR_CODES } = require('../utils/responseBuilder');
@@ -40,7 +40,8 @@ class BibliographyController {
         meta: { source: 'course_bibliography' }
       });
     } catch (error) {
-      handleError(res, error);
+      logger.error('bibliography controller getBibliography failed', { error: error.message });
+      return res.error(error);
     }
   }
 
@@ -67,7 +68,8 @@ class BibliographyController {
       const analysis = await bibliographyService.getBibliographyAnalysis(filters);
       return res.success(analysis);
     } catch (error) {
-      handleError(res, error);
+      logger.error('bibliography controller getBibliographyAnalysis failed', { error: error.message });
+      return res.error(error);
     }
   }
 
@@ -86,7 +88,8 @@ class BibliographyController {
       const statistics = await bibliographyService.getBibliographyStatistics();
       return res.success(statistics);
     } catch (error) {
-      handleError(res, error);
+      logger.error('bibliography controller getBibliographyStatistics failed', { error: error.message });
+      return res.error(error);
     }
   }
 }

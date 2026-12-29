@@ -1,7 +1,7 @@
 const { pool } = require('../config/database');
 const cache = require('./cache.service');
 const { createPagination } = require('../utils/pagination');
-const { withTimeout, isStatementTimeout, primaryPublicationOrder } = require('../utils/db');
+const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
 const { excludeHiddenPersonSql } = require('../utils/personVisibility');
 const { formatSubjectListItem, formatSubjectDetails, formatSubjectWork, formatSubjectCourse } = require('../dto/subjects.dto');
 
@@ -119,7 +119,7 @@ class SubjectsService {
   }
 
   async getSubjectWorks(id, filters = {}) {
-    const cacheKey = `subject:${id}:works:v4:${JSON.stringify(filters)}`;
+    const cacheKey = `subject:${id}:works:v5:${JSON.stringify(filters)}`;
     const cached = await cache.get(cacheKey);
     if (cached) return cached;
 
@@ -197,31 +197,29 @@ class SubjectsService {
       let works = [];
       if (workIds.length > 0) {
         const placeholders = workIds.map(() => '?').join(', ');
-        let hydrateQuery = `
+        const matchConditions = [];
+        const matchParams = [];
+        if (year_from) { matchConditions.push('p2.year >= ?'); matchParams.push(parseInt(year_from, 10)); }
+        if (year_to) { matchConditions.push('p2.year <= ?'); matchParams.push(parseInt(year_to, 10)); }
+        if (document_type) { matchConditions.push('p2.type = ?'); matchParams.push(document_type); }
+        const hydrateQuery = `
           SELECT
             w.id,
             w.title,
-            MAX(pub.year) as publication_year,
+            pub.year AS publication_year,
             w.language,
-            SUBSTRING_INDEX(GROUP_CONCAT(pub.type ORDER BY ${primaryPublicationOrder('pub')}), ',', 1) as document_type,
-            MAX(pub.open_access) as open_access,
-            CAST(ws.relevance_score AS DOUBLE) as relevance_score,
+            pub.type AS document_type,
+            pub.open_access,
+            CAST(ws.relevance_score AS DOUBLE) AS relevance_score,
             ws.assigned_by,
-            0 as used_in_courses
+            0 AS used_in_courses
           FROM works w
           JOIN work_subjects ws ON w.id = ws.work_id AND ws.subject_id = ?
-          LEFT JOIN publications pub ON w.id = pub.work_id
+          ${latestPublicationJoin('pub', 'LEFT', matchConditions.join(' AND '))}
           WHERE w.id IN (${placeholders})
-        `;
-        const hydrateParams = [id, ...workIds];
-        if (year_from) { hydrateQuery += ' AND pub.year >= ?'; hydrateParams.push(year_from); }
-        if (year_to) { hydrateQuery += ' AND pub.year <= ?'; hydrateParams.push(year_to); }
-        if (document_type) { hydrateQuery += ' AND pub.type = ?'; hydrateParams.push(document_type); }
-        if (language) { hydrateQuery += ' AND w.language = ?'; hydrateParams.push(language); }
-        hydrateQuery += `
-          GROUP BY w.id, w.title, w.language, ws.relevance_score, ws.assigned_by
           ORDER BY w.id DESC
         `;
+        const hydrateParams = [id, ...matchParams, ...workIds];
         const [hydrateRows] = await pool.query(withTimeout(hydrateQuery), hydrateParams);
         works = hydrateRows || [];
       }
