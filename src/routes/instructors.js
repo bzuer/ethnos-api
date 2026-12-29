@@ -95,7 +95,7 @@ const validateInstructorBibliography = [
  *     description: >-
  *       Persons teaching at least one course, ordered by courses_taught DESC then preferred_name ASC
  *       (no sort parameter). Each row carries _links.self (/instructors/{id}) and _links.person
- *       (/persons/{id}). page accepts 1..1000; out-of-range values return 400 VALIDATION_ERROR.
+ *       (/persons/{id}). page accepts any integer >= 1; other values return 400 VALIDATION_ERROR.
  *       Cached for 30 minutes.
  *     tags: [Instructors]
  *     parameters:

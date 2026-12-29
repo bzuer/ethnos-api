@@ -8,8 +8,8 @@ Every `/security/*` route requires a valid internal access key. Supply it as a h
 
 | Condition | Status | Body |
 |---|---|---|
-| Missing or wrong key | `401` | `{ status:"error", message:"Invalid or missing access key", code:"UNAUTHORIZED", timestamp }` |
-| No key env var configured at all (misconfigured server) | `503` | `code:"ACCESS_KEY_MISSING"` (not reachable in normal operation) |
+| Missing or wrong key | `401` | `{ status:"error", message:"Invalid or missing access key", code:"UNAUTHORIZED", timestamp, meta.request }` (an access-key query value is echoed as `REDACTED` in `meta.request.path`) |
+| No key env var configured at all (misconfigured server) | `503` | `{ message:"Access key not configured", code:"ACCESS_KEY_MISSING" }` (not reachable in normal operation) |
 | Over rate limit | `429` | standard rate-limit envelope (see 00-conventions) |
 
 In examples below the key is masked as `$KEY`. All success responses use the standard envelope (`status`, `data`, `meta`) and carry `meta.request = { method, path }` injected globally by `responseFormatter`.
@@ -38,8 +38,7 @@ GET /security/stats?access_key=$KEY   (key via query-string alias)
     "rate_limit_config": {
       "disabled": false,
       "windowMs": 60000,
-      "general": 120,
-      "slowDown": { "delayAfter": 5000, "delayMs": 50, "maxDelayMs": 1000 }
+      "general": 120
     },
     "blocked_ips": [
       { "ip": "198.51.100.23", "limited_since": "2026-10-14T05:31:12.408Z", "resets_at": "2026-10-14T05:32:04.000Z" }
@@ -66,9 +65,6 @@ GET /security/stats?access_key=$KEY   (key via query-string alias)
 | data.rate_limit_config.disabled | boolean | `RATE_LIMIT_DISABLED`. `false` in production (limiting active). |
 | data.rate_limit_config.windowMs | number | Rolling-window length in milliseconds. Default `60000` (1 min). |
 | data.rate_limit_config.general | number | Requests per IP per window (`RATE_LIMIT_GENERAL`, default `120`). This is the single bucket every open endpoint draws from — there are no separate search/metrics/relational limits. |
-| data.rate_limit_config.slowDown.delayAfter | number | Number of requests in the window after which the speed-limiter starts adding delay. Observed `5000`. |
-| data.rate_limit_config.slowDown.delayMs | number | Milliseconds of delay added per request past the threshold. Observed `50`. |
-| data.rate_limit_config.slowDown.maxDelayMs | number | Ceiling on total added delay (ms). Observed `1000`. |
 | data.blocked_ips | object[] | Clients currently over the per-IP limit in this process. `[]` when nobody is limited (the usual state). An entry disappears once its window resets. |
 | data.blocked_ips[].ip | string | Client address as the API sees it — the first non-loopback hop in `X-Forwarded-For`. |
 | data.blocked_ips[].limited_since | string (ISO 8601) | When the client first exceeded the limit in the current window. |
@@ -84,6 +80,7 @@ GET /security/stats?access_key=$KEY   (key via query-string alias)
 
 - `blocked_ips` is live but **per process and in memory**: it lists who is over the limit right now, empties as windows reset, and is lost on restart. It is not a ban list and nothing is blocked beyond the current window (60 s by default).
 - A client is limited per address, not per proxy: the API trusts only loopback hops, so traffic arriving through nginx or a local tunnel is counted by the real client address.
+- There is no slow-down stage: requests under the cap are never delayed and the first request over it is a 429. Until 2026-12-29 the payload carried a `slowDown` block for a speed limiter whose threshold (5,000 requests) sat above the cap, so it never delayed anything; it was removed with that block.
 - Until 2026-10-14 this endpoint reported separate `search` / `metrics` / `relational` limits and a hard-coded `total_violations: 0`, while `blocked_ips` was always empty. The class limiters were never effective (the general limit bound first) and were removed; `blocked_ips` now reflects real state. See [../API_ISSUES.md](../API_ISSUES.md).
 
 ---
@@ -107,7 +104,7 @@ GET /security/headers           (header: X-Access-Key: $KEY)
   "status": "success",
   "data": {
     "headers": {
-      "content-security-policy": "default-src 'self';script-src 'self' 'unsafe-inline' cdnjs.cloudflare.com;style-src 'self' 'unsafe-inline' fonts.googleapis.com;font-src 'self' fonts.gstatic.com;img-src 'self' data: *.gravatar.com;connect-src 'self';object-src 'none';media-src 'self';frame-src 'none';base-uri 'self';form-action 'self';frame-ancestors 'self';script-src-attr 'none';upgrade-insecure-requests",
+      "content-security-policy": "default-src 'self';script-src 'self' 'unsafe-inline' cdnjs.cloudflare.com;style-src 'self' 'unsafe-inline' fonts.googleapis.com;font-src 'self' fonts.gstatic.com;img-src 'self' data: *.gravatar.com;connect-src 'self';object-src 'none';media-src 'self';frame-src 'none';frame-ancestors 'none';base-uri 'self';form-action 'self';script-src-attr 'none'",
       "strict-transport-security": "max-age=31536000; includeSubDomains; preload",
       "x-frame-options": "DENY",
       "x-content-type-options": "nosniff",
@@ -138,7 +135,7 @@ GET /security/headers           (header: X-Access-Key: $KEY)
 
 | field (dot-path) | type | notes |
 |---|---|---|
-| data.headers.content-security-policy | string \| null | Full CSP directive string. |
+| data.headers.content-security-policy | string \| null | Full CSP directive string. `frame-ancestors 'none'` matches `X-Frame-Options: DENY`, and there is no `upgrade-insecure-requests`, so Swagger UI loads its assets over plain HTTP on a host without TLS. |
 | data.headers.strict-transport-security | string \| null | HSTS policy. `max-age=31536000; includeSubDomains; preload`. |
 | data.headers.x-frame-options | string \| null | `DENY`. |
 | data.headers.x-content-type-options | string \| null | `nosniff`. |
@@ -219,19 +216,19 @@ GET /security/audit             (header: X-Access-Key: $KEY)
 ### Notes / caveats
 
 - Healthy state is all three flags `true` and `missing: []`. A non-empty `missing` array indicates a routing regression where a guard was dropped — a natural candidate for a red/alert badge in an admin UI.
-- On an internal reflection error the handler returns the standard error envelope with `code:"SECURITY_AUDIT_ERROR"` (HTTP 500).
+- On an internal reflection error the handler answers HTTP 500 with the standard error envelope: `code:"INTERNAL_ERROR"`, message `Internal server error` (a development server shows `code:"SECURITY_AUDIT_FAILED"` and the real message).
 
 ---
 
 ## `POST /security/unblock/{ip}`
 
-Reset a client's rate-limit and slow-down counters, lifting a current limit immediately. The counters are reset whether or not the client was limited; `data.unblocked` says whether it was. A valid IP always returns `200`, never `404`. Auth required. No backing table.
+Reset a client's rate-limit counter, lifting a current limit immediately. The counter is reset whether or not the client was limited; `data.unblocked` says whether it was. A valid IP always returns `200`, never `404`. Auth required. No backing table.
 
 ### Path parameters
 
 | param | type | required | validation | effect |
 |---|---|---|---|---|
-| ip | string | yes | Must be a valid IPv4 or IPv6 address (`express-validator` `isIP()`). | The address whose counters are reset; echoed back in `data.ip`. Invalid values return `400 VALIDATION_ERROR`. |
+| ip | string | yes | Must be a valid IPv4 or IPv6 address (`express-validator` `isIP()`). | The address whose counter is reset; echoed back in `data.ip`. Invalid values return `400 VALIDATION_ERROR`. |
 
 There are **no query parameters** and **no request body**.
 
@@ -251,7 +248,7 @@ POST /security/unblock/not-an-ip           (invalid → 400)
   "data": { "ip": "203.0.113.1", "unblocked": false },
   "meta": {
     "generated_at": "2026-10-14T05:31:52.158Z",
-    "note": "The client was not over the limit; its rate-limit and slow-down counters were reset anyway.",
+    "note": "The client was not over the limit; its rate-limit counter was reset anyway.",
     "request": { "method": "POST", "path": "/security/unblock/203.0.113.1" }
   }
 }
@@ -285,7 +282,7 @@ POST /security/unblock/not-an-ip           (invalid → 400)
 | data.ip | string | The IP echoed back from the path (e.g. `203.0.113.1`, `2001:db8::1`). |
 | data.unblocked | boolean | `true` when the client was over the per-IP limit at call time (it was listed in `/security/stats` `blocked_ips`). |
 | meta.generated_at | string (ISO 8601) | Timestamp. |
-| meta.note | string | `"The client was over the limit; its rate-limit and slow-down counters were reset."` when `unblocked:true`, else the text shown above. |
+| meta.note | string | `"The client was over the limit; its rate-limit counter was reset."` when `unblocked:true`, else the text shown above. |
 | meta.request | object | `{ method, path }`. |
 
 ### Fields (400 validation error)
@@ -305,8 +302,8 @@ POST /security/unblock/not-an-ip           (invalid → 400)
 
 ### Notes / caveats
 
-- **No 404 path exists.** A valid IP that was not limited returns `200` with `unblocked:false`; UI should treat that as "the client was not limited" (a benign outcome), not as an error. The counters were still reset.
+- **No 404 path exists.** A valid IP that was not limited returns `200` with `unblocked:false`; UI should treat that as "the client was not limited" (a benign outcome), not as an error. The counter was still reset.
 - The reset is per process and immediate; the client's next request starts a fresh window.
 - Both IPv4 and IPv6 are accepted. Only malformed strings hit the `400`.
-- On an unexpected internal error the handler returns the error envelope with `code:"UNBLOCK_ERROR"` (HTTP 500).
-- Use the address exactly as `/security/stats` lists it: `unblocked` is computed against that exact string. For IPv6 the limiter counts per /56 prefix, so any address inside the prefix resets the same counters.
+- On an unexpected internal error the handler answers HTTP 500 with `code:"INTERNAL_ERROR"` (`SECURITY_UNBLOCK_FAILED` on a development server).
+- Use the address exactly as `/security/stats` lists it: `unblocked` is computed against that exact string. For IPv6 the limiter counts per /56 prefix, so any address inside the prefix resets the same counter.

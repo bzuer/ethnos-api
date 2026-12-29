@@ -3,22 +3,11 @@ const router = express.Router();
 const { param, validationResult } = require('express-validator');
 const { getViolationStats, getBlockedIPs, unblockIP } = require('../middleware/rateLimiting');
 const { createAccessKeyGuard } = require('../middleware/accessKey');
+const { corsPolicy } = require('../middleware/cors');
 const { logger } = require('../middleware/errorHandler');
 const { ERROR_CODES } = require('../utils/responseBuilder');
 
-const requireAccessKey = createAccessKeyGuard({
-  envVars: [
-    'API_KEY',
-    'SECURITY_ACCESS_KEY',
-    'INTERNAL_ACCESS_KEY',
-    'API_ACCESS_KEY',
-    'ETHNOS_API_KEY',
-    'ETHNOS_API_ACCESS_KEY',
-    'API_SECRET_KEY',
-    'ETHNOS_API_KEY_2',
-  ],
-  context: 'security API',
-});
+const requireAccessKey = createAccessKeyGuard({ context: 'security API' });
 
 const validateIpParam = [
   param('ip')
@@ -83,21 +72,7 @@ router.get('/headers', requireAccessKey, (req, res) => {
     'x-powered-by': res.get('X-Powered-By') || null
   };
 
-  const allowedOrigins = process.env.CORS_ORIGINS
-    ? process.env.CORS_ORIGINS.split(',').map(o => o.trim()).filter(Boolean)
-    : [
-      ...(((process.env.NODE_ENV || '').toLowerCase() === 'test') ? ['http://localhost:3000'] : []),
-      'http://localhost:1211',
-      'http://localhost:3001',
-      'https://ethnos.app'
-    ];
-
-  const cors = {
-    allowed_origins: allowedOrigins,
-    allowed_methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowed_headers: ['Content-Type', 'Authorization', 'X-Requested-With', 'x-access-key', 'x-internal-key', 'x-api-key'],
-    credentials: true
-  };
+  const cors = corsPolicy();
 
   const missing = Object.keys(headers).filter(k => headers[k] === null && k !== 'x-powered-by');
 
@@ -160,7 +135,7 @@ router.get('/audit', requireAccessKey, (req, res) => {
 
     return res.success({ audit, missing }, { meta: { inspected_at: new Date().toISOString() } });
   } catch (error) {
-    return res.error(error, { code: 'SECURITY_AUDIT_ERROR' });
+    return res.error(error, { code: ERROR_CODES.SECURITY_AUDIT_FAILED });
   }
 });
 
@@ -216,7 +191,7 @@ router.get('/stats', requireAccessKey, (req, res) => {
     });
   } catch (error) {
     logger.error('Error getting security stats:', error);
-    return res.error(error, { code: 'SECURITY_STATS_ERROR' });
+    return res.error(error, { code: ERROR_CODES.SECURITY_STATS_FAILED });
   }
 });
 
@@ -225,7 +200,7 @@ router.get('/stats', requireAccessKey, (req, res) => {
  * /security/unblock/{ip}:
  *   post:
  *     summary: Unblock an IP address (admin function)
- *     description: Resets the rate-limit and slow-down counters of a client address, lifting a current limit immediately. unblocked is true when the client was over the limit at call time; a valid address that was not limited still returns 200 with unblocked=false. Requires internal access key.
+ *     description: Resets the rate-limit counter of a client address, lifting a current limit immediately. unblocked is true when the client was over the limit at call time; a valid address that was not limited still returns 200 with unblocked=false. Requires internal access key.
  *     tags: [Security]
  *     security:
  *       - XAccessKey: []
@@ -238,7 +213,7 @@ router.get('/stats', requireAccessKey, (req, res) => {
  *         description: IPv4 or IPv6 address to unblock (validated with isIP).
  *     responses:
  *       200:
- *         description: Unblock result (the counters are reset either way)
+ *         description: Unblock result (the counter is reset either way)
  *         content:
  *           application/json:
  *             schema:
@@ -268,7 +243,7 @@ router.post('/unblock/:ip', requireAccessKey, validateIpParam, async (req, res) 
 
     const { ip } = req.params;
     const wasBlocked = await unblockIP(ip);
-    logger.info('Rate-limit counters reset via API', {
+    logger.info('Rate-limit counter reset via API', {
       ip,
       was_blocked: wasBlocked,
       requestor_ip: req.ip
@@ -281,14 +256,14 @@ router.post('/unblock/:ip', requireAccessKey, validateIpParam, async (req, res) 
       meta: {
         generated_at: new Date().toISOString(),
         note: wasBlocked
-          ? 'The client was over the limit; its rate-limit and slow-down counters were reset.'
-          : 'The client was not over the limit; its rate-limit and slow-down counters were reset anyway.'
+          ? 'The client was over the limit; its rate-limit counter was reset.'
+          : 'The client was not over the limit; its rate-limit counter was reset anyway.'
       }
     });
     
   } catch (error) {
     logger.error('Error unblocking IP:', error);
-    return res.error(error, { code: 'UNBLOCK_ERROR' });
+    return res.error(error, { code: ERROR_CODES.SECURITY_UNBLOCK_FAILED });
   }
 });
 

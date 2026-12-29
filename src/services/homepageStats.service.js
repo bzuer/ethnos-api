@@ -45,6 +45,7 @@ class HomepageStatsService {
     this.failures = 0;
     this.inFlight = null;
     this.running = false;
+    this.stopped = false;
   }
 
   async countTable(table) {
@@ -74,6 +75,7 @@ class HomepageStatsService {
     const failedTables = [];
 
     for (const [key, table] of STATS_TABLES) {
+      if (this.stopped) return { snapshot: this.snapshot, complete: false };
       try {
         totals[key] = await this.countTable(table);
       } catch (error) {
@@ -116,6 +118,7 @@ class HomepageStatsService {
   start() {
     if (this.running) return;
     this.running = true;
+    this.stopped = false;
     this._restore().finally(() => this._run());
   }
 
@@ -141,6 +144,7 @@ class HomepageStatsService {
 
   stop() {
     this.running = false;
+    this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }

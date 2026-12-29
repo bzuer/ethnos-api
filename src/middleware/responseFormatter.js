@@ -1,6 +1,12 @@
-const { buildSuccessResponse, buildErrorResponse, ERROR_CODES, normalizeData } = require('../utils/responseBuilder');
-const { logger } = require('./errorHandler');
-const { isStatementTimeout } = require('../utils/db');
+const {
+  buildSuccessResponse,
+  buildErrorResponse,
+  ERROR_CODES,
+  normalizeData,
+  resolveErrorCode,
+  redactUrl
+} = require('../utils/responseBuilder');
+const { logger, exposesInternalErrors, budgetExceededMessage } = require('./errorHandler');
 
 const isObject = (value) => value && typeof value === 'object' && !Array.isArray(value);
 
@@ -20,6 +26,12 @@ const mergeMeta = (baseMeta, extraMeta) => {
 
 const responseFormatter = (req, res, next) => {
   const originalJson = res.json.bind(res);
+  const requestMeta = () => ({
+    request: {
+      method: req.method,
+      path: redactUrl(req.originalUrl)
+    }
+  });
 
   res.success = (data = null, options = {}) => {
     if (res.headersSent) return undefined;
@@ -39,15 +51,7 @@ const responseFormatter = (req, res, next) => {
       status,
       data,
       pagination: servedPagination,
-      meta: mergeMeta(
-        meta,
-        {
-          request: {
-            method: req.method,
-            path: req.originalUrl
-          }
-        }
-      )
+      meta: mergeMeta(meta, requestMeta())
     });
 
     res.status(statusCode);
@@ -65,33 +69,29 @@ const responseFormatter = (req, res, next) => {
     } = options;
 
     const normalizedStatus = status || 'error';
+    const resolvedCode = resolveErrorCode([code], statusCode);
     const payload = buildErrorResponse({
       status: normalizedStatus,
       message,
-      code,
+      code: resolvedCode,
       errors,
-      meta: mergeMeta(meta, {
-        request: {
-          method: req.method,
-          path: req.originalUrl
-        }
-      })
+      meta: mergeMeta(meta, requestMeta())
     });
 
     if (statusCode >= 500) {
       logger.error('Request failed', {
         statusCode,
-        code,
+        code: resolvedCode,
         message,
         errors,
-        path: req.originalUrl
+        path: redactUrl(req.originalUrl)
       });
     } else {
       logger.debug('Request rejected', {
         statusCode,
-        code,
+        code: resolvedCode,
         message,
-        path: req.originalUrl
+        path: redactUrl(req.originalUrl)
       });
     }
 
@@ -109,8 +109,9 @@ const responseFormatter = (req, res, next) => {
       });
     }
 
-    if (isStatementTimeout(err)) {
-      return res.fail('The query exceeded its time budget; narrow the filters or request a shallower page', {
+    const budgetMessage = budgetExceededMessage(err);
+    if (budgetMessage) {
+      return res.fail(budgetMessage, {
         statusCode: 503,
         code: ERROR_CODES.TIMEOUT,
         meta: options.meta
@@ -119,16 +120,14 @@ const responseFormatter = (req, res, next) => {
 
     const statusCode = Number.isInteger(err.statusCode) ? err.statusCode
       : (Number.isInteger(err.status) ? err.status : (options.statusCode || 500));
-    let code = (typeof err.code === 'string' && Object.values(ERROR_CODES).includes(err.code) ? err.code : null)
-      || options.code || (statusCode === 404 ? ERROR_CODES.NOT_FOUND : ERROR_CODES.INTERNAL);
+    let code = resolveErrorCode([err.code, options.code], statusCode);
     let message = err.message || options.message || 'Unexpected error';
     let errors = err.errors || options.errors;
     let meta = mergeMeta(options.meta, err.meta);
 
-    const isProd = (process.env.NODE_ENV || '').toLowerCase() === 'production';
-    if (statusCode >= 500 && isProd) {
+    if (statusCode >= 500 && !exposesInternalErrors()) {
       logger.error('Masked internal error before client response', {
-        path: req.originalUrl,
+        path: redactUrl(req.originalUrl),
         original_code: err.code || options.code,
         original_message: err.message,
         sqlState: err.sqlState
@@ -158,10 +157,7 @@ const responseFormatter = (req, res, next) => {
 
     if (body === null || typeof body !== 'object') {
       if (statusCode >= 400) {
-        return res.fail(String(body || 'Request failed'), {
-          statusCode,
-          code: statusCode === 404 ? ERROR_CODES.NOT_FOUND : ERROR_CODES.INTERNAL
-        });
+        return res.fail(String(body || 'Request failed'), { statusCode });
       }
       return res.success(body, { statusCode });
     }
@@ -180,36 +176,23 @@ const responseFormatter = (req, res, next) => {
         return originalJson(payload);
       }
 
-      const defaultCode = body.code || (
-        statusCode === 404 ? ERROR_CODES.NOT_FOUND :
-        statusCode === 400 ? ERROR_CODES.VALIDATION :
-        statusCode === 429 ? ERROR_CODES.RATE_LIMIT :
-        ERROR_CODES.INTERNAL
-      );
-
+      const errorStatus = statusCode >= 400 ? statusCode : 400;
       const errorPayload = buildErrorResponse({
         status: 'error',
         message: body.message || body.error || 'Request failed',
-        code: defaultCode,
+        code: resolveErrorCode([body.code], errorStatus),
         errors: body.errors,
         meta: body.meta
       });
-      res.status(statusCode >= 400 ? statusCode : 400);
+      res.status(errorStatus);
       return originalJson(errorPayload);
     }
 
     if (statusCode >= 400) {
-      const defaultCode = body.code || (
-        statusCode === 404 ? ERROR_CODES.NOT_FOUND :
-        statusCode === 400 ? ERROR_CODES.VALIDATION :
-        statusCode === 429 ? ERROR_CODES.RATE_LIMIT :
-        ERROR_CODES.INTERNAL
-      );
-
       const errorPayload = buildErrorResponse({
         status: 'error',
         message: body.message || body.error || 'Request failed',
-        code: defaultCode,
+        code: resolveErrorCode([body.code], statusCode),
         errors: body.errors,
         meta: body.meta
       });

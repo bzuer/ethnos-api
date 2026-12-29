@@ -5,8 +5,9 @@ The dashboard domain is a live, read-only operational view of the running API pr
 Shared definitions:
 
 - **`error_rate`** = 5xx responses / all responses, in **percent** (`2.5` = 2.5 %), since restart.
+- **Requests counted** = every request the process answered, including those answered before any route runs: rate-limited 429s, honeypot 404s and malformed or oversized bodies (400 / 413) appear in `total_queries` and `by_status`. Only 5xx responses raise `error_rate`.
 - **`top_endpoints`** = up to 10 `{ endpoint, count }` entries keyed by **route pattern**, e.g. `"GET /works/:id"`, `"GET /subjects/:id/works"`; requests that matched no route count under `"GET (unmatched)"`.
-- **Dependencies** = `database` (`SELECT 1` on MariaDB), `search_engine` (Manticore ping), `cache` (Redis `PING`, or the string `"disabled"` when Redis is switched off by configuration). Each is `true`, `false` or `"disabled"`.
+- **Dependencies** = `database` (`SELECT 1` on MariaDB), `search_engine` (Manticore ping), `cache` (Redis `PING`, or the string `"disabled"` when Redis is switched off by configuration). Each is `true`, `false` or `"disabled"`. The cache probe is bounded like every Redis call (250 ms for the connect, 250 ms for the command); after a failure Redis is skipped for 10 s, during which `cache` reads `false`.
 - **Search analytics** = the queries recorded by `/search/works` and `/search/global`, stored per day in the Redis lists `search_analytics:YYYY-MM-DD`. When Redis is unavailable the analytics are empty (`{}`).
 
 **Auth**: every endpoint returns `401 {"status":"error","code":"UNAUTHORIZED","message":"Invalid or missing access key"}` without a valid key. Send it in `X-Access-Key` (aliases `x-internal-key` / `x-api-key`; see [../00-conventions.md](../00-conventions.md)). These endpoints power an internal ops view, not end-user screens.

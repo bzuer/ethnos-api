@@ -77,7 +77,7 @@ Every response is a JSON object with a `status` discriminator.
 }
 ```
 
-Always branch on `status` first. On success, read `data`; on error, read `code` (stable) and `message` (human). `status` is `"error"` for every 4xx and 5xx produced by the application.
+Always branch on `status` first. On success, read `data`; on error, read `code` (stable) and `message` (human). `status` is `"error"` for every 4xx and 5xx produced by the application, and every error carries a `code` from the table in §10 (never a raw database or driver code). `meta.request.path` echoes the request URL with any access-key query value (`access_key`, `accessKey`, `api_key`) replaced by `REDACTED`.
 
 <a id="gateway-errors"></a>
 **Gateway errors are not in this envelope**
@@ -116,8 +116,8 @@ If both are supplied, `offset` wins and `pagination.page` reports `floor(offset/
 | Param | Default | Bounds |
 |---|---|---|
 | `limit` | `10` (`/venues` and a few domain listings use `20`; see each chapter) | `1..100`; out-of-range values are a **400** on validated listings |
-| `page` | `1` | `>= 1` |
-| `offset` | `0` | `>= 0` |
+| `page` | `1` | `>= 1`, no upper bound |
+| `offset` | `0` | `>= 0`, no upper bound |
 
 The `pagination` object on list responses:
 
@@ -127,10 +127,10 @@ The `pagination` object on list responses:
 | `limit` | int | effective page size |
 | `total` | int | total matching rows — **best-effort**, see `meta.pagination_total_exact` |
 | `totalPages` | int | `ceil(total/limit)` |
-| `hasNext` | bool | more pages after this one |
-| `hasPrev` | bool | pages before this one |
+| `hasNext` | bool | `offset + limit < total` for the served offset |
+| `hasPrev` | bool | `offset > 0` for the served offset |
 
-The served offset is echoed under `meta.pagination_extras.offset` (the request's own `offset` when one was sent).
+The served offset is echoed under `meta.pagination_extras.offset` (the request's own `offset` when one was sent). `hasNext` and `hasPrev` are computed from that offset, not from `page`, so they stay exact for an offset that is not a multiple of `limit`: `offset=1339&limit=10` on a 1,349-row listing reports `hasNext: false`, and `offset=1` reports `hasPrev: true`.
 
 Full-text listings served by Manticore can be paged through the first **100,000** matches; a request whose `offset + limit` goes past that is a **400** — narrow the query or sort differently.
 
@@ -164,7 +164,7 @@ So: booleans are booleans, dates are ISO strings, absent values are `null`, and 
 
 `/health/liveness`, `/docs`, and the OpenAPI documents are public.
 
-**Rate limiting** is on by default: one bucket per client IP, **120 requests per 60 s window** across every endpoint, plus a progressive slow-down after a configured number of requests. Over the cap → **429** `RATE_LIMITED`. Read `RateLimit-Limit` from the response rather than assuming a value — the cap is configuration, not contract. A valid key **removes** the cap on the open endpoints (it is an optional rate-limit bypass there).
+**Rate limiting** is on by default: one bucket per client IP, **120 requests per 60 s window** across every endpoint. Requests are never delayed; over the cap → **429** `RATE_LIMITED` with the message `Too many requests`. Read `RateLimit-Limit` from the response rather than assuming a value — the cap is configuration, not contract. A valid key **removes** the cap on the open endpoints (it is an optional rate-limit bypass there).
 
 The counted IP is the **real client address**, taken from `X-Forwarded-For` past every loopback proxy hop — not a proxy's own loopback address, and not a value a client can forge by sending its own `X-Forwarded-For`. The exemption for loopback traffic applies only to a process calling the API directly on the host, which is never how a browser or a deployed frontend reaches it: **assume you are rate-limited, including in local development against `localhost:1211`**. Responses carry `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`, so a client can pace itself instead of discovering the cap at 429.
 
@@ -266,8 +266,8 @@ Every primary resource nests its external identifiers under an `identifiers{}` o
 | 404 | resource / parent id not found | `NOT_FOUND` (+ domain codes like `COURSE_NOT_FOUND`, `INSTRUCTOR_NOT_FOUND`) |
 | 429 | rate limit exceeded | `RATE_LIMITED` |
 | 413 | request body over 16 kB | `VALIDATION_ERROR` |
-| 500 | unexpected server error (message masked) | `INTERNAL_ERROR` (+ domain `*_FAILED` codes) |
-| 503 | a query exceeded its time budget, or the request exceeded 5 s | `REQUEST_TIMEOUT` |
+| 500 | unexpected server error (message masked as `Internal server error`) | `INTERNAL_ERROR` (the domain `*_FAILED` codes appear only on a development server) |
+| 503 | a query exceeded its time budget, no database connection became free within the query budget (`The database is busy; retry shortly`), or the request exceeded 5 s | `REQUEST_TIMEOUT` (`ACCESS_KEY_MISSING` on a gated endpoint of a server with no key configured) |
 | 502 | **from nginx, not the API** — the application is down or restarting | none; body is HTML |
 | 504 | **from nginx, not the API** — no answer within the proxy's 30 s ceiling | none; body is HTML |
 

@@ -98,9 +98,6 @@ const formatSystemAlerts = (alerts) => {
   });
 };
 
-
-
-
 const determineHealthStatus = (dependencies) => {
   if (!dependencies || Object.keys(dependencies).length === 0) return 'unknown';
   if (dependencies.database === false) return 'unhealthy';
@@ -161,8 +158,5 @@ module.exports = {
   formatPerformanceChart,
   formatSearchTrends,
   formatSystemAlerts,
-  determineHealthStatus,
-  determineActivityLevel,
-  calculatePerformanceScore,
-  formatTrendIndicator
+  determineHealthStatus
 };

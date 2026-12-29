@@ -1,11 +1,14 @@
-const DB_QUERY_TIMEOUT_MS = parseInt(process.env.DB_QUERY_TIMEOUT_MS || '6000', 10);
-const REQUEST_TIMEOUT_MS = parseInt(process.env.REQUEST_TIMEOUT_MS || '5000', 10);
 const REQUEST_HEADROOM_MS = 500;
 
-const safeDbMs = Number.isFinite(DB_QUERY_TIMEOUT_MS) && DB_QUERY_TIMEOUT_MS > 0 ? DB_QUERY_TIMEOUT_MS : 6000;
-const safeReqMs = Number.isFinite(REQUEST_TIMEOUT_MS) && REQUEST_TIMEOUT_MS > 0 ? REQUEST_TIMEOUT_MS : 5000;
+const readPositiveMs = (value, fallback) => {
+  const parsed = Number(String(value ?? '').trim());
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+};
 
-const DEFAULT_MS = Math.max(1000, Math.min(safeDbMs, safeReqMs - REQUEST_HEADROOM_MS));
+const DB_QUERY_TIMEOUT_MS = readPositiveMs(process.env.DB_QUERY_TIMEOUT_MS, 6000);
+const REQUEST_TIMEOUT_MS = Math.max(1000 + REQUEST_HEADROOM_MS, readPositiveMs(process.env.REQUEST_TIMEOUT_MS, 5000));
+
+const DEFAULT_MS = Math.max(1000, Math.min(DB_QUERY_TIMEOUT_MS, REQUEST_TIMEOUT_MS - REQUEST_HEADROOM_MS));
 
 function secondsFromMs(ms) {
   const val = Number(ms);
@@ -48,6 +51,7 @@ function latestPublicationJoin(alias = 'pub', joinType = 'LEFT', matchConditions
 module.exports = {
   withTimeout,
   DEFAULT_MS,
+  REQUEST_TIMEOUT_MS,
   isStatementTimeout,
   primaryPublicationOrder,
   primaryPublicationId,

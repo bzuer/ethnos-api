@@ -1,7 +1,6 @@
 const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
-const slowDown = require('express-slow-down');
-const { logger } = require('./errorHandler');
-const { ERROR_CODES, buildErrorResponse } = require('../utils/responseBuilder');
+const { logger, createLogThrottle } = require('./errorHandler');
+const { ERROR_CODES } = require('../utils/responseBuilder');
 const { hasValidAccessKey } = require('./accessKey');
 
 try { require('dotenv').config({ path: '/etc/node-backend.env', quiet: true }); } catch (_) {}
@@ -13,20 +12,11 @@ const parseIntSafe = (val, def) => {
 
 const windowMs = parseIntSafe(process.env.RATE_LIMIT_WINDOW_MS, 60000);
 const maxGeneral = parseIntSafe(process.env.RATE_LIMIT_GENERAL, parseIntSafe(process.env.RATE_LIMIT_MAX_REQUESTS, 0) || 120);
-
-const delayAfter = parseIntSafe(process.env.SLOW_DOWN_AFTER, 1000);
-const delayMs = parseIntSafe(process.env.SLOW_DOWN_DELAY, 50);
-const maxDelayMs = parseIntSafe(process.env.SLOW_DOWN_MAX, 1000);
 const MAX_TRACKED_LIMITED_CLIENTS = 1000;
+const HONEYPOT_PATHS = ['/admin', '/user', '/config', '/internal'];
 
 const disableRateLimiting = (process.env.RATE_LIMIT_DISABLED || 'false').toLowerCase() === 'true';
 const noopLimiter = (_req, _res, next) => next();
-const shouldSkipRateLimit = (req) => (
-  disableRateLimiting
-  || req?.accessKeyAuthenticated === true
-  || hasValidAccessKey(req)
-  || isLocalRequest(req)
-);
 
 const FORWARDING_HEADERS = ['x-forwarded-for', 'cf-connecting-ip', 'true-client-ip', 'x-real-ip', 'forwarded'];
 
@@ -46,7 +36,14 @@ const isLocalRequest = (req) => {
   return ip.startsWith('127.');
 };
 
+const shouldSkipRateLimit = (req) => (
+  disableRateLimiting
+  || hasValidAccessKey(req)
+  || isLocalRequest(req)
+);
+
 const limitedClients = new Map();
+const warnHoneypot = createLogThrottle();
 
 const pruneLimitedClients = () => {
   const now = Date.now();
@@ -59,7 +56,6 @@ const handler = (req, res) => {
   const remaining = (res.getHeader('RateLimit-Remaining') || '').toString();
   const limit = (res.getHeader('RateLimit-Limit') || '').toString();
   const reset = (res.getHeader('RateLimit-Reset') || '').toString();
-  const meta = { ip: req.ip, path: req.path, remaining, limit, reset };
 
   pruneLimitedClients();
   if (limitedClients.has(req.ip) || limitedClients.size < MAX_TRACKED_LIMITED_CLIENTS) {
@@ -70,20 +66,11 @@ const handler = (req, res) => {
     limitedClients.set(req.ip, { since: limitedClients.get(req.ip)?.since || new Date().toISOString(), resetAt });
   }
 
-  if (typeof res.fail === 'function') {
-    return res.fail('Too many requests', {
-      statusCode: 429,
-      code: ERROR_CODES.RATE_LIMIT,
-      meta
-    });
-  }
-
-  return res.status(429).json(buildErrorResponse({
-    status: 'error',
-    message: 'Too many requests',
+  return res.fail('Too many requests', {
+    statusCode: 429,
     code: ERROR_CODES.RATE_LIMIT,
-    meta
-  }));
+    meta: { ip: req.ip, path: req.path, remaining, limit, reset }
+  });
 };
 
 const generalLimiter = disableRateLimiting
@@ -97,48 +84,23 @@ const generalLimiter = disableRateLimiting
       handler,
     });
 
-const speedLimiter = disableRateLimiting
-  ? noopLimiter
-  : slowDown({
-      windowMs,
-      delayAfter,
-      delayMs: () => delayMs,
-      maxDelayMs,
-      validate: { delayMs: false },
-      skip: shouldSkipRateLimit
-    });
-
 const honeypotMiddleware = (req, res, next) => {
-  const honeypotPaths = ['/admin', '/user', '/config', '/internal'];
-  const isHoneypot = honeypotPaths.some(path => req.path.startsWith(path));
-  if (isHoneypot) {
-    logger.warn('Honeypot triggered', {
-      ip: req.ip,
-      userAgent: req.get('User-Agent'),
-      path: req.path,
-      timestamp: new Date().toISOString()
-    });
-    if (typeof res.fail === 'function') {
-      return res.fail('Not found', {
-        statusCode: 404,
-        code: ERROR_CODES.NOT_FOUND
-      });
-    }
-    return res.status(404).json({
-      status: 'error',
-      message: 'Not found',
-      code: ERROR_CODES.NOT_FOUND,
-      timestamp: new Date().toISOString()
-    });
-  }
-  next();
+  if (!HONEYPOT_PATHS.some((path) => req.path.startsWith(path))) return next();
+  warnHoneypot(req.ip, 'Honeypot triggered', {
+    ip: req.ip,
+    userAgent: req.get('User-Agent'),
+    path: req.path
+  });
+  return res.fail('Not found', {
+    statusCode: 404,
+    code: ERROR_CODES.NOT_FOUND
+  });
 };
 
 const getViolationStats = () => ({
   disabled: disableRateLimiting,
   windowMs,
   general: maxGeneral,
-  slowDown: { delayAfter, delayMs, maxDelayMs },
 });
 
 const getBlockedIPs = () => {
@@ -151,17 +113,15 @@ const getBlockedIPs = () => {
 };
 
 const unblockIP = async (ip) => {
-  const key = ipKeyGenerator(ip);
   const wasLimited = limitedClients.delete(ip);
   if (!disableRateLimiting) {
-    await Promise.all([generalLimiter.resetKey(key), speedLimiter.resetKey(key)]);
+    await generalLimiter.resetKey(ipKeyGenerator(ip));
   }
   return wasLimited;
 };
 
 module.exports = {
   generalLimiter,
-  speedLimiter,
   honeypotMiddleware,
   getViolationStats,
   getBlockedIPs,

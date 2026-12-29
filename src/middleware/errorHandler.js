@@ -1,7 +1,7 @@
 const path = require('path');
 const winston = require('winston');
 const DailyRotateFile = require('winston-daily-rotate-file');
-const { buildErrorResponse, ERROR_CODES } = require('../utils/responseBuilder');
+const { buildErrorResponse, ERROR_CODES, redactUrl, resolveErrorCode } = require('../utils/responseBuilder');
 const { isStatementTimeout } = require('../utils/db');
 
 const escapeRegExp = (str) => str.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
@@ -71,15 +71,28 @@ const sanitizePaths = (input) => {
 };
 
 const SENSITIVE_PATTERNS = [
-  /password[^a-zA-Z0-9]*[:=][^,}\s]*/gi,
-  /token[^a-zA-Z0-9]*[:=][^,}\s]*/gi,
-  /secret[^a-zA-Z0-9]*[:=][^,}\s]*/gi,
-  /key[^a-zA-Z0-9]*[:=][^,}\s]*/gi,
-  /authorization[^a-zA-Z0-9]*[:=][^,}\s]*/gi,
-  /bearer\s+[a-zA-Z0-9.\-_]+/gi,
-  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/g,
-  /\b(?:\d{4}[-\s]?){3}\d{4}\b/g,
+  /\b(?:password|passwd|secret|token|authorization|access[_-]?key|api[_-]?key|internal[_-]?key)\b\s*[:=]\s*[^\s,}&"']+/gi,
+  /\bbearer\s+[a-zA-Z0-9.\-_]+/gi,
+  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
 ];
+
+const SENSITIVE_LOG_KEYS = new Set([
+  'password',
+  'passwd',
+  'secret',
+  'token',
+  'accesstoken',
+  'refreshtoken',
+  'authorization',
+  'cookie',
+  'x-access-key',
+  'x-internal-key',
+  'x-api-key',
+  'access_key',
+  'accesskey',
+  'api_key',
+  'apikey',
+]);
 
 const sanitizeLogData = (obj) => {
   if (typeof obj !== 'object' || obj === null) {
@@ -95,19 +108,13 @@ const sanitizeLogData = (obj) => {
 
   const sanitized = {};
   for (const [key, value] of Object.entries(obj)) {
-    const lowerKey = key.toLowerCase();
-    
-    if (['password', 'token', 'secret', 'key', 'authorization', 'refreshtoken'].includes(lowerKey)) {
+    if (SENSITIVE_LOG_KEYS.has(key.toLowerCase())) {
       sanitized[key] = '[REDACTED]';
-    } else if (typeof value === 'string') {
-      sanitized[key] = maskSensitiveString(value);
-    } else if (typeof value === 'object') {
-      sanitized[key] = sanitizeLogData(value);
     } else {
-      sanitized[key] = value;
+      sanitized[key] = sanitizeLogData(value);
     }
   }
-  
+
   return sanitized;
 };
 
@@ -117,7 +124,7 @@ const maskSensitiveString = (str) => {
     masked = masked.replace(pattern, (match) => {
       const parts = match.split(/[:=]/);
       if (parts.length > 1) {
-        return `${parts[0]}:***`;
+        return `${parts[0].trimEnd()}:***`;
       }
       return '***';
     });
@@ -130,14 +137,14 @@ const productionFormat = winston.format.combine(
   winston.format.errors({ stack: true }),
   winston.format.printf(({ timestamp, level, message, ...meta }) => {
     const sanitizedMeta = sanitizeLogData(meta);
-    
+
     if (sanitizedMeta.stack && process.env.NODE_ENV === 'production') {
       const stackLines = sanitizedMeta.stack.split('\n');
       sanitizedMeta.stack = stackLines.slice(0, 3).join('\n') + '\n... [truncated for security]';
     }
-    
+
     const metaString = Object.keys(sanitizedMeta).length ? JSON.stringify(sanitizedMeta) : '';
-    return `${timestamp} [${level}]: ${message} ${metaString}`;
+    return `${timestamp} [${level}]: ${sanitizeLogData(message)} ${metaString}`;
   })
 );
 
@@ -148,7 +155,7 @@ const developmentFormat = winston.format.combine(
   winston.format.printf(({ timestamp, level, message, ...meta }) => {
     const sanitizedMeta = sanitizeLogData(meta);
     const metaString = Object.keys(sanitizedMeta).length ? JSON.stringify(sanitizedMeta, null, 2) : '';
-    return `${timestamp} [${level}]: ${message}\n${metaString}`;
+    return `${timestamp} [${level}]: ${sanitizeLogData(message)}\n${metaString}`;
   })
 );
 
@@ -221,6 +228,56 @@ class AppError extends Error {
   }
 }
 
+const LOG_THROTTLE_WINDOW_MS = 60000;
+const LOG_THROTTLE_MAX_KEYS = 1000;
+
+const createLogThrottle = ({ level = 'warn', windowMs = LOG_THROTTLE_WINDOW_MS, maxKeys = LOG_THROTTLE_MAX_KEYS } = {}) => {
+  const seen = new Map();
+  return (key, message, meta = {}) => {
+    const now = Date.now();
+    const entry = seen.get(key);
+    if (entry && now - entry.loggedAt < windowMs) {
+      entry.suppressed += 1;
+      return false;
+    }
+    if (!entry && seen.size >= maxKeys) {
+      for (const [seenKey, seenEntry] of seen) {
+        if (now - seenEntry.loggedAt >= windowMs) seen.delete(seenKey);
+      }
+      if (seen.size >= maxKeys) return false;
+    }
+    const suppressed = entry ? entry.suppressed : 0;
+    seen.set(key, { loggedAt: now, suppressed: 0 });
+    logger.log(level, message, suppressed > 0 ? { ...meta, suppressed_since_last: suppressed } : meta);
+    return true;
+  };
+};
+
+const exposesInternalErrors = () => (process.env.NODE_ENV || '').toLowerCase() === 'development';
+
+const POOL_EXHAUSTED_CODES = Object.freeze({
+  ACQUIRE_TIMEOUT: 'POOL_ACQUIRE_TIMEOUT',
+  QUEUE_FULL: 'POOL_QUEUE_FULL'
+});
+const POOL_EXHAUSTED_CODE_SET = new Set(Object.values(POOL_EXHAUSTED_CODES));
+
+const isPoolExhausted = (err) => Boolean(err) && (
+  err.name === 'SequelizeConnectionAcquireTimeoutError'
+  || POOL_EXHAUSTED_CODE_SET.has(err.code)
+  || POOL_EXHAUSTED_CODE_SET.has(err.original?.code)
+);
+
+const BUDGET_EXCEEDED_MESSAGES = Object.freeze({
+  statement: 'The query exceeded its time budget; narrow the filters or request a shallower page',
+  pool: 'The database is busy; retry shortly'
+});
+
+const budgetExceededMessage = (err) => {
+  if (isStatementTimeout(err)) return BUDGET_EXCEEDED_MESSAGES.statement;
+  if (isPoolExhausted(err)) return BUDGET_EXCEEDED_MESSAGES.pool;
+  return null;
+};
+
 const handleDatabaseError = (err) => {
   if (err.name === 'SequelizeValidationError') {
     return new AppError('Validation failed', 400, ERROR_CODES.VALIDATION);
@@ -256,7 +313,7 @@ const sendErrorDev = (err, res) => {
   const payload = buildErrorResponse({
     status: 'error',
     message: sanitizePathString(err.message || 'Unexpected error'),
-    code: err.code,
+    code: resolveErrorCode([err.code], statusCode),
     errors: err.errors ? sanitizePaths(err.errors) : undefined,
     meta
   });
@@ -270,13 +327,13 @@ const sendErrorProd = (err, res) => {
     const payload = buildErrorResponse({
       status: 'error',
       message: sanitizePathString(err.message),
-      code: err.code
+      code: resolveErrorCode([err.code], statusCode)
     });
     res.status(statusCode).json(payload);
   } else {
     const payload = buildErrorResponse({
       status: 'error',
-      message: 'Something went wrong!',
+      message: 'Internal server error',
       code: ERROR_CODES.INTERNAL
     });
     res.status(500).json(payload);
@@ -289,11 +346,11 @@ const httpStatusOf = (err) => {
   return null;
 };
 
-
 const normalizeError = (err) => {
   if (err.isOperational) return err;
-  if (isStatementTimeout(err)) {
-    return new AppError('The query exceeded its time budget; narrow the filters or request a shallower page', 503, ERROR_CODES.TIMEOUT);
+  const budgetMessage = budgetExceededMessage(err);
+  if (budgetMessage) {
+    return new AppError(budgetMessage, 503, ERROR_CODES.TIMEOUT);
   }
   const status = httpStatusOf(err);
   if (status && status >= 400 && status < 500) {
@@ -311,7 +368,7 @@ const globalErrorHandler = (err, req, res, next) => {
   const context = {
     error: err.message,
     status: statusCode,
-    url: req.originalUrl,
+    url: redactUrl(req.originalUrl),
     method: req.method,
     ip: req.ip
   };
@@ -324,7 +381,7 @@ const globalErrorHandler = (err, req, res, next) => {
 
   if (res.headersSent) return next(err);
 
-  if (process.env.NODE_ENV === 'development') {
+  if (exposesInternalErrors()) {
     sendErrorDev(error, res);
   } else {
     sendErrorProd(error, res);
@@ -338,7 +395,7 @@ const catchAsync = (fn) => {
 };
 
 const notFoundHandler = (req, res, next) => {
-  const err = new AppError(`Can't find ${req.originalUrl} on this server!`, 404, 'NOT_FOUND');
+  const err = new AppError(`Can't find ${redactUrl(req.originalUrl)} on this server!`, 404, ERROR_CODES.NOT_FOUND);
   next(err);
 };
 
@@ -348,4 +405,8 @@ module.exports = {
   catchAsync,
   notFoundHandler,
   logger,
+  createLogThrottle,
+  exposesInternalErrors,
+  budgetExceededMessage,
+  POOL_EXHAUSTED_CODES,
 };

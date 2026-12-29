@@ -1,5 +1,5 @@
 const crypto = require('crypto');
-const { getActiveRedisClient } = require('../config/redis');
+const redis = require('../config/redis');
 const { logger } = require('../middleware/errorHandler');
 
 const MEMORY_CACHE_MAX_ENTRIES = 5000;
@@ -42,16 +42,15 @@ class CacheService {
 
   async get(key) {
     try {
-      const client = await getActiveRedisClient();
-      if (!client) {
+      const outcome = await redis.execute((client) => client.get(key));
+      if (!outcome.available) {
         if (this._redisMandatory()) return null;
         return this._memoryGet(key);
       }
 
-      const value = await client.get(key);
-      if (value) {
+      if (outcome.value) {
         logger.debug(`Cache HIT (Redis): ${key}`);
-        return JSON.parse(value);
+        return JSON.parse(outcome.value);
       }
       logger.debug(`Cache MISS: ${key}`);
       return null;
@@ -65,14 +64,13 @@ class CacheService {
     const seconds = this.resolveTtl(ttl);
 
     try {
-      const client = await getActiveRedisClient();
-      if (!client) {
+      const outcome = await redis.execute((client) => client.setEx(key, seconds, JSON.stringify(value)));
+      if (!outcome.available) {
         if (this._redisMandatory()) return false;
         this._memorySet(key, value, seconds);
         return true;
       }
 
-      await client.setEx(key, seconds, JSON.stringify(value));
       logger.debug(`Cache SET (Redis): ${key} (TTL: ${seconds}s)`);
       return true;
     } catch (error) {
@@ -89,20 +87,6 @@ class CacheService {
     const outcome = await produce();
     await this.set(key, outcome, outcome.exact ? COUNT_TTL_EXACT_SECONDS : COUNT_TTL_ESTIMATE_SECONDS);
     return outcome;
-  }
-
-  async del(key) {
-    try {
-      const client = await getActiveRedisClient();
-      if (!client) {
-        return this.memoryCache.delete(key);
-      }
-      const result = await client.del(key);
-      return result > 0;
-    } catch (error) {
-      logger.warn('Cache delete error', { key, error: error.message });
-      return false;
-    }
   }
 
   _memoryGet(key) {

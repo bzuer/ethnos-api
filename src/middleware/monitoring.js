@@ -1,5 +1,6 @@
-const { logger } = require('./errorHandler');
 const os = require('os');
+const { logger } = require('./errorHandler');
+const { redactUrl } = require('../utils/responseBuilder');
 
 const MAX_TRACKED_ENDPOINTS = 500;
 const MAX_TRACKED_IPS = 10000;
@@ -111,7 +112,7 @@ const performanceMonitoring = (req, res, next) => {
     if (responseTime > SLOW_REQUEST_MS) {
       logger.warn('Slow request detected', {
         endpoint,
-        url: req.originalUrl,
+        url: redactUrl(req.originalUrl),
         response_time_ms: responseTime,
         status_code: statusCode,
         severity: responseTime > 5000 ? 'CRITICAL' : responseTime > 3000 ? 'HIGH' : 'MEDIUM'
@@ -144,7 +145,13 @@ const collectSystemMetrics = () => {
   }
 };
 
+const clientErrorStatus = (error) => {
+  const status = Number.isInteger(error.statusCode) ? error.statusCode : error.status;
+  return Number.isInteger(status) && status >= 400 && status < 500;
+};
+
 const errorMonitoring = (error, req, res, next) => {
+  if (clientErrorStatus(error)) return next(error);
   const errorType = error.constructor.name;
   metrics.errors.by_type[errorType] = (metrics.errors.by_type[errorType] || 0) + 1;
   metrics.errors.recent.push({
@@ -192,7 +199,7 @@ const getMetrics = () => {
     uptime_human: formatUptime(uptime),
     requests: {
       total: metrics.requests.total,
-      by_status: metrics.requests.by_status,
+      by_status: { ...metrics.requests.by_status },
       top_endpoints: Array.from(metrics.requests.by_endpoint.entries())
         .sort(([, a], [, b]) => b - a)
         .slice(0, 10)
@@ -205,7 +212,7 @@ const getMetrics = () => {
     },
     errors: {
       total: metrics.errors.total,
-      by_type: metrics.errors.by_type,
+      by_type: { ...metrics.errors.by_type },
       recent_count: metrics.errors.recent.length,
       error_rate: metrics.requests.total > 0
         ? Math.round((metrics.errors.total / metrics.requests.total) * 100 * 100) / 100

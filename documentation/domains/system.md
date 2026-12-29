@@ -26,7 +26,7 @@ Consequences a frontend or a status dashboard must handle:
 
 - **A health probe measures the application, not the path to it.** `/health/liveness` returning 200 proves the app answered; it says nothing about nginx, because the answer already came through nginx. If the proxy is down the request does not return 200 — it does not return at all (connection refused).
 - **`502` means the app is down while nginx is up.** It is HTML, not the JSON envelope — see [Gateway errors](../00-conventions.md#gateway-errors). A status page should render it as "API unavailable", never parse it for `message`.
-- **A restart is visible as a 502 window, not as an error envelope.** nginx keeps the public port bound while the application is stopped, so clients get 502 rather than a refused connection for the duration.
+- **A restart is visible as a 502 window, not as an error envelope.** nginx keeps the public port bound while the application is stopped, so clients get 502 rather than a refused connection for the duration. On a stop signal the application stops accepting connections, lets in-flight requests finish for up to 3 s, closes its database, search and cache connections (each step bounded at 3 s) and exits; a repeated signal does not interrupt that sequence.
 - **Rate limits apply to localhost too.** Traffic through the proxy carries `X-Forwarded-For`, which disables the loopback exemption; `http://localhost:1211` is rate-limited exactly like any other origin.
 - **The client IP is the first non-loopback hop.** The application trusts only loopback proxies, so it reads the client address from `X-Forwarded-For` past any loopback hops (nginx, a local tunnel). Every client is limited on its own address; a local tunnel in front of nginx does not collapse them into one shared bucket.
 
@@ -141,7 +141,7 @@ GET http://localhost:1211/
 | data.environment | string | `process.env.NODE_ENV`, observed `"production"` (`"development"` if unset). |
 | data.timestamp | string (ISO 8601) | Per-request `now()` — changes every call. |
 | data.documentation.swagger_ui | string | `"/docs"` — Swagger UI path. |
-| data.documentation.openapi_spec | string | `"/docs.json"` — raw OpenAPI JSON. |
+| data.documentation.openapi_spec | string | `"/docs.json"` — raw OpenAPI JSON. The same live specification is served as YAML at `/docs.yaml` (aliases `/openapi.yaml`, `/openapi.yml`), rendered from the running process, so it always matches `/docs.json`. |
 | data.system_status.database | string | `"{works} works, {publications} publications"` (comma-grouped). |
 | data.system_status.search_engine | string | Human blurb describing the engine split (Manticore for works/persons and the works venue filter; MariaDB FULLTEXT for organizations and the `/publications` venue filter). Display text only. |
 | data.system_status.cache | string | `"Redis; per-endpoint TTLs from 1 minute to 48 hours"`. |
@@ -301,7 +301,7 @@ GET http://localhost:1211/health/metrics -H "X-Access-Key: $KEY"   # 200
       ],
       "performance": { "avg_response_time_ms": 447, "p95_response_time_ms": 2619, "total_samples": 342 }
     },
-    "errors": { "total": 0, "by_type": { "AppError": 4 }, "recent_count": 4, "error_rate": 0 },
+    "errors": { "total": 0, "by_type": {}, "recent_count": 0, "error_rate": 0 },
     "system": {
       "memory": { "rss": 138436608, "heapTotal": 52727808, "heapUsed": 47846288, "external": 3686139, "arrayBuffers": 635822 },
       "cpu_cores": 12,
@@ -320,8 +320,8 @@ GET http://localhost:1211/health/metrics -H "X-Access-Key: $KEY"   # 200
 |---|---|---|
 | data.uptime_ms | integer | Milliseconds since process start. |
 | data.uptime_human | string | Humanised uptime, e.g. `"32m 45s"`, `"1d 2h 3m"`. |
-| data.requests.total | integer | Total requests counted since boot. |
-| data.requests.by_status | object<string,int> | Map of HTTP status code (as a string key: `"200"`,`"400"`,`"401"`,`"404"`,`"503"`,…) → count. Only observed statuses appear as keys. |
+| data.requests.total | integer | Total requests counted since boot. Every request is counted, including the ones answered before any route runs: rate-limited 429s, honeypot 404s and malformed or oversized bodies (400 / 413). |
+| data.requests.by_status | object<string,int> | Map of HTTP status code (as a string key: `"200"`,`"400"`,`"401"`,`"404"`,`"429"`,`"503"`,…) → count, over the same set of requests. Only observed statuses appear as keys. |
 | data.requests.top_endpoints | array | Up to the top 10 endpoints by hit count, descending. |
 | data.requests.top_endpoints[].endpoint | string | `"METHOD /route"`, keyed by the matched route pattern — ids are templated (`GET /works/123` and `GET /works/456` both count as `GET /works/:id`). Paths no route matched are grouped as `"METHOD (unmatched)"`, and the table stops adding keys at 500, so scanners cannot grow it. |
 | data.requests.top_endpoints[].count | integer | Hit count for that route. |
@@ -329,9 +329,9 @@ GET http://localhost:1211/health/metrics -H "X-Access-Key: $KEY"   # 200
 | data.requests.performance.p95_response_time_ms | integer | 95th-percentile response time over the window. |
 | data.requests.performance.total_samples | integer | Number of samples in the window (overall sample buffer capped ~1000). |
 | data.errors.total | integer | Server errors (5xx responses) since boot. 4xx responses are client errors and are not counted here (they appear in `requests.by_status`). |
-| data.errors.by_type | object<string,int> | Error-constructor-name → count over every error that reached the error handler, 4xx included (e.g. `AppError` for validation 400s/404s). `{}` when none. |
-| data.errors.recent_count | integer | Size of the recent-errors ring buffer (max 50), 4xx included. |
-| data.errors.error_rate | number (float) | 5xx responses ÷ requests × 100, 2 decimal places (a percentage, e.g. `0.5`). |
+| data.errors.by_type | object<string,int> | Error-constructor-name → count over the errors that reached the global error handler as server errors; client errors (any 4xx, including unmatched-path 404s and malformed bodies) are left out. `{}` when none. |
+| data.errors.recent_count | integer | Size of the recent-errors ring buffer (max 50), server errors only. |
+| data.errors.error_rate | number (float) | 5xx responses ÷ all requests × 100, 2 decimal places (a percentage, e.g. `0.5`). |
 | data.system.memory.rss | integer | Resident set size, bytes (`process.memoryUsage()`). |
 | data.system.memory.heapTotal | integer | V8 heap allocated, bytes. |
 | data.system.memory.heapUsed | integer | V8 heap in use, bytes. |
@@ -345,7 +345,7 @@ GET http://localhost:1211/health/metrics -H "X-Access-Key: $KEY"   # 200
 **Notes / caveats**
 - All counters are **in-memory and reset on restart**; `uptime_ms` tells you how long the current window covers. Do not treat as durable analytics.
 - Memory figures under `data.system.memory` are **bytes**; `free_memory_mb` / `total_memory_mb` are **megabytes**. Divide/format accordingly.
-- `error_rate` is already a percentage (not a 0–1 fraction), and it counts only 5xx responses: a burst of validation 400s leaves it at `0` while `errors.by_type` and `recent_count` grow (the example shows exactly that).
+- `error_rate` is already a percentage (not a 0–1 fraction), and it counts only 5xx responses: a burst of validation 400s or rate-limited 429s leaves it, `errors.by_type` and `recent_count` unchanged and shows up only in `requests.by_status`.
 - The example lists five `top_endpoints` for brevity; the live payload returns up to ten.
 - Swagger models this as `HealthMetrics` / `HealthMetricsSuccess`; the `system.memory` sub-object is declared as a generic int map, so the concrete keys above (including `arrayBuffers`) are the authoritative shape.
 
@@ -369,7 +369,7 @@ GET http://localhost:1211/nonexistent-path-xyz   → HTTP 404
 | code | string | `"NOT_FOUND"`. |
 | timestamp | string (ISO 8601) | Server time. |
 
-This generic 404 carries **no `meta` block** (unlike the DOI 404, which includes `meta.doi`).
+This generic 404 carries **no `meta` block** (unlike the DOI 404, which includes `meta.doi`). An access-key query value in the path is echoed as `REDACTED` (`/nope?access_key=REDACTED`). A request target that is not a valid URL (for example `//[?x=1`) is answered the same way, never with a 500.
 
 **DOI resolver `GET /{doi}`.** The root also hosts a catch-all regex route (`/{doi}`, plus `/doi.org/{doi}` and `/https://doi.org/{doi}` prefixes) that resolves a DOI via `publications.doi` (UNIQUE) to a full publication payload with the parent work embedded. It is documented in [./publications.md](./publications.md) — an unknown DOI returns 404 with `code: NOT_FOUND` and a `meta.doi` echo. Not covered further here.
 

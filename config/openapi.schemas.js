@@ -8637,36 +8637,12 @@ module.exports = {
           "general": {
             "type": "integer",
             "description": "Requests allowed per IP per window (RATE_LIMIT_GENERAL, default 120). The single bucket shared by every open endpoint."
-          },
-          "slowDown": {
-            "type": "object",
-            "description": "Speed-limiter (progressive delay) configuration.",
-            "properties": {
-              "delayAfter": {
-                "type": "integer",
-                "description": "Number of requests in the window before delays begin (observed 5000)."
-              },
-              "delayMs": {
-                "type": "integer",
-                "description": "Delay in milliseconds added per request beyond the threshold (observed 50)."
-              },
-              "maxDelayMs": {
-                "type": "integer",
-                "description": "Maximum added delay in milliseconds (observed 1000)."
-              }
-            },
-            "required": [
-              "delayAfter",
-              "delayMs",
-              "maxDelayMs"
-            ]
           }
         },
         "required": [
           "disabled",
           "windowMs",
-          "general",
-          "slowDown"
+          "general"
         ]
       },
       "blocked_ips": {
@@ -8881,7 +8857,7 @@ module.exports = {
   },
   "UnblockResult": {
     "type": "object",
-    "description": "Result of POST /security/unblock/{ip}. The client's rate-limit and slow-down counters are always reset; unblocked reports whether it was over the limit at call time.",
+    "description": "Result of POST /security/unblock/{ip}. The client's rate-limit counter is always reset; unblocked reports whether it was over the limit at call time.",
     "properties": {
       "ip": {
         "type": "string",

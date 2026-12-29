@@ -78,8 +78,8 @@ const liveHealthStatus = async () => {
     redis.isRedisDisabled()
       ? Promise.resolve('disabled')
       : probe(async () => {
-          const client = await redis.getActiveRedisClient();
-          return client ? (await client.ping()) === 'PONG' : false;
+          const outcome = await redis.execute((client) => client.ping());
+          return outcome.available && outcome.value === 'PONG';
         })
   ]);
   return { database, search_engine: searchEngine, cache };

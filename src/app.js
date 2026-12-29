@@ -1,15 +1,21 @@
 const express = require('express');
-const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const compression = require('compression');
+const yaml = require('yaml');
 try { require('dotenv').config({ path: '/etc/node-backend.env', quiet: true }); } catch (_) {}
 
 const { globalErrorHandler, notFoundHandler, logger } = require('./middleware/errorHandler');
 const { responseFormatter } = require('./middleware/responseFormatter');
 const { performanceMonitoring, errorMonitoring } = require('./middleware/monitoring');
-const { testConnection } = require('./config/database');
-const { testRedisConnection } = require('./config/redis');
+const { corsMiddleware } = require('./middleware/cors');
+const { generalLimiter, honeypotMiddleware } = require('./middleware/rateLimiting');
+const { sanitizationMiddleware } = require('./middleware/sanitization');
+const { requestTimeout } = require('./middleware/timeout');
+const { redactUrl } = require('./utils/responseBuilder');
+const { testConnection, sequelize, closePool } = require('./config/database');
+const redis = require('./config/redis');
+const manticore = require('./config/manticore');
 
 const homepageStatsService = require('./services/homepageStats.service');
 
@@ -18,20 +24,25 @@ const app = express();
 app.set('trust proxy', 'loopback');
 app.set('query parser', false);
 
+const querySearchString = (url) => {
+  const start = url.indexOf('?');
+  if (start === -1) return '';
+  const end = url.indexOf('#', start);
+  return url.slice(start + 1, end === -1 ? undefined : end);
+};
+
 app.use((req, res, next) => {
-  try {
-    const base = `${req.protocol || 'http'}://localhost`;
-    const u = new URL(req.url, base);
-    Object.defineProperty(req, 'query', {
-      value: Object.fromEntries(u.searchParams.entries()),
-      writable: true,
-      configurable: true,
-      enumerable: true
-    });
-  } catch (_) {
-  }
+  Object.defineProperty(req, 'query', {
+    value: Object.fromEntries(new URLSearchParams(querySearchString(req.url || '')).entries()),
+    writable: true,
+    configurable: true,
+    enumerable: true
+  });
   next();
 });
+
+app.use(performanceMonitoring);
+app.use(responseFormatter);
 
 app.use(helmet({
   contentSecurityPolicy: {
@@ -45,99 +56,45 @@ app.use(helmet({
       objectSrc: ["'none'"],
       mediaSrc: ["'self'"],
       frameSrc: ["'none'"],
+      frameAncestors: ["'none'"],
+      upgradeInsecureRequests: null,
     },
   },
-  
+
   hsts: {
     maxAge: 31536000,
     includeSubDomains: true,
     preload: true,
   },
-  
+
   frameguard: {
     action: 'deny'
   },
-  
+
   noSniff: true,
-  
+
   referrerPolicy: {
     policy: "strict-origin-when-cross-origin"
   },
-  
+
   dnsPrefetchControl: {
     allow: false
   },
-  
+
   ieNoOpen: true,
-  
+
   permittedCrossDomainPolicies: false,
-  
+
   hidePoweredBy: true
 }));
 
-const corsOptions = {
-  origin: function (origin, callback) {
-    if (!origin) return callback(null, true);
-
-    const defaultAllowedOrigins = ['http://localhost:1211', 'http://localhost:3001', 'https://ethnos.app'];
-    if ((process.env.NODE_ENV || '').toLowerCase() === 'test') {
-      defaultAllowedOrigins.unshift('http://localhost:3000');
-    }
-
-    const allowedOrigins = process.env.CORS_ORIGINS ?
-      process.env.CORS_ORIGINS.split(',').map(o => o.trim()) :
-      defaultAllowedOrigins;
-    
-    if (allowedOrigins.indexOf(origin) !== -1) {
-      callback(null, true);
-    } else {
-      logger.warn('CORS origin not allowed', { origin });
-      callback(null, false);
-    }
-  },
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: [
-    'Content-Type',
-    'Authorization',
-    'X-Requested-With',
-    'x-access-key',
-    'x-internal-key',
-    'x-api-key'
-  ],
-  credentials: true,
-  maxAge: 86400,
-};
-
-app.use(cors(corsOptions));
-
-const {
-  generalLimiter,
-  speedLimiter,
-  honeypotMiddleware
-} = require('./middleware/rateLimiting');
+app.use(corsMiddleware);
 
 app.use(honeypotMiddleware);
-
 app.use(generalLimiter);
-app.use(speedLimiter);
 
 app.use(compression());
 
-const SENSITIVE_QUERY_KEYS = new Set(['access_key', 'accesskey', 'api_key']);
-const redactUrl = (url) => {
-  if (!url) return url;
-  const qi = url.indexOf('?');
-  if (qi === -1) return url;
-  const params = new URLSearchParams(url.slice(qi + 1));
-  let changed = false;
-  for (const key of Array.from(params.keys())) {
-    if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
-      params.set(key, 'REDACTED');
-      changed = true;
-    }
-  }
-  return changed ? `${url.slice(0, qi)}?${params.toString()}` : url;
-};
 morgan.token('url', (req) => redactUrl(req.originalUrl || req.url));
 
 app.use(morgan('combined', {
@@ -148,17 +105,8 @@ app.use(morgan('combined', {
 
 app.use(express.json({ limit: '16kb' }));
 app.use(express.urlencoded({ extended: false, limit: '16kb' }));
-app.use(responseFormatter);
-
-const { sanitizationMiddleware } = require('./middleware/sanitization');
 app.use(sanitizationMiddleware);
-
-const { requestTimeout } = require('./middleware/timeout');
-app.use(requestTimeout({ timeoutMs: 0 }));
-
-app.use(performanceMonitoring);
-
-homepageStatsService.start();
+app.use(requestTimeout());
 
 /**
  * @swagger
@@ -304,7 +252,6 @@ const publicationsRoutes = require('./routes/publications');
 
 const swaggerUi = require('swagger-ui-express');
 const swaggerSpecs = require('../config/swagger.config');
-const path = require('path');
 
 app.get('/docs.json', (req, res) => {
   res.set({
@@ -338,25 +285,18 @@ app.use('/docs', (req, res, next) => {
 
 app.use('/docs', swaggerUi.serve, swaggerUi.setup(swaggerSpecs, swaggerOptions));
 
+let swaggerYaml = null;
+
 app.get(['/docs.yaml', '/openapi.yaml', '/openapi.yml'], (req, res) => {
-  const yamlPath = path.resolve(__dirname, '../docs/swagger.yaml');
+  swaggerYaml = swaggerYaml || yaml.stringify(swaggerSpecs);
   res.set({
     'Content-Type': 'application/yaml',
     'Cache-Control': 'no-cache, no-store, must-revalidate',
     'Pragma': 'no-cache',
     'Expires': '0'
   });
-  res.sendFile(yamlPath, (err) => {
-    if (err) {
-      return res.status(500).json({
-        status: 'error',
-        message: 'Failed to load OpenAPI YAML',
-        code: 'INTERNAL_ERROR'
-      });
-    }
-  });
+  res.send(swaggerYaml);
 });
-
 
 app.use('/health', healthRoutes);
 
@@ -451,106 +391,121 @@ app.use(globalErrorHandler);
 
 const PORT = parseInt(process.env.PORT, 10) || ((process.env.NODE_ENV || '').toLowerCase() === 'test' ? 3000 : 1201);
 const BIND_HOST = process.env.API_BIND_HOST || '127.0.0.1';
+const SHUTDOWN_STEP_MS = 3000;
+const SHUTDOWN_FORCE_EXIT_MS = 10000;
 
 let server = null;
+let shuttingDown = false;
 
 const startServer = async () => {
   try {
     const dbConnected = await testConnection();
-    const redisConnected = await testRedisConnection();
-    
+    const redisConnected = await redis.testRedisConnection();
+
     if (!dbConnected) {
       logger.warn('Database connection failed - some features may not work');
     }
-    
+
     if (!redisConnected) {
-      logger.warn('Redis connection failed - caching disabled');
+      logger.warn('Redis connection failed - caching falls back to memory');
     }
+
+    homepageStatsService.start();
 
     server = app.listen(PORT, BIND_HOST, () => {
       logger.info(`Server running on ${BIND_HOST}:${PORT} (public entry point is nginx)`);
       logger.info(`API Bibliografica ${process.env.NODE_ENV || 'development'} mode`);
-      logger.info(`Health check: http://${BIND_HOST}:${PORT}/health`);
+      logger.info(`Health check: http://${BIND_HOST}:${PORT}/health/liveness`);
       logger.info('Search engine: Manticore Search (SphinxQL) for works and persons; MariaDB FULLTEXT for organizations and the /publications venue filter');
     });
 
     server.on('error', (error) => {
       if (error.syscall !== 'listen') throw error;
 
-      const bind = typeof PORT === 'string' ? `Pipe ${PORT}` : `Port ${PORT}`;
-
       switch (error.code) {
         case 'EACCES':
-          logger.error(`${bind} requires elevated privileges`);
+          logger.error(`Port ${PORT} requires elevated privileges`);
           process.exit(1);
           break;
         case 'EADDRINUSE':
-          logger.error(`${bind} is already in use`);
+          logger.error(`Port ${PORT} is already in use`);
           process.exit(1);
           break;
         default:
-          logger.error('Server error:', error);
+          logger.error('Server error', { error: error.stack || String(error) });
           throw error;
       }
     });
-
-    server.on('listening', () => {
-      const addr = server.address();
-      const bind = typeof addr === 'string' ? `pipe ${addr}` : `port ${addr.port}`;
-      logger.info(`Server listening on ${bind}`);
-    });
-
   } catch (error) {
-    logger.error('Failed to start server:', error);
+    logger.error('Failed to start server', { error: error.stack || String(error) });
     process.exit(1);
   }
 };
 
+const runShutdownStep = async (step, task) => {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(resolve, SHUTDOWN_STEP_MS, 'timeout');
+  });
+  try {
+    const outcome = await Promise.race([Promise.resolve().then(task).then(() => 'closed'), timeout]);
+    if (outcome === 'timeout') {
+      logger.warn('Shutdown step timed out', { step, timeout_ms: SHUTDOWN_STEP_MS });
+    }
+    return outcome === 'closed';
+  } catch (error) {
+    logger.warn('Shutdown step failed', { step, error: error.message });
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const closeHttpServer = () => new Promise((resolve, reject) => {
+  server.close((error) => (error ? reject(error) : resolve()));
+  server.closeIdleConnections();
+});
+
 const gracefulShutdown = async (signal) => {
+  if (shuttingDown) {
+    logger.info(`Received ${signal}; shutdown already in progress`);
+    return;
+  }
+  shuttingDown = true;
   logger.info(`Received ${signal}. Starting graceful shutdown...`);
+
+  const forceExit = setTimeout(() => {
+    logger.error('Graceful shutdown did not finish in time; forcing exit');
+    process.exit(1);
+  }, SHUTDOWN_FORCE_EXIT_MS);
+  forceExit.unref();
+
   homepageStatsService.stop();
 
-  if (!server) return process.exit(0);
+  if (server && server.listening) {
+    const closed = await runShutdownStep('http', closeHttpServer);
+    if (!closed) server.closeAllConnections();
+  }
 
-  server.close(async (err) => {
-    if (err) {
-      logger.error('Error during server shutdown:', err);
-      process.exit(1);
-    }
+  await Promise.all([
+    runShutdownStep('sequelize', () => sequelize.close()),
+    runShutdownStep('mysql2', closePool),
+    runShutdownStep('manticore', () => manticore.close()),
+    runShutdownStep('redis', () => redis.quit())
+  ]);
 
-    logger.info('HTTP server closed');
-
-    try {
-      const { sequelize, closePool } = require('./config/database');
-      await sequelize.close();
-      await closePool();
-      logger.info('Database connections closed');
-
-      const redis = require('./config/redis');
-      if (redis && typeof redis.quit === 'function') {
-        await redis.quit();
-        logger.info('Redis connections closed');
-      }
-
-      logger.info('Graceful shutdown completed');
-      process.exit(0);
-    } catch (error) {
-      logger.error('Error during graceful shutdown:', error);
-      process.exit(1);
-    }
-  });
-
-  setTimeout(() => process.exit(1), 10000);
+  logger.info('Graceful shutdown completed');
+  process.exit(0);
 };
 
 const registerProcessHandlers = () => {
-  process.on('uncaughtException', (err) => {
-    logger.error('Uncaught Exception:', err);
+  process.on('uncaughtException', (error) => {
+    logger.error('Uncaught exception', { error: error?.stack || String(error) });
     process.exit(1);
   });
 
-  process.on('unhandledRejection', (reason, promise) => {
-    logger.error('Unhandled Rejection at:', promise, 'reason:', reason);
+  process.on('unhandledRejection', (reason) => {
+    logger.error('Unhandled rejection', { error: reason?.stack || String(reason) });
     process.exit(1);
   });
 

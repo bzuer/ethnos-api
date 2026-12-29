@@ -2,9 +2,13 @@ const { Sequelize } = require('sequelize');
 const fs = require('fs');
 const path = require('path');
 try { require('dotenv').config({ path: '/etc/node-backend.env', quiet: true }); } catch (_) {}
+const mysql = require('mysql2/promise');
 const { DEFAULT_MS } = require('../utils/db');
+const { logger, POOL_EXHAUSTED_CODES } = require('../middleware/errorHandler');
 
 const SESSION_STATEMENT_BUDGET = `SET SESSION max_statement_time = ${(DEFAULT_MS / 1000).toFixed(1)}`;
+const POOL_ACQUIRE_TIMEOUT_MS = DEFAULT_MS;
+const MYSQL2_QUEUE_LIMIT = 100;
 
 const config = {
   host: process.env.DB_HOST || 'localhost',
@@ -29,7 +33,7 @@ const config = {
   pool: {
     max: 20,
     min: 0,
-    acquire: 30000,
+    acquire: POOL_ACQUIRE_TIMEOUT_MS,
     idle: 10000,
     maxUses: 100,
   },
@@ -45,17 +49,15 @@ const sequelize = new Sequelize(config);
 const testConnection = async () => {
   try {
     await sequelize.authenticate();
-    console.log('Database connection established successfully');
+    logger.info('Database connection established successfully');
     return true;
   } catch (error) {
-    console.error('Unable to connect to database:', error.message);
+    logger.error('Unable to connect to database', { error: error.message });
     return false;
   }
 };
 
-const mysql = require('mysql2/promise');
-
-const pool = mysql.createPool({
+const rawPool = mysql.createPool({
   host: process.env.DB_HOST || 'localhost',
   port: process.env.DB_PORT || 3306,
   user: process.env.DB_USER,
@@ -63,23 +65,69 @@ const pool = mysql.createPool({
   database: process.env.DB_NAME || 'data_db',
   waitForConnections: true,
   connectionLimit: 5,
-  queueLimit: 0,
+  queueLimit: MYSQL2_QUEUE_LIMIT,
   idleTimeout: 300000,
   enableKeepAlive: true,
   keepAliveInitialDelay: 0
 });
 
-pool.pool.on('connection', (connection) => {
-  connection.query(SESSION_STATEMENT_BUDGET);
+rawPool.pool.on('connection', (connection) => {
+  connection.query(SESSION_STATEMENT_BUDGET, (error) => {
+    if (!error) return;
+    logger.error('Session statement budget could not be set; dropping the connection', { error: error.message });
+    connection.destroy();
+  });
 });
+
+const poolError = (code, message) => Object.assign(new Error(message), { code });
+
+const acquireConnection = () => new Promise((resolve, reject) => {
+  let settled = false;
+  const timer = setTimeout(() => {
+    settled = true;
+    reject(poolError(POOL_EXHAUSTED_CODES.ACQUIRE_TIMEOUT, `No database connection became free within ${POOL_ACQUIRE_TIMEOUT_MS}ms`));
+  }, POOL_ACQUIRE_TIMEOUT_MS);
+
+  rawPool.getConnection().then((connection) => {
+    if (settled) {
+      connection.release();
+      return;
+    }
+    settled = true;
+    clearTimeout(timer);
+    resolve(connection);
+  }, (error) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    reject(error.message === 'Queue limit reached.'
+      ? poolError(POOL_EXHAUSTED_CODES.QUEUE_FULL, `More than ${MYSQL2_QUEUE_LIMIT} queries are waiting for a database connection`)
+      : error);
+  });
+});
+
+const withConnection = async (operation) => {
+  const connection = await acquireConnection();
+  try {
+    return await operation(connection);
+  } finally {
+    connection.release();
+  }
+};
+
+const pool = {
+  query: (...args) => withConnection((connection) => connection.query(...args)),
+  execute: (...args) => withConnection((connection) => connection.execute(...args)),
+  end: () => rawPool.end()
+};
 
 const closePool = async () => {
   try {
     await pool.end();
-    console.log('MySQL2 pool closed successfully');
+    logger.info('MySQL2 pool closed');
     return true;
   } catch (error) {
-    console.error('Error closing MySQL2 pool:', error.message);
+    logger.error('Error closing MySQL2 pool', { error: error.message });
     return false;
   }
 };

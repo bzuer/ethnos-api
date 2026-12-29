@@ -51,7 +51,8 @@ const ERROR_CODES = {
   UNAUTHORIZED: 'UNAUTHORIZED',
   FORBIDDEN: 'FORBIDDEN',
   TIMEOUT: 'REQUEST_TIMEOUT',
-  
+  ACCESS_KEY_MISSING: 'ACCESS_KEY_MISSING',
+
   COURSES_LIST_FAILED: 'COURSES_LIST_FAILED',
   COURSE_NOT_FOUND: 'COURSE_NOT_FOUND',
   COURSE_DETAILS_FAILED: 'COURSE_DETAILS_FAILED',
@@ -78,7 +79,46 @@ const ERROR_CODES = {
   DASHBOARD_OVERVIEW_FAILED: 'DASHBOARD_OVERVIEW_FAILED',
   DASHBOARD_PERFORMANCE_FAILED: 'DASHBOARD_PERFORMANCE_FAILED',
   DASHBOARD_TRENDS_FAILED: 'DASHBOARD_TRENDS_FAILED',
-  DASHBOARD_ALERTS_FAILED: 'DASHBOARD_ALERTS_FAILED'
+  DASHBOARD_ALERTS_FAILED: 'DASHBOARD_ALERTS_FAILED',
+
+  SECURITY_AUDIT_FAILED: 'SECURITY_AUDIT_FAILED',
+  SECURITY_STATS_FAILED: 'SECURITY_STATS_FAILED',
+  SECURITY_UNBLOCK_FAILED: 'SECURITY_UNBLOCK_FAILED'
+};
+
+const KNOWN_ERROR_CODES = new Set(Object.values(ERROR_CODES));
+
+const STATUS_ERROR_CODES = {
+  401: ERROR_CODES.UNAUTHORIZED,
+  403: ERROR_CODES.FORBIDDEN,
+  404: ERROR_CODES.NOT_FOUND,
+  409: ERROR_CODES.CONFLICT,
+  429: ERROR_CODES.RATE_LIMIT
+};
+
+const resolveErrorCode = (candidates, statusCode) => {
+  const known = candidates.find((code) => typeof code === 'string' && KNOWN_ERROR_CODES.has(code));
+  if (known) return known;
+  if (STATUS_ERROR_CODES[statusCode]) return STATUS_ERROR_CODES[statusCode];
+  return statusCode >= 400 && statusCode < 500 ? ERROR_CODES.VALIDATION : ERROR_CODES.INTERNAL;
+};
+
+const ACCESS_KEY_QUERY_PARAMS = Object.freeze(['access_key', 'accessKey', 'api_key']);
+const SENSITIVE_QUERY_PARAMS = new Set(ACCESS_KEY_QUERY_PARAMS.map((key) => key.toLowerCase()));
+
+const redactUrl = (url) => {
+  if (typeof url !== 'string') return url;
+  const qi = url.indexOf('?');
+  if (qi === -1) return url;
+  const params = new URLSearchParams(url.slice(qi + 1));
+  let changed = false;
+  for (const key of Array.from(params.keys())) {
+    if (SENSITIVE_QUERY_PARAMS.has(key.toLowerCase())) {
+      params.set(key, 'REDACTED');
+      changed = true;
+    }
+  }
+  return changed ? `${url.slice(0, qi)}?${params.toString()}` : url;
 };
 
 const normalizeBoolean = (key, value) => {
@@ -246,27 +286,29 @@ const sanitizePagination = (pagination) => {
   const rawPage = pagination.page ?? pagination.currentPage;
   const rawLimit = pagination.limit ?? pagination.pageSize ?? pagination.perPage;
   const rawTotal = pagination.total ?? pagination.totalItems ?? pagination.count ?? pagination.total_count ?? 0;
-  const computedLimit = Math.max(1, parseInt(rawLimit, 10) || 10);
+  const limit = Math.max(1, parseInt(rawLimit, 10) || 10);
+  const parsedOffset = parseInt(pagination.offset, 10);
+  const hasOffset = Number.isFinite(parsedOffset);
+  const offset = hasOffset ? Math.max(0, parsedOffset) : null;
   let page = parseInt(rawPage, 10);
-  if (!page && pagination.offset !== undefined) {
-    const inferred = Math.floor((parseInt(pagination.offset, 10) || 0) / computedLimit) + 1;
-    page = inferred;
+  if (!page && hasOffset) {
+    page = Math.floor(offset / limit) + 1;
   }
   page = Math.max(1, page || 1);
-  const limit = Math.max(1, parseInt(rawLimit, 10) || 10);
   const total = Math.max(0, parseInt(rawTotal, 10) || 0);
   const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+  const servedOffset = hasOffset ? offset : (page - 1) * limit;
 
   const rawHasNext = pagination.hasNext ?? pagination.has_next ?? pagination.has_more;
   const rawHasPrev = pagination.hasPrev ?? pagination.has_prev ?? pagination.has_previous ?? pagination.previous;
 
-  const hasNext = typeof rawHasNext === 'boolean'
+  const hasNext = !hasOffset && typeof rawHasNext === 'boolean'
     ? rawHasNext
-    : totalPages > 0 ? page < totalPages : false;
+    : servedOffset + limit < total;
 
-  const hasPrev = typeof rawHasPrev === 'boolean'
+  const hasPrev = !hasOffset && typeof rawHasPrev === 'boolean'
     ? rawHasPrev
-    : totalPages > 0 ? page > 1 : false;
+    : servedOffset > 0;
 
   const sanitized = {
     page,
@@ -278,8 +320,8 @@ const sanitizePagination = (pagination) => {
   };
 
   const extras = {};
-  if (pagination.offset !== undefined) {
-    extras.offset = Number(pagination.offset) || 0;
+  if (hasOffset) {
+    extras.offset = offset;
   }
   if (pagination.cursor !== undefined) {
     extras.cursor = pagination.cursor;
@@ -360,5 +402,8 @@ module.exports = {
   buildErrorResponse,
   normalizeData,
   sanitizePagination,
+  resolveErrorCode,
+  redactUrl,
+  ACCESS_KEY_QUERY_PARAMS,
   ERROR_CODES
 };

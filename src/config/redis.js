@@ -1,191 +1,154 @@
 const { createClient } = require('redis');
 try { require('dotenv').config({ path: '/etc/node-backend.env', quiet: true }); } catch (_) {}
+const { logger } = require('../middleware/errorHandler');
 
 const redisConfig = {
   host: process.env.REDIS_HOST || 'localhost',
   port: process.env.REDIS_PORT || 6379,
   password: process.env.REDIS_PASSWORD || undefined,
-  connectTimeoutMs: 1000,
-  reconnectCooldownMs: 10000,
-  maxReconnectAttempts: 3
+  connectTimeoutMs: 250,
+  commandTimeoutMs: 250,
+  cooldownMs: 10000
 };
 
 let client = null;
 let connectPromise = null;
 let lastFailureAt = 0;
 
+class RedisTimeoutError extends Error {
+  constructor(operation, ms) {
+    super(`Redis ${operation} timed out after ${ms}ms`);
+    this.name = 'RedisTimeoutError';
+  }
+}
+
 const isRedisDisabled = () => process.env.REDIS_DISABLED === 'true' || process.env.NODE_ENV === 'test';
 
 const resolveClient = () => (client && client.isOpen && client.isReady ? client : null);
 
-const createRedisClient = async () => {
-  if (isRedisDisabled()) {
-    return null;
+const withDeadline = (promise, ms, operation) => {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new RedisTimeoutError(operation, ms)), ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+};
+
+const discard = (instance, reason) => {
+  lastFailureAt = Date.now();
+  if (client === instance) client = null;
+  try {
+    if (instance.isOpen) instance.destroy();
+  } catch (_) {
   }
+  logger.warn('Redis unavailable; skipping it for the cooldown', {
+    reason,
+    cooldown_ms: redisConfig.cooldownMs
+  });
+};
 
-  if (resolveClient()) {
-    return client;
-  }
-
-  if (connectPromise) {
-    return connectPromise;
-  }
-
-  if (Date.now() - lastFailureAt < redisConfig.reconnectCooldownMs) {
-    return null;
-  }
-
-  connectPromise = (async () => {
-    const url = `redis://${redisConfig.password ? `:${encodeURIComponent(redisConfig.password)}@` : ''}${redisConfig.host}:${redisConfig.port}`;
-    const instance = createClient({
-      url,
-      socket: {
-        connectTimeout: redisConfig.connectTimeoutMs,
-        reconnectStrategy: (retries) => (retries >= redisConfig.maxReconnectAttempts
-          ? new Error('Redis unreachable')
-          : Math.min((retries + 1) * 200, 1000))
-      }
-    });
-
-    instance.on('error', (err) => {
-      console.error('Redis Client Error:', err.message);
-    });
-
-    instance.on('connect', () => {
-      console.log('Redis connected');
-    });
-
-    instance.on('end', () => {
-      if (client === instance) client = null;
-    });
-
-    try {
-      await instance.connect();
-      client = instance;
-      return client;
-    } catch (error) {
-      console.error('Redis connection failed:', error.message);
-      lastFailureAt = Date.now();
-      try {
-        await instance.destroy();
-      } catch (_) {
-      }
-      client = null;
-      return null;
-    } finally {
-      connectPromise = null;
+const connect = async () => {
+  const url = `redis://${redisConfig.password ? `:${encodeURIComponent(redisConfig.password)}@` : ''}${redisConfig.host}:${redisConfig.port}`;
+  const instance = createClient({
+    url,
+    disableOfflineQueue: true,
+    socket: {
+      connectTimeout: redisConfig.connectTimeoutMs,
+      reconnectStrategy: false
     }
-  })();
+  });
 
+  instance.on('error', (err) => {
+    if (client === instance && !instance.isOpen) discard(instance, err.message);
+  });
+
+  try {
+    await withDeadline(instance.connect(), redisConfig.connectTimeoutMs, 'connect');
+    client = instance;
+    logger.info('Redis connected', { host: redisConfig.host, port: redisConfig.port });
+    return client;
+  } catch (error) {
+    discard(instance, error.message);
+    return null;
+  }
+};
+
+const getActiveRedisClient = async () => {
+  if (isRedisDisabled()) return null;
+  const ready = resolveClient();
+  if (ready) return ready;
+  if (connectPromise) return connectPromise;
+  if (client && !client.isOpen) discard(client, 'connection closed');
+  if (client || Date.now() - lastFailureAt < redisConfig.cooldownMs) return null;
+  connectPromise = connect().finally(() => {
+    connectPromise = null;
+  });
   return connectPromise;
 };
 
-const getRedisClient = () => resolveClient();
+const execute = async (operation) => {
+  const active = await getActiveRedisClient();
+  if (!active) return { available: false };
+  try {
+    const value = await withDeadline(operation(active), redisConfig.commandTimeoutMs, 'command');
+    return { available: true, value };
+  } catch (error) {
+    if (error instanceof RedisTimeoutError) discard(active, error.message);
+    throw error;
+  }
+};
 
 const withClient = async (operation, fallback = null) => {
   try {
-    let activeClient = resolveClient();
-    if (!activeClient) {
-      activeClient = await createRedisClient();
-    }
-
-    if (!activeClient) {
-      return fallback;
-    }
-
-    return await operation(activeClient);
+    const outcome = await execute(operation);
+    return outcome.available ? outcome.value : fallback;
   } catch (error) {
-    console.warn('Redis operation failed:', error.message);
+    logger.warn('Redis operation failed', { error: error.message });
     return fallback;
   }
 };
 
 const testRedisConnection = async () => {
-  const activeClient = await createRedisClient();
-  if (!activeClient) {
-    return false;
-  }
-
   try {
-    await activeClient.ping();
-    console.log('Redis connection test successful');
-    return true;
+    const outcome = await execute((active) => active.ping());
+    return outcome.available && outcome.value === 'PONG';
   } catch (error) {
-    console.error('Redis connection test failed:', error.message);
+    logger.warn('Redis connection test failed', { error: error.message });
     return false;
   }
 };
 
-const redisWrapper = {
-  get connected() {
-    return !!resolveClient();
-  },
-
-  async get(key) {
-    return withClient((clientInstance) => clientInstance.get(key), null);
-  },
-
-  async setex(key, ttl, value) {
-    return withClient((clientInstance) => clientInstance.setEx(key, ttl, value), null);
-  },
-
-  async set(key, value, options) {
-    return withClient((clientInstance) => clientInstance.set(key, value, options), null);
-  },
-
-  async del(...keys) {
-    return withClient((clientInstance) => clientInstance.del(...keys), 0);
-  },
-
-  async keys(pattern) {
-    return withClient((clientInstance) => clientInstance.keys(pattern), []);
-  },
-
-  async exists(key) {
-    return withClient((clientInstance) => clientInstance.exists(key), 0);
-  },
-
-  async lpush(key, value) {
-    return withClient((clientInstance) => clientInstance.lPush(key, value), null);
-  },
-
-  async ltrim(key, start, stop) {
-    return withClient((clientInstance) => clientInstance.lTrim(key, start, stop), null);
-  },
-
-  async expire(key, ttl) {
-    return withClient((clientInstance) => clientInstance.expire(key, ttl), null);
-  },
-
-  async lrange(key, start, end) {
-    return withClient((clientInstance) => clientInstance.lRange(key, start, end), []);
-  },
-
-  async quit() {
-    if (!resolveClient()) {
-      return;
-    }
-
+const quit = async () => {
+  const active = client;
+  client = null;
+  if (!active || !active.isOpen) return;
+  try {
+    await withDeadline(active.quit(), redisConfig.commandTimeoutMs, 'quit');
+  } catch (error) {
+    logger.warn('Redis quit failed', { error: error.message });
     try {
-      await client.quit();
-    } catch (error) {
-      console.warn('Redis quit failed:', error.message);
-    } finally {
-      client = null;
+      if (active.isOpen) active.destroy();
+    } catch (_) {
     }
   }
 };
 
 if (!isRedisDisabled()) {
-  createRedisClient().catch((error) => {
-    console.error('Redis initialization error:', error.message);
-  });
+  getActiveRedisClient();
 }
 
-module.exports = Object.assign(redisWrapper, {
-  createRedisClient,
-  getRedisClient,
-  getActiveRedisClient: async () => resolveClient() || createRedisClient(),
+module.exports = {
+  get connected() {
+    return Boolean(resolveClient());
+  },
+  get: (key) => withClient((active) => active.get(key), null),
+  setex: (key, ttl, value) => withClient((active) => active.setEx(key, ttl, value), null),
+  lpush: (key, value) => withClient((active) => active.lPush(key, value), null),
+  ltrim: (key, start, stop) => withClient((active) => active.lTrim(key, start, stop), null),
+  expire: (key, ttl) => withClient((active) => active.expire(key, ttl), null),
+  lrange: (key, start, end) => withClient((active) => active.lRange(key, start, end), []),
+  execute,
+  quit,
   isRedisDisabled,
   testRedisConnection,
-});
+};

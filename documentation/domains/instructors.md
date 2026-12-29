@@ -16,7 +16,7 @@ List instructors (persons teaching at least one course), ranked by number of cou
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `page` | integer | 1 | 1..1000 | Page number. |
+| `page` | integer | 1 | ≥ 1 | Page number. |
 | `limit` | integer | 10 | 1..100 | Page size. |
 | `offset` | integer | — | ≥ 0 | Rows to skip; takes precedence over `page`. |
 | `role` | enum | — | `PROFESSOR`, `ASSISTANT`, `TA`, `GUEST`, case-insensitive (400 otherwise) | Exact match on `course_instructors.role`. |
@@ -191,7 +191,7 @@ Courses taught by the instructor, ordered `year DESC, semester, name`, then cour
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `page` / `limit` / `offset` | integer | 1 / 10 / — | page 1..1000, limit 1..100, offset ≥ 0 | Pagination. |
+| `page` / `limit` / `offset` | integer | 1 / 10 / — | page ≥ 1, limit 1..100, offset ≥ 0 | Pagination. |
 | `year_from` / `year_to` | integer | — | 1900 .. next year | Bounds on `courses.year`. |
 | `program_id` | integer | — | ≥ 1 | Exact `courses.program_id`. |
 | `semester` | string | — | length 1–20 | Exact `courses.semester`. |
@@ -343,7 +343,7 @@ Subject expertise derived from the works in the instructor's course bibliographi
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `page` / `limit` / `offset` | integer | 1 / 10 / — | page 1..1000, limit 1..100, offset ≥ 0 | Pagination. |
+| `page` / `limit` / `offset` | integer | 1 / 10 / — | page ≥ 1, limit 1..100, offset ≥ 0 | Pagination. |
 | `vocabulary` | string | — | length 2–100 | Exact match on `subjects.vocabulary`. |
 
 **Example response** (empty today)
@@ -381,7 +381,7 @@ Works used as bibliography across the instructor's courses, one row per work. Or
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `page` / `limit` / `offset` | integer | 1 / 10 / — | page 1..1000, limit 1..100, offset ≥ 0 | Pagination. |
+| `page` / `limit` / `offset` | integer | 1 / 10 / — | page ≥ 1, limit 1..100, offset ≥ 0 | Pagination. |
 | `reading_type` | enum | — | `REQUIRED`, `RECOMMENDED`, `SUPPLEMENTARY`, case-insensitive (400 otherwise) | Keep only bibliography entries of this type. |
 | `year_from` / `year_to` | integer | — | 1900 .. next year | Keep works with a publication dated in the range; the row then shows one of those publications. |
 

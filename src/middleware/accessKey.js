@@ -1,7 +1,11 @@
-const { logger } = require('./errorHandler');
+const { createLogThrottle } = require('./errorHandler');
+const { ERROR_CODES, ACCESS_KEY_QUERY_PARAMS, redactUrl } = require('../utils/responseBuilder');
 
 const DEFAULT_HEADER_NAMES = ['x-access-key', 'x-internal-key', 'x-api-key'];
-const DEFAULT_QUERY_KEYS = ['access_key', 'accessKey', 'api_key'];
+const DEFAULT_QUERY_KEYS = ACCESS_KEY_QUERY_PARAMS;
+
+const warnDenied = createLogThrottle();
+const reportUnconfigured = createLogThrottle({ level: 'error' });
 
 const DEFAULT_ACCEPTED_ENV_VARS = [
   'API_KEY',
@@ -65,33 +69,28 @@ const createAccessKeyGuard = (options = {}) => {
     const acceptedKeys = collectAcceptedKeys(envVars);
 
     if (acceptedKeys.size === 0) {
-      logger.error(`${context} access denied: no access keys configured (checked ${envVars.join(', ')})`);
-      return res.status(503).json({
-        status: 'error',
-        message: 'Access key not configured',
-        code: 'ACCESS_KEY_MISSING',
-        context,
+      reportUnconfigured(context, `${context} access denied: no access keys configured`, { checked: envVars });
+      return res.fail('Access key not configured', {
+        statusCode: 503,
+        code: ERROR_CODES.ACCESS_KEY_MISSING
       });
     }
 
     const providedKey = extractProvidedKey(req, headerNames, queryParamNames);
 
     if (!providedKey || !acceptedKeys.has(providedKey)) {
-      logger.warn(`${context} access denied: invalid or missing key`, {
+      warnDenied(`${context}:${req.ip}`, `${context} access denied: invalid or missing key`, {
         ip: req.ip,
-        path: req.originalUrl,
+        path: redactUrl(req.originalUrl),
         method: req.method,
       });
 
-      return res.status(401).json({
-        status: 'error',
-        message: 'Invalid or missing access key',
-        code: 'UNAUTHORIZED',
-        context,
+      return res.fail('Invalid or missing access key', {
+        statusCode: 401,
+        code: ERROR_CODES.UNAUTHORIZED
       });
     }
 
-    req.accessKeyAuthenticated = true;
     return next();
   };
 

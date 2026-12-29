@@ -1,24 +1,25 @@
-
-
-
-function createPagination(page, limit, total) {
-  const currentPage = Math.max(1, parseInt(page) || 1);
-  const itemsPerPage = Math.max(1, parseInt(limit) || 10);
-  const totalItems = Math.max(0, parseInt(total) || 0);
+function createPagination(page, limit, total, offset) {
+  const itemsPerPage = Math.max(1, parseInt(limit, 10) || 10);
+  const parsedOffset = parseInt(offset, 10);
+  const hasOffset = Number.isFinite(parsedOffset);
+  const servedOffset = hasOffset ? Math.max(0, parsedOffset) : null;
+  const currentPage = hasOffset
+    ? Math.floor(servedOffset / itemsPerPage) + 1
+    : Math.max(1, parseInt(page, 10) || 1);
+  const totalItems = Math.max(0, parseInt(total, 10) || 0);
   const totalPages = totalItems === 0 ? 0 : Math.ceil(totalItems / itemsPerPage);
-  const offset = (currentPage - 1) * itemsPerPage;
-  
+  const effectiveOffset = hasOffset ? servedOffset : (currentPage - 1) * itemsPerPage;
+
   return {
     page: currentPage,
     limit: itemsPerPage,
     total: totalItems,
-    totalPages: totalPages,
-    hasNext: totalPages > 0 ? currentPage < totalPages : false,
-    hasPrev: totalPages > 0 ? currentPage > 1 : false,
-    offset
+    totalPages,
+    hasNext: effectiveOffset + itemsPerPage < totalItems,
+    hasPrev: effectiveOffset > 0,
+    offset: effectiveOffset
   };
 }
-
 
 function normalizePagination(query) {
   const limit = Math.min(Math.max(1, parseInt(query.limit, 10) || 10), 100);
@@ -31,23 +32,7 @@ function normalizePagination(query) {
   return { page, limit, offset: (page - 1) * limit };
 }
 
-
-function calculateOffset(page, limit) {
-  const currentPage = Math.max(1, parseInt(page) || 1);
-  const itemsPerPage = Math.max(1, parseInt(limit) || 10);
-  return (currentPage - 1) * itemsPerPage;
-}
-
-
-function calculatePage(offset, limit) {
-  const currentOffset = Math.max(0, parseInt(offset) || 0);
-  const itemsPerPage = Math.max(1, parseInt(limit) || 10);
-  return Math.floor(currentOffset / itemsPerPage) + 1;
-}
-
 module.exports = {
   createPagination,
-  calculateOffset,
-  calculatePage,
   normalizePagination
 };
