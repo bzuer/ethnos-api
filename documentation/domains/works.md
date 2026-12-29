@@ -47,7 +47,7 @@ Endpoints in this domain:
 
 ## `GET /works`
 
-Paginated list of works. Open (no auth). Without filters or `sort_by` the newest works (highest work id) come first.
+Paginated list of works. Open (no auth). Without filters or `sort_by` the newest works (highest work id) come first. Only works with at least one publication are listed (3,594 works had none on 2026-12-29, all `language=ru`); they still resolve on `GET /works/{id}`.
 
 **Query parameters**
 
@@ -58,10 +58,10 @@ Paginated list of works. Open (no auth). Without filters or `sort_by` the newest
 | `offset` | int | 0 | ≥0 | rows to skip, served exactly as given and echoed in `meta.pagination_extras.offset`. |
 | `q` | string | — | 2..200 chars | free text across title/subtitle/abstract/authors/subjects/venue → **Manticore**. |
 | `search` | string | — | 2..200 chars | alias of `q`. |
-| `author` | string | — | text | Manticore authors filter (AND semantics). |
-| `subject` | string | — | text | Manticore subjects filter (AND semantics). |
-| `venue_name` | string | — | text | Manticore venue filter (venue name and abbreviation, AND semantics). |
-| `venue` | string | — | text | alias of `venue_name`. |
+| `author` | string | — | 2..200 chars | Manticore authors filter (AND semantics). |
+| `subject` | string | — | 2..200 chars | Manticore subjects filter (AND semantics). |
+| `venue_name` | string | — | 2..200 chars | Manticore venue filter (venue name and abbreviation, AND semantics). |
+| `venue` | string | — | 2..200 chars | alias of `venue_name`. |
 | `venue_id` | int | — | ≥1 | works with at least one publication in this venue. **400** when combined with `q`/`search`/`author`/`subject`/`venue_name`. |
 | `type` | string | — | `ARTICLE, BOOK, CHAPTER, THESIS, CONFERENCE, CONFERENCE_PAPER, REPORT, DATASET, PREPRINT, REVIEW, EDITORIAL, OTHER` (case-insensitive) | works with at least one publication of this type. Anything else → 400. |
 | `work_type` | string | — | same enum | alias of `type`. |
@@ -70,10 +70,10 @@ Paginated list of works. Open (no auth). Without filters or `sort_by` the newest
 | `year_to` | int | — | ≥1000 | works with at least one publication dated in or before this year. |
 | `open_access` | bool | — | `1/0/true/false` | works with at least one publication with this open-access flag. |
 | `peer_reviewed` | bool | — | `1/0/true/false` | works with at least one publication with this peer-review flag. Every publication is currently flagged peer-reviewed, so `false` returns an empty, exact page. |
-| `cited_by_min` | int | — | ≥0 | inclusive lower bound on `cited_by_count` (`works.citation_count`). Alias `citation_count_min`. |
-| `cited_by_max` | int | — | ≥0 | inclusive upper bound. Alias `citation_count_max`. |
-| `sort_by` | string | see below | `cited_by_count, references_count, publication_year, id, relevance` (aliases `citation_count, reference_count, year, work_id`; camelCase `sortBy`) | primary sort key. |
-| `sort_order` | string | `DESC` | `ASC`/`DESC`, case-insensitive (alias `sortOrder`) | sort direction. |
+| `cited_by_min` | int | — | ≥0 | inclusive lower bound on `cited_by_count` (`works.citation_count`). Alias `citation_count_min` (validated the same way). |
+| `cited_by_max` | int | — | ≥0 | inclusive upper bound. Alias `citation_count_max` (validated the same way). |
+| `sort_by` | string | see below | `cited_by_count, references_count, publication_year, id, relevance` (aliases `citation_count, reference_count, year, work_id`; camelCase `sortBy`, validated the same way) | primary sort key. |
+| `sort_order` | string | `DESC` | `ASC`/`DESC`, case-insensitive (alias `sortOrder`, validated the same way) | sort direction. |
 | `autocorrect` | bool | `true` | `1/0/true/false` (400 otherwise) | full-text query revision; `false` serves the literal query and only suggests a revision (see below). |
 
 The publication-level filters (`type`, `year_from`/`year_to`, `open_access`, `peer_reviewed`, `venue_id`) are matched together against a single publication: `type=BOOK&year_from=2020` keeps works that have a BOOK published in or after 2020.
@@ -134,7 +134,6 @@ GET /works?venue_name=mana&limit=20
       "author_count": 2,
       "first_author": { "person_id": 5086026, "name": "Yuval Peleg" },
       "first_author_id": 5086026,
-      "first_author_identifiers": null,
       "cited_by_count": 0,
       "references_count": 0,
       "added_to_database": "2026-10-08T20:23:23.000Z",
@@ -161,7 +160,7 @@ On the Manticore path (`q=kinship`) each row instead carries `data_source: "sear
 | field | type | notes |
 |---|---|---|
 | `id` | int | work id. |
-| `publication_id` | int | id of the displayed publication (the latest one matching the filters) → `/publications/{publication_id}`. |
+| `publication_id` | int | id of the displayed publication (among those matching the filters: the one with a DOI first, then the latest year, then the highest id) → `/publications/{publication_id}`. |
 | `publications_count` | int | total publications of this work. |
 | `title` | string \| null | work title. |
 | `subtitle` | string \| null | |
@@ -178,7 +177,6 @@ On the Manticore path (`q=kinship`) each row instead carries `data_source: "sear
 | `author_count` | int | distinct people credited across every role. |
 | `first_author` | object \| null | `{ person_id, name }`; always an `AUTHOR`-role contributor when the work has one. |
 | `first_author_id` | int \| null | same as `first_author.person_id`. |
-| `first_author_identifiers` | null | always `null` on listings (identifiers are on the detail `authors[]`). |
 | `cited_by_count` | int | incoming citations = `works.citation_count`; 0 when unknown. |
 | `references_count` | int | outgoing references = `works.reference_count`; 0 when unknown. |
 | `added_to_database` | string(date-time) \| null | `works.created_at`. |
@@ -202,11 +200,13 @@ Venue sub-object (`venue`, and every venue block in this domain):
 - `meta.match_mode` is always `"any_publication"`.
 - **Query revision.** When a full-text request matches nothing, misspelled terms are corrected against the Manticore dictionary (`q=lkuiz fernando dias duarte` serves the 56 works of `luiz fernando dias duarte`). Failing that, the `q` term that conflicts with the others is dropped (`q=durkheim suicide nervosa` → `durkheim suicide`). The served query is described in `meta.query_revision` (absent when nothing was revised). On the first page, a rare term one edit from a far more frequent word gets a non-applied suggestion instead. `autocorrect=false` keeps the literal query. `author`/`subject`/`venue_name` terms are corrected but never dropped. If the revision cannot complete (a Manticore error or timeout), the literal result carries `meta.query_revision_degraded: true` and is not cached. Shape, rules and rendering advice: [search › Query revision](./search.md#query-revision-typo-tolerance).
 - `pagination.total` is exact (`meta.pagination_total_exact: true`) on the full-text path and on filtered MariaDB requests whose count finishes inside its 2 s budget. Measured 2026-10-14: `type=BOOK` → 388,246, `type=THESIS` → 10,614, `language=pt` → 289,191, `year_from=2020&year_to=2021` → 696,649.
+- A filter on `language` and/or `cited_by_*` alone (no publication filter) counts the works that have a publication when at most 500,000 works match (`language=ru` → 563, `language=pt` → 288,534 in ~0.5 s, 2026-12-29). Above that (`language=en`, `cited_by_min=1`) or when that count exceeds its budget, `total` is the number of matching works, which can include a few without a publication, with `pagination_total_exact: false` (`language=en` → 6,379,739 in ~0.7 s).
 - It is the corpus total counted hourly in the background (7,422,574 on 2026-12-18) with `pagination_total_exact: false` on the unfiltered browse and whenever the count exceeds its budget. That fallback is the **whole-corpus** figure, not an approximation of the filtered set — e.g. `open_access=true` or `type=ARTICLE` answer that figure although the rows are correctly filtered. Treat `false` as "no usable total" and page with `hasNext` / `data.length`. The first request for such a filter set takes about 2 s, because the response waits for the count budget; the outcome is then cached per filter set (10 minutes for an estimate, 1 hour for an exact count), so its other pages and sorts, `/works/showcase` and filter-only `/search/works` answer without that wait (measured 2.0 s → ~0.005 s).
 - The page is selected by one of three plans, chosen by the filters and the sort:
   - **default order (`id`) with a publication filter** (`type`, years, `open_access`, `peer_reviewed`, `venue_id`): the page is read from the publications index in work-id order, so rare and common filters page alike — `type=PREPRINT&limit=100&page=15` and `venue_id=1012159&limit=100&page=2` answer in ~0.02 s, `type=ARTICLE&limit=100&page=1000` in ~0.3 s;
   - **citation, reference or year sort with a publication filter**: when the filtered set is at most 250,000 works (exact count), the page is sorted over that set (`type=BOOK&sort_by=cited_by_count&page=3` ~0.5 s, `type=PREPRINT&sort_by=cited_by_count` ~0.02 s); a larger set walks the works index in sort order and checks each work for a matching publication (`type=ARTICLE&sort_by=cited_by_count` selects its page in ~0.02 s, but the first request for the filter waits for the 2 s count budget);
-  - **no publication filter**: the works index in the requested order.
+  - **no publication filter**: the default and `sort_by=id` orders page the publications index (`SELECT DISTINCT work_id FROM publications`); the other sorts and the `language` / `cited_by_*` filters walk the works index in the requested order and skip works without a publication.
+- The page selection shares a 3.5 s budget with the count it waits for: a citation, reference or year sort with a publication filter gets only what the count left (`type=ARTICLE&sort_by=cited_by_count&page=500000` degrades at ~3.5 s instead of answering 503 at 5 s).
 - If the page query still exceeds its statement budget, the response is `200` with `data: []`, `meta.page_degraded: true`, a `meta.note` and `pagination_total_exact: false` — never a 500/503. A deep page of a large filtered set sorted by citations is the remaining case that can degrade; narrow the filters or use [`/publications`](./publications.md), which pages any publication filter exactly.
 - Full-text results can be paged through the first 100,000 matches; `offset + limit` beyond that is a 400 `VALIDATION_ERROR`.
 - **Full-text pages can under-fill** (`data.length < limit` on a page that is not the last) when the search index still holds works that were since deleted or merged: their ids match but no longer hydrate. Rely on `pagination.hasNext`, not the row count.
@@ -217,7 +217,7 @@ Venue sub-object (`venue`, and every venue block in this domain):
 
 ## `GET /works/showcase`
 
-MariaDB browse with the same row shape and `meta` as `GET /works`. Open (no auth). It accepts only the structured filters below; `q`/`search`/`author`/`subject`/`venue_name` are ignored (`q`/`search` are still length-validated).
+MariaDB browse with the same row shape and `meta` as `GET /works`. Open (no auth). It accepts only the structured filters below; `q`/`search`/`author`/`subject`/`venue_name` are ignored (but still length-validated). As on `/works`, only works with a publication are listed, and each card shows one publication among those that match: the one with a DOI first, then the latest year, then the highest id.
 
 **Query parameters**
 
@@ -272,7 +272,6 @@ GET /works/showcase?year_from=2020&year_to=2023&sort_by=cited_by_count
       "author_count": 2,
       "first_author": { "person_id": 9302562, "name": "American Psychological Association Staff" },
       "first_author_id": 9302562,
-      "first_author_identifiers": null,
       "cited_by_count": 0,
       "references_count": 0,
       "added_to_database": "2026-09-30T23:39:25.000Z",
@@ -420,11 +419,11 @@ GET /works/19121098                       # a PREPRINT + ARTICLE work
     ],
     "citations": {
       "cited_by": [
-        { "work_id": 24221083, "title": "Ethical AI for language assessment", "authors": "Evelina Galaczi; Carla PASTORINO-CAMPOS", "publication_year": 2025, "venue_name": "Annual Review of Applied Linguistics", "venue_abbreviated_name": "Annu. Rev. Appl. Linguist.", "open_access": true, "citation_type": "NEUTRAL", "citation_status": "RESOLVED", "citation_context": null }
+        { "work_id": 24901723, "title": "Between citizenship and belonging", "type": "ARTICLE", "publication_year": 2026, "venue_name": "Comparative Migration Studies", "venue_abbreviated_name": "Comp. Migr. Stud.", "doi": "10.1186/s40878-026-00606-8", "authors": "Ayhan Kaya", "authors_count": 1, "open_access": true, "citation_type": "NEUTRAL", "citation_status": "RESOLVED", "citation_context": null }
         // ... (100, the cap)
       ],
       "references": [
-        { "work_id": 24201791, "title": "Subjectivity and method in psychology", "authors": "Wendy Hollway", "publication_year": 1989, "venue_name": "Subjectivity and method in psychology", "venue_abbreviated_name": null, "doi": "10.2307/3791398", "open_access": false, "citation_type": "NEUTRAL", "citation_context": null }
+        { "work_id": 24201791, "title": "Subjectivity and method in psychology", "type": "BOOK", "publication_year": 1989, "venue_name": "Subjectivity and method in psychology", "venue_abbreviated_name": null, "doi": "10.2307/3791398", "authors": "Wendy Hollway", "authors_count": 1, "open_access": false, "citation_type": "NEUTRAL", "citation_status": "RESOLVED", "citation_context": null }
         // ... (27 total)
       ],
       "unresolved_references": [
@@ -582,21 +581,24 @@ GET /works/19121098                       # a PREPRINT + ARTICLE work
 | `relevance_score` | number | placeholder, typically `1`. |
 | `assigned_by` | string | e.g. `AUTHOR`, `SYSTEM`. |
 
-`citations.cited_by[]` (works citing this one, most recently recorded citation first, capped at 100):
+`citations.cited_by[]` (works citing this one, matched by work link or by any DOI of the work's publications, most recently recorded citation first, capped at 100). The rows are the same as those of `/publications/{id}` `citations[]`, built by one shared helper:
 
 | field | type | notes |
 |---|---|---|
 | `work_id` | int | citing work → `/works/{work_id}`. |
 | `title` | string \| null | |
-| `authors` | string \| null | `"; "`-joined names of up to 3 contributors. |
-| `publication_year` | int \| null | |
+| `type` | string \| null | type of the citing work's shown publication. |
+| `publication_year` | int \| null | year of that publication. |
 | `venue_name` / `venue_abbreviated_name` | string \| null | |
+| `doi` | string \| null | DOI of that publication. |
+| `authors` | string \| null | `"; "`-joined names of up to 3 contributors. |
+| `authors_count` | int | distinct contributors of the whole citing work. |
 | `open_access` | bool \| null | |
-| `citation_type` | string | default `NEUTRAL`. |
+| `citation_type` | string | `POSITIVE`, `NEUTRAL`, `NEGATIVE` or `SELF`; a reference stored without a type is `NEUTRAL`. |
 | `citation_status` | string | `RESOLVED`, `PENDING` or `FAILED`. |
 | `citation_context` | string \| null | currently always null. |
 
-`citations.references[]` (resolved outgoing references, capped at 100): same shape as `cited_by` plus `doi` (string \| null), without `citation_status`.
+`citations.references[]` (resolved outgoing references, capped at 100): the same shape, describing the referenced work; `doi` falls back to the stored `cited_doi`, and `citation_status` is always `RESOLVED`.
 
 `citations.unresolved_references[]` (and its alias `citations.unsolved[]`, identical content):
 
@@ -604,7 +606,7 @@ GET /works/19121098                       # a PREPRINT + ARTICLE work
 |---|---|---|
 | `cited_doi` | string \| null | DOI of the not-yet-resolved reference. |
 | `status` | string | `PENDING` (expected: the cited work is not in the corpus yet) or `FAILED`. |
-| `citation_type` | string | default `NEUTRAL`. |
+| `citation_type` | string | `NEUTRAL` when stored without a type. |
 | `created_at` | string(date-time) \| null | |
 | `resolved_at` | string(date-time) \| null | |
 
@@ -706,6 +708,7 @@ Real pair — the book `GET /works/23400326` (*Environmental Magnetism*, Thompso
 - **Reviews.** A review collapsed into the reviewed book's own work (138 cases, measured 2026-10-14) shows up only in `reviewed_by`, with `same_work: true`; such a book work can then display `type: "REVIEW"` when the review is its primary publication. Reviewer lists come from the source metadata and sometimes also credit the reviewed author, or the same reviewer under two person records.
 - Works with very long author lists produce large payloads (2,033 authors → about 1.1 MB), because `authors[]` and `contributors[]` both list everyone.
 - Every database statement is bounded (4.5 s); a detail request that exceeds it answers 503 `REQUEST_TIMEOUT` and can be retried. If one block fails (`citations`, `files`, `review_relations`), the rest is served, the block is empty and named in `meta.degraded_blocks`, and the response is not cached, so a retry can be complete.
+- A work without any publication (3,594 on 2026-12-29, e.g. 2505666) still resolves here and on its sub-routes: `type`, `publication_year`, `doi` and `primary_publication_id` are null and `publications[]` is empty. No listing shows it.
 
 ---
 

@@ -2,6 +2,7 @@ const manticore = require('../config/manticore');
 const { logger, AppError } = require('../middleware/errorHandler');
 const { ERROR_CODES } = require('../utils/responseBuilder');
 const spelling = require('../utils/spelling');
+const { matchTerms } = require('../utils/fulltext');
 
 const BACKEND = (process.env.SEARCH_BACKEND || 'manticore').toLowerCase();
 
@@ -37,7 +38,6 @@ function workTypeCode(value) {
 const WORKS_RELEVANCE_RANKER = "ranker=expr('sum((word_count + if(min_gaps == 0, word_count, 0))*user_weight)*500 + bm25 + min(citation_count,1000)*50')";
 const PERSONS_RELEVANCE_RANKER = "ranker=expr('sum(lcs*user_weight)*1000 + bm25 + min(total_works,500)*20')";
 const MAX_QUERY_TIME_MS = parseInt(process.env.MANTICORE_MAX_QUERY_TIME_MS, 10) || 4000;
-const UNRANKED = `ranker=none, max_query_time=${MAX_QUERY_TIME_MS}`;
 
 const PREFIX_FIELDS = new Set(['title', 'authors', 'venue']);
 const MIN_PREFIX_LENGTH = 3;
@@ -47,7 +47,6 @@ const MAX_MATCHES_CEILING = 100000;
 const YEAR_ENUM_MAX_SPAN = 150;
 
 const REVISION_QUERY_TIME_MS = parseInt(process.env.MANTICORE_REVISION_QUERY_TIME_MS, 10) || 500;
-const REVISION_UNRANKED = `ranker=none, max_query_time=${REVISION_QUERY_TIME_MS}`;
 const REVISION_START_BUDGET_MS = 1000;
 const REVISED_PAGE_MIN_QUERY_TIME_MS = 250;
 const SUGGESTION_MAX_TERM_DOCS = 1000;
@@ -82,10 +81,6 @@ function assertWithinMatchWindow(offset, limit) {
   }
 }
 
-function isEnabled() {
-  return BACKEND === 'manticore';
-}
-
 function toInt(value) {
   if (value === undefined || value === null || value === '') return null;
   const n = parseInt(value, 10);
@@ -101,23 +96,12 @@ function toBoolFlag(value) {
   return null;
 }
 
-function sanitizeMatchValue(value) {
-  if (typeof value !== 'string') return '';
-  const cleaned = value
-    .replace(/[^\p{L}\p{M}\p{N}_\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .toLowerCase();
-  return cleaned;
+function unrankedOptions(queryTimeMs) {
+  return `ranker=none, max_query_time=${queryTimeMs}`;
 }
 
 function quoteAttr(value) {
   return `'${String(value).replace(/['\\]/g, '')}'`;
-}
-
-function splitTerms(value) {
-  const cleaned = sanitizeMatchValue(value);
-  return cleaned ? cleaned.split(' ') : [];
 }
 
 function hasTerms(groups) {
@@ -126,10 +110,10 @@ function hasTerms(groups) {
 
 function worksTermGroups({ q, author, subject, venue_name }) {
   return {
-    q: splitTerms(q),
-    author: splitTerms(author),
-    subject: splitTerms(subject),
-    venue_name: splitTerms(venue_name)
+    q: matchTerms(q),
+    author: matchTerms(author),
+    subject: matchTerms(subject),
+    venue_name: matchTerms(venue_name)
   };
 }
 
@@ -206,7 +190,7 @@ function buildWorksOrder(filters) {
       return { clause: `reference_count ${dir}, max_year DESC, id DESC`, relevance: false };
     case 'publication_year':
     case 'year':
-      return { clause: `max_year ${dir}, id DESC`, relevance: false };
+      return { select: 'IF(max_year = 0, 1, 0) AS no_year', clause: `no_year ASC, max_year ${dir}, id DESC`, relevance: false };
     case 'id':
     case 'work_id':
       return { clause: `id ${dir}`, relevance: false };
@@ -240,17 +224,14 @@ function resolveTotal(counted, offset, limit, pageLength) {
   return { total: Math.max(counted.total, lowerBound), exact: false };
 }
 
-function unrankedOptions(queryTimeMs) {
-  return `ranker=none, max_query_time=${queryTimeMs}`;
-}
-
 async function runWorksSearch(groups, attrConds, order, limit, offset, queryTimeMs = MAX_QUERY_TIME_MS) {
   const whereClause = [`MATCH('${buildWorksMatchFromGroups(groups)}')`, ...attrConds].join(' AND ');
   const maxMatches = Math.min(MAX_MATCHES_CEILING, Math.max(1000, offset + limit));
   const options = [`max_matches=${maxMatches}`, `field_weights=(${WORKS_FIELD_WEIGHTS})`];
   options.push(order.relevance ? `${WORKS_RELEVANCE_RANKER}, max_query_time=${queryTimeMs}` : unrankedOptions(queryTimeMs));
 
-  const pageSql = `SELECT id, weight() AS w FROM ${WORKS_TABLE} WHERE ${whereClause} `
+  const selectList = ['id', 'weight() AS w', ...(order.select ? [order.select] : [])].join(', ');
+  const pageSql = `SELECT ${selectList} FROM ${WORKS_TABLE} WHERE ${whereClause} `
     + `ORDER BY ${order.clause} LIMIT ${offset}, ${limit} `
     + `OPTION ${options.join(', ')}`;
   const countSql = `SELECT COUNT(*) AS total FROM ${WORKS_TABLE} WHERE ${whereClause} OPTION ${unrankedOptions(queryTimeMs)}`;
@@ -291,7 +272,7 @@ async function runPersonsSearch(groups, conds, limit, offset, queryTimeMs = MAX_
 async function revisionCount(dictionary, matchExpr, conds = []) {
   const whereClause = [`MATCH('${matchExpr}')`, ...conds].join(' AND ');
   const { rows, meta } = await manticore.queryWithMeta(
-    `SELECT COUNT(*) AS total, SUM(${dictionary.weightAttr}) AS weight FROM ${dictionary.table} WHERE ${whereClause} OPTION ${REVISION_UNRANKED}`
+    `SELECT COUNT(*) AS total, SUM(${dictionary.weightAttr}) AS weight FROM ${dictionary.table} WHERE ${whereClause} OPTION ${unrankedOptions(REVISION_QUERY_TIME_MS)}`
   );
   return { total: Number(rows[0]?.total) || 0, weight: Number(rows[0]?.weight) || 0, exact: !queryTimeExceeded(meta) };
 }
@@ -578,7 +559,7 @@ async function searchWorkIds(filters = {}, limit, offset) {
 }
 
 async function searchPersonIds(query, { verified, limit, offset, autocorrect } = {}) {
-  const groups = { q: splitTerms(query) };
+  const groups = { q: matchTerms(query) };
   if (!hasTerms(groups)) return { ids: [], total: 0, exact: true, revision: null, revisionDegraded: false };
 
   const conds = [];
@@ -603,10 +584,11 @@ async function searchPersonIds(query, { verified, limit, offset, autocorrect } =
   });
 }
 
-async function runRelevanceWorkIdQuery(matchExpr, lim, maxMatches) {
-  const sql = `SELECT id FROM ${WORKS_TABLE} WHERE MATCH('${matchExpr}') `
+async function runRelevanceWorkIdQuery(groups, attrConds, lim, queryTimeMs = MAX_QUERY_TIME_MS) {
+  const whereClause = [`MATCH('${buildWorksMatchFromGroups(groups)}')`, ...attrConds].join(' AND ');
+  const sql = `SELECT id FROM ${WORKS_TABLE} WHERE ${whereClause} `
     + `ORDER BY weight() DESC, citation_count DESC, id DESC LIMIT 0, ${lim} `
-    + `OPTION max_matches=${maxMatches}, field_weights=(${WORKS_FIELD_WEIGHTS}), ${WORKS_RELEVANCE_RANKER}, max_query_time=${MAX_QUERY_TIME_MS}`;
+    + `OPTION max_matches=${lim}, field_weights=(${WORKS_FIELD_WEIGHTS}), ${WORKS_RELEVANCE_RANKER}, max_query_time=${queryTimeMs}`;
   const rows = await boundedQuery(sql);
   return rows.map(r => Number(r.id));
 }
@@ -617,8 +599,9 @@ async function fetchWorkIdsForFilters(filters, cap = 5000) {
 
   const lim = Math.min(Math.max(cap, 1), MAX_MATCHES_CEILING);
   const started = Date.now();
-  const run = async candidate => {
-    const ids = await runRelevanceWorkIdQuery(buildWorksMatchFromGroups(candidate), lim, lim);
+  const attrConds = buildWorksAttrConditions(filters);
+  const run = async (candidate, queryTimeMs) => {
+    const ids = await runRelevanceWorkIdQuery(candidate, attrConds, lim, queryTimeMs);
     return { ids, total: ids.length, exact: ids.length < lim };
   };
   const final = await reviseSearch({
@@ -629,15 +612,16 @@ async function fetchWorkIdsForFilters(filters, cap = 5000) {
     started,
     autocorrect: spelling.isAutocorrectEnabled(filters.autocorrect),
     allowSuggestion: false,
-    count: candidate => revisionCount(WORKS_DICTIONARY, buildWorksMatchFromGroups(candidate)),
-    rerun: candidate => run(candidate)
+    count: candidate => revisionCount(WORKS_DICTIONARY, buildWorksMatchFromGroups(candidate), attrConds),
+    countUnfiltered: attrConds.length ? candidate => revisionCount(WORKS_DICTIONARY, buildWorksMatchFromGroups(candidate)) : null,
+    rerun: (candidate, queryTimeMs) => run(candidate, queryTimeMs)
   });
   return { ids: final.ids, capped: final.ids.length >= lim, revision: final.revision, revisionDegraded: final.revisionDegraded };
 }
 
 function buildPrefixMatch(query, field) {
   if (!PREFIX_FIELDS.has(field)) return '';
-  const terms = sanitizeMatchValue(query).split(' ').filter(Boolean);
+  const terms = matchTerms(query);
   if (terms.length === 0) return '';
   const last = terms.pop();
   if ([...last].length >= MIN_PREFIX_LENGTH) terms.push(`${last}*`);
@@ -651,7 +635,7 @@ async function fetchWorkIdsForPrefix(query, field, limit) {
   const lim = Math.min(Math.max(toInt(limit) ?? 50, 1), 1000);
   const sql = `SELECT id FROM ${WORKS_TABLE} WHERE MATCH('${matchExpr}') `
     + `ORDER BY citation_count DESC, id DESC LIMIT 0, ${lim} `
-    + `OPTION max_matches=${Math.max(1000, lim)}, ${UNRANKED}, expansion_limit=${PREFIX_EXPANSION_LIMIT}`;
+    + `OPTION max_matches=${Math.max(1000, lim)}, ${unrankedOptions(MAX_QUERY_TIME_MS)}, expansion_limit=${PREFIX_EXPANSION_LIMIT}`;
   const rows = await manticore.query(sql);
   return rows.map(r => Number(r.id));
 }
@@ -666,7 +650,7 @@ async function prefixMatchesInContext(terms) {
   const prefix = buildFreeTextExpr([`${terms[terms.length - 1]}*`]);
   const rows = await manticore.query(
     `SELECT COUNT(*) AS total FROM ${WORKS_TABLE} WHERE MATCH('${[head, prefix].filter(Boolean).join(' ')}') `
-    + `OPTION ${REVISION_UNRANKED}, expansion_limit=${PREFIX_EXPANSION_LIMIT}`
+    + `OPTION ${unrankedOptions(REVISION_QUERY_TIME_MS)}, expansion_limit=${PREFIX_EXPANSION_LIMIT}`
   );
   return Number(rows[0]?.total) > 0;
 }
@@ -684,7 +668,7 @@ async function planPrefixRevision(complete) {
 }
 
 async function revisePrefixQuery(query) {
-  const terms = splitTerms(query);
+  const terms = matchTerms(query);
   if (terms.length === 0) return null;
   const lastForm = spelling.correctableForm(terms[terms.length - 1]);
   const lastIsPrefix = !lastForm || await prefixExists(lastForm);
@@ -731,7 +715,6 @@ async function healthcheck() {
 }
 
 module.exports = {
-  isEnabled,
   buildWorksMatch,
   buildPrefixMatch,
   searchWorkIds,
@@ -739,6 +722,5 @@ module.exports = {
   fetchWorkIdsForFilters,
   fetchWorkIdsForPrefix,
   revisePrefixQuery,
-  healthcheck,
-  BACKEND
+  healthcheck
 };

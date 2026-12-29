@@ -1,6 +1,6 @@
 # Citations — citation graph, references, bibliometrics, related works and network for a work
 
-This domain exposes the **citation relationships of a single work**: who cites it, what it cites, its bibliometric summary, the works related to it and a bounded citation-network graph. All five operations are nested under `/works/{id}` and backed by the MariaDB `work_references` table (`status` ∈ `PENDING|RESOLVED|FAILED`, `citation_type` ∈ `POSITIVE|NEUTRAL|NEGATIVE|SELF` or `null`) joined to `works`/`publications`/`venues`/`authorships` for hydration. No Manticore is involved. The parent work lives in [./works.md](./works.md); envelope, pagination (default page size 10; an explicit `offset` is served as given and echoed in `meta.pagination_extras.offset`), error codes and rate limiting are in [../00-conventions.md](../00-conventions.md).
+This domain exposes the **citation relationships of a single work**: who cites it, what it cites, its bibliometric summary, the works related to it and a bounded citation-network graph. All five operations are nested under `/works/{id}` and backed by the MariaDB `work_references` table (`status` ∈ `PENDING|RESOLVED|FAILED`, `citation_type` ∈ `POSITIVE|NEUTRAL|NEGATIVE|SELF` or `null`; the API reports, filters and counts a `null` type as `NEUTRAL` everywhere, so the per-type counts add up to the totals — 7539537 had 2,565 untyped references on 2026-12-29) joined to `works`/`publications`/`venues`/`authorships` for hydration. No Manticore is involved. The parent work lives in [./works.md](./works.md); envelope, pagination (default page size 10; an explicit `offset` is served as given and echoed in `meta.pagination_extras.offset`), error codes and rate limiting are in [../00-conventions.md](../00-conventions.md).
 
 An edge records "citing work cites cited work". It is resolved by a **direct work link** (`cited_work_id` set, status `RESOLVED`: the cited work exists locally) or carries only a **DOI** (`cited_work_id` null, status `PENDING`: the cited work is not yet in the corpus — the normal state, not an error; `FAILED`: resolution gave up).
 
@@ -21,7 +21,7 @@ Works that **cite** the target (incoming edges), one row per citing work, matche
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `type` | string | `all` | `all`, `POSITIVE`, `NEUTRAL`, `NEGATIVE`, `SELF` (case-insensitive) | Filter by `citation_type`; `all` = no filter. Other values → 400. |
+| `type` | string | `all` | `all`, `POSITIVE`, `NEUTRAL`, `NEGATIVE`, `SELF` (case-insensitive, so `ALL` works too) | Filter by `citation_type`; `all` = no filter; `NEUTRAL` includes untyped references. Other values → 400. |
 | `page` / `limit` / `offset` | integer | 1 / 10 / — | `limit` 1..100 | Pagination. |
 
 No `sort_by` / `cited_by_*` params.
@@ -35,7 +35,7 @@ GET /works/7539537/citations?limit=20&offset=40
 GET /works/22519667/citations?limit=5        # a work with zero citations
 ```
 
-### Example response (`/works/7539537/citations?limit=1`, measured 2026-10-14)
+### Example response (`/works/7539537/citations?limit=1`, measured 2026-10-14; an untyped edge has been reported as `NEUTRAL` since 2026-12-29)
 
 ```json
 {
@@ -53,7 +53,7 @@ GET /works/22519667/citations?limit=5        # a work with zero citations
         "venue_abbreviated_name": "Annu. Rev. Appl. Linguist.",
         "doi": "10.1017/s0267190525100081",
         "authors_count": 2,
-        "citation": { "type": null, "status": "RESOLVED", "context": null }
+        "citation": { "type": "NEUTRAL", "status": "RESOLVED", "context": null }
       }
     ],
     "filters": { "type": "all" }
@@ -85,14 +85,14 @@ With no citations (`22519667`) the envelope is identical with `citing_works: []`
 | `.venue_abbreviated_name` | string \| null | |
 | `.doi` | string \| null | DOI of that publication. |
 | `.authors_count` | integer | Distinct contributors (persons) of the citing work. |
-| `.citation.type` | string \| null | `MIN(citation_type)` over the edges from that citing work; `null` when untyped. Essentially all typed edges are `NEUTRAL` (7539537: 43,875 of 44,750). |
+| `.citation.type` | string | `MIN(citation_type)` over the edges from that citing work, an untyped edge counting as `NEUTRAL`. Essentially every edge is `NEUTRAL` (7539537: all 45,200 on 2026-12-29). |
 | `.citation.status` | string | `RESOLVED` if any edge is resolved, else `PENDING`, else `FAILED`. |
-| `data.filters.type` / `meta.filters.type` | string | Effective filter, upper-cased (`all` when unset). |
-| `pagination.total` | integer | Exact `COUNT(DISTINCT citing_work_id)` over the same match. |
+| `data.filters.type` / `meta.filters.type` | string | Effective filter, upper-cased, or `all` (when unset or any casing of `all`). |
+| `pagination.total` | integer | Distinct citing works over the same match, counted under a 2 s budget; see `meta.pagination_total_exact`. |
 | `meta.source` | string | `"citations_analysis"`. |
 | `meta.pagination_total_exact` | boolean | `false` → `pagination.total` counts reference rows, slightly above the number of distinct citing works. |
 
-Latency grows with the citation count: ~0.2 s for 44,750 citations (measured 2026-10-14).
+Latency grows with the citation count: ~0.2 s for 44,750 citations (measured 2026-10-14); a page at offset 29,900 of 7539537 took 0.12 s warm on 2026-12-29. The page is read from the newest references, widening the window while repeated citing works leave it short; a window that has not filled the page after 8 rounds or 2.5 s answers 503 `REQUEST_TIMEOUT` instead of a short page.
 
 ---
 
@@ -160,8 +160,8 @@ GET /works/22519667/references?limit=100      # the whole list (57 rows) in one 
 | `.cited_work_id` | integer | Link to `/works/{cited_work_id}`. |
 | `.title` / `.type` / `.publication_year` / `.venue_name` / `.venue_abbreviated_name` / `.authors_count` | mixed | Same definitions as on `/citations`, for the referenced work. |
 | `.doi` | string \| null | Referenced work's DOI, falling back to the edge's `cited_doi`. |
-| `.citation` | object | `{ type, context }` — no `status` key here. |
-| `data.unresolved_references[]` | array | PENDING/FAILED rows **of the current page**: `{ cited_doi, status, citation_type (default NEUTRAL), created_at, resolved_at }`. |
+| `.citation` | object | `{ type, context }` — no `status` key here; an untyped edge is `NEUTRAL`. |
+| `data.unresolved_references[]` | array | PENDING/FAILED rows **of the current page**: `{ cited_doi, status, citation_type (NEUTRAL when untyped), created_at, resolved_at }`. |
 | `data.unsolved[]` | array | Exact alias of `unresolved_references`, kept for back-compat. |
 | `data.counts.total` | integer | All reference rows of the work (`= pagination.total`). |
 | `data.counts.resolved` | integer | RESOLVED rows with a `cited_work_id`, whole work. |
@@ -183,7 +183,7 @@ GET /works/7539537/metrics       # highly cited
 GET /works/22519667/metrics      # zero citations
 ```
 
-### Example response (`/works/7539537/metrics`, measured 2026-12-19; series trimmed)
+### Example response (`/works/7539537/metrics`, measured 2026-12-19, totals re-measured 2026-12-29; series trimmed)
 
 ```json
 {
@@ -194,11 +194,11 @@ GET /works/22519667/metrics      # zero citations
     "type": "ARTICLE",
     "publication_year": 2006,
     "citation_metrics": {
-      "total_citations_received": 44378,
+      "total_citations_received": 45200,
       "total_references_made": 34,
-      "unique_citing_works": 44378,
-      "citations_per_year": 2218.9,
-      "citation_types": { "positive": 0, "neutral": 42641, "negative": 0, "self": 0 }
+      "unique_citing_works": 45200,
+      "citations_per_year": 2260,
+      "citation_types": { "positive": 0, "neutral": 45200, "negative": 0, "self": 0 }
     },
     "temporal_metrics": {
       "first_citation_year": 2006,
@@ -216,7 +216,7 @@ GET /works/22519667/metrics      # zero citations
 }
 ```
 
-Zero-citation case (`22519667`): every citation count `0`, `citations_per_year: 0`, `citations_by_year: []`, the other `temporal_metrics` `null`, `citation_velocity: "historical"`.
+Zero-citation case (`24902413`): every citation count `0`, `citations_per_year: 0`, `citations_by_year: []`, the other `temporal_metrics` `null`, `citation_velocity: null`.
 
 ### Fields
 
@@ -228,11 +228,11 @@ Zero-citation case (`22519667`): every citation count `0`, `citations_per_year: 
 | `citation_metrics.total_references_made` | integer | All rows with `citing_work_id = id` (= `counts.total` on `/references`). |
 | `citation_metrics.unique_citing_works` | integer \| null | Distinct citing works among the resolved rows. `null`, like `citation_types`, `citations_per_year`, `citation_velocity` and the `temporal_metrics`, when `meta.degraded_blocks` is present: the work has too many citations to read within the budget, the total is still right, and a retry can be complete. |
 | `citation_metrics.citations_per_year` | number \| null | `unique_citing_works ÷ max(1, currentYear − publication_year)`, 2 dp: the rate since publication. `0` without citations, `null` when the work has no publication year. |
-| `citation_metrics.citation_types.{positive,neutral,negative,self}` | integer | Counts per `citation_type`; untyped edges are in none of them. |
+| `citation_metrics.citation_types.{positive,neutral,negative,self}` | integer | Counts per `citation_type`, untyped edges in `neutral`; they add up to `total_citations_received`. |
 | `temporal_metrics.citations_by_year[]` | array \| null | `{ year, count }`, ascending, only years with citations (fill the gaps in the client); `[]` without citations. Each citing work counts once, in the year of its earliest publication. Citing works without a year (1000..currentYear+1) or dated before `publication_year` are left out, so the sum can be below `unique_citing_works`. |
 | `temporal_metrics.first_citation_year` / `latest_citation_year` | integer \| null | First and last year of `citations_by_year`; `null` when it is empty. |
 | `temporal_metrics.citation_span_years` | integer \| null | `latest − first + 1`. |
-| `impact_indicators.citation_velocity` | string | `current` (latest citation year = this year or later), `recent` (≥ this year − 2), else `historical` (also when there are no citations). |
+| `impact_indicators.citation_velocity` | string \| null | `current` (latest citation year = this year or later), `recent` (≥ this year − 2), else `historical`; `null` when `citations_by_year` is empty (no citations, or none with a usable year). |
 | `meta.source` | string | `"bibliometric_analysis"`. |
 
 Citing-work years come from `publications.year`. Records dated before the cited work are left out of the series, but a wrong date after it cannot be told apart, and next year's date is valid (online first). A work without a publication year has no lower bound: its series keeps every dated citing work.
@@ -361,7 +361,7 @@ Caps: at most **100 edges**, ~120 nodes, 200 rows per direction per level. A wor
 | `data.network_depth` | integer | The requested `depth` (see `max_depth` for the level actually reached). |
 | `data.nodes` | object (map) | **Keyed by work-id string**, not an array; includes the central node. |
 | `data.nodes.<id>.{id,title,year,is_central}` | mixed | `year` = earliest publication year; `is_central` only for the central work. |
-| `data.edges[]` | array | Directed: `source` cites `target`. `{ source, target, depth, citation_type, source_year, target_year }`; `depth` = BFS level at which the edge was found. |
+| `data.edges[]` | array | Directed: `source` cites `target`. `{ source, target, depth, citation_type, source_year, target_year }`; `depth` = BFS level at which the edge was found; an untyped edge is `NEUTRAL`. |
 | `data.network_stats.total_nodes` / `total_edges` | integer | Graph size. |
 | `data.network_stats.max_depth` | integer | Deepest edge level present (`0` for an empty graph). |
 | `meta.complexity` | object | Duplicate of `network_stats`. |

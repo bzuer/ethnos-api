@@ -3,8 +3,8 @@ const router = express.Router();
 const { param, query } = require('express-validator');
 const publicationsController = require('../controllers/publications.controller');
 const { commonValidations } = require('../middleware/validation');
+const { WORK_TYPES, searchableTerm } = require('../utils/queryValidators');
 
-const WORK_TYPES = ['ARTICLE', 'BOOK', 'CHAPTER', 'THESIS', 'CONFERENCE', 'CONFERENCE_PAPER', 'REPORT', 'DATASET', 'PREPRINT', 'REVIEW', 'EDITORIAL', 'OTHER'];
 
 const validatePublicationId = [
   param('id')
@@ -29,7 +29,9 @@ const validatePublicationsQuery = [
     .withMessage('Offset must be a non-negative integer'),
 
   commonValidations.optionalSearchText('q'),
+  searchableTerm('q'),
   commonValidations.optionalSearchText('search'),
+  searchableTerm('search'),
 
   query('type')
     .optional({ values: 'falsy' })
@@ -100,11 +102,15 @@ const validatePublicationsQuery = [
 
   query('author')
     .optional({ values: 'falsy' })
-    .isLength({ max: 255 }),
+    .isLength({ min: 2, max: 255 })
+    .withMessage('author must have between 2 and 255 characters'),
+  searchableTerm('author'),
 
   query('subject')
     .optional({ values: 'falsy' })
-    .isLength({ max: 255 }),
+    .isLength({ min: 2, max: 255 })
+    .withMessage('subject must have between 2 and 255 characters'),
+  searchableTerm('subject'),
 
   query('cited_by_min')
     .optional({ values: 'falsy' })
@@ -148,11 +154,16 @@ const validatePublicationsQuery = [
  *       Filter resolution:
  *       - `q` (alias `search`), `author`, `subject` resolve matching work ids
  *         through **Manticore** (`q` spans title+subtitle+abstract+authors+subjects+venue;
- *         `author` → authors; `subject` → subjects), keeping at most the first 5000
- *         works by relevance (`MANTICORE_PUBLICATIONS_WORK_CAP`); `meta.engine` is
- *         then `"Manticore"`. When the cap is hit the response sets
+ *         `author` → authors; `subject` → subjects). `type`, `language`,
+ *         `year_from`/`year_to`, `open_access`, `peer_reviewed` and `cited_by_min`/`cited_by_max`
+ *         are applied in Manticore too (a work qualifies when any of its publications does),
+ *         and at most the first 5000 such works by relevance are kept
+ *         (`MANTICORE_PUBLICATIONS_WORK_CAP`); MariaDB then checks every filter per
+ *         publication. `meta.engine` is then `"Manticore"`. When the cap is hit the response sets
  *         `meta.fulltext_truncated=true`, `meta.fulltext_work_cap=5000` and
  *         `pagination_total_exact=false` (the total only counts those works' publications).
+ *         A `q`, `search`, `author` or `subject` without any word of two or more letters or
+ *         digits (`q=!!`, `q=a b`) is a 400.
  *         When these terms match no work, misspelled terms are corrected (and, failing
  *         that, the conflicting `q` term dropped) and the revised query is described in
  *         `meta.query_revision`; `autocorrect=false` keeps the literal query and only
@@ -161,6 +172,9 @@ const validatePublicationsQuery = [
  *         (the page is not cached, nor is a `page_degraded` page).
  *       - `venue` (alias `venue_name`) is a word match (boolean mode, every word
  *         required) against venue name and abbreviation via MariaDB `ft_venues_search`.
+ *         Punctuation separates words; words under 3 characters and the InnoDB stopwords
+ *         (`de`, `of`, `the`, …) are not required, and a value with no other word
+ *         matches nothing.
  *       - All other filters (`type`, `language`, `year_from`/`year_to`, `open_access`,
  *         `peer_reviewed`, `has_files`, `venue_id`, `publisher_id`, `work_id`, `doi`,
  *         `cited_by_min`/`cited_by_max`) hit indexes directly (`meta.engine="MariaDB"`).
@@ -174,6 +188,8 @@ const validatePublicationsQuery = [
  *       NOT the filtered subset; use `data.length < limit` as the last-page
  *       terminator. If the id selection exceeds its statement budget the page
  *       degrades to `data: []` with `meta.page_degraded=true` and a `meta.note`.
+ *       If the file lookup fails, `has_files` reads false on every row,
+ *       `meta.degraded_blocks=["files"]` is set and the page is not cached.
  *
  *       Note: `sort_by=relevance` is accepted but behaves like the default
  *       (`p.id DESC`); publications are never ordered by full-text relevance.
@@ -193,11 +209,12 @@ const validatePublicationsQuery = [
  *         name: q
  *         schema:
  *           type: string
- *           minLength: 1
+ *           minLength: 2
  *           maxLength: 200
  *         description: >-
- *           Manticore full-text query spanning title, subtitle, abstract, authors,
- *           subjects and venue of each publication's parent work. Sets `meta.engine="Manticore"`.
+ *           Manticore full-text query (2-200 characters after trimming) spanning title, subtitle,
+ *           abstract, authors, subjects and venue of each publication's parent work. Sets
+ *           `meta.engine="Manticore"`. 400 when it holds no word of two or more letters or digits.
  *         example: ritual
  *       - in: query
  *         name: search
@@ -209,7 +226,7 @@ const validatePublicationsQuery = [
  *         schema:
  *           type: string
  *           enum: [ARTICLE, BOOK, CHAPTER, THESIS, CONFERENCE, CONFERENCE_PAPER, REPORT, DATASET, PREPRINT, REVIEW, EDITORIAL, OTHER]
- *         description: Exact publication type filter on `p.type` (case-insensitive). Values outside the enum are not rejected; they return an empty page.
+ *         description: Exact publication type filter on `p.type` (case-insensitive). Values outside the enum are a 400.
  *         example: ARTICLE
  *       - in: query
  *         name: language
@@ -259,7 +276,8 @@ const validatePublicationsQuery = [
  *           maxLength: 255
  *         description: >-
  *           Word match (boolean mode, every word required) against the venue name and abbreviated
- *           name via MariaDB `ft_venues_search`. `venue_name` is an accepted alias.
+ *           name via MariaDB `ft_venues_search`. Words under 3 characters and InnoDB stopwords are
+ *           not required; a value with no other word matches nothing. `venue_name` is an accepted alias.
  *       - in: query
  *         name: venue_name
  *         schema:
@@ -288,19 +306,23 @@ const validatePublicationsQuery = [
  *         schema:
  *           type: string
  *           maxLength: 255
- *         description: Exact DOI lookup on the unique `publications.doi`; `https://doi.org/` / `doi:` prefixes are stripped and case is ignored
+ *         description: >-
+ *           Exact DOI lookup on the unique `publications.doi`; `https://doi.org/` / `doi:` prefixes are
+ *           stripped and case is ignored. A value that is only a prefix (`doi:`) matches nothing.
  *       - in: query
  *         name: author
  *         schema:
  *           type: string
  *           maxLength: 255
- *         description: Manticore `authors` match; publications whose work has an author matching this term (AND semantics across tokens).
+ *         description: >-
+ *           Manticore `authors` match (2-255 characters); publications whose work has an AUTHOR-role
+ *           contributor matching this term (AND semantics across tokens).
  *       - in: query
  *         name: subject
  *         schema:
  *           type: string
  *           maxLength: 255
- *         description: Manticore `subjects` match; publications whose work is tagged with this subject term.
+ *         description: Manticore `subjects` match (2-255 characters); publications whose work is tagged with this subject term.
  *       - in: query
  *         name: cited_by_min
  *         schema:
@@ -325,7 +347,8 @@ const validatePublicationsQuery = [
  *           Primary sort key (aliases: `citation_count`=`cited_by_count`, `reference_count`=`references_count`,
  *           `year`=`publication_year`, `publication_id`=`id`; camelCase `sortBy` is also accepted).
  *           `cited_by_count`/`references_count` sort the indexed `p.citation_count`/`p.reference_count`
- *           (ties on `p.id` in the same direction); `publication_year` sorts `p.year` then `p.id DESC`.
+ *           (ties on `p.id` in the same direction); `publication_year` sorts `p.year` then `p.id` in the
+ *           same direction, with publications without a year last in both directions.
  *           `relevance` is accepted but behaves like the default. Default order is `p.id DESC`.
  *         example: cited_by_count
  *       - in: query
@@ -343,7 +366,8 @@ const validatePublicationsQuery = [
  *           (`q`/`search`/`author`/`subject`) participates, else `"MariaDB"`; `meta.pagination_total_exact`
  *           gates the reliability of `pagination.total`; `meta.fulltext_truncated`/`meta.fulltext_work_cap`
  *           appear when the Manticore work-id cap is hit; `meta.has_files_source` appears on the
- *           files-index path; `meta.page_degraded` and `meta.note` appear if the id-selection budget fires.
+ *           files-index path; `meta.page_degraded` and `meta.note` appear if the id-selection budget fires;
+ *           `meta.degraded_blocks` names a failed hydration block (`files`).
  *         content:
  *           application/json:
  *             schema:
@@ -378,6 +402,11 @@ const validatePublicationsQuery = [
  *                         has_files_source:
  *                           type: string
  *                           enum: [files_index]
+ *                         degraded_blocks:
+ *                           type: array
+ *                           items:
+ *                             type: string
+ *                             enum: [files]
  *                         query_revision:
  *                           $ref: '#/components/schemas/QueryRevision'
  *                         query_revision_degraded:
@@ -409,8 +438,12 @@ router.get('/', validatePublicationsQuery, publicationsController.getPublication
  *       publication's type), `reviewed_work_id` and `review_relations`, an
  *       array of `siblings` (the other publications of the same work, each with
  *       its own `type`, capped at 50), and the parent work's `citations` /
- *       `references` blocks hydrated from `work_references`. The DOI resolver
- *       (`GET /{doi}`) returns the same payload.
+ *       `references` blocks hydrated from `work_references`, and `_links.self`.
+ *       The DOI resolver (`GET /{doi}`) returns the same payload. A block whose
+ *       read fails is served empty (`citations: []`,
+ *       `references: {resolved: [], unresolved: []}`, `files: []`), named in
+ *       `meta.degraded_blocks` (`citations`, `references`, `files`, `siblings`,
+ *       `review_relations`) and the response is not cached.
  *     tags: [Publications]
  *     parameters:
  *       - in: path
@@ -450,6 +483,14 @@ router.get('/', validatePublicationsQuery, publicationsController.getPublication
  *                   properties:
  *                     data:
  *                       $ref: '#/components/schemas/PublicationDetail'
+ *                     meta:
+ *                       type: object
+ *                       properties:
+ *                         degraded_blocks:
+ *                           type: array
+ *                           items:
+ *                             type: string
+ *                             enum: [citations, files, references, review_relations, siblings]
  *       400:
  *         $ref: '#/components/responses/BadRequest'
  *       404:

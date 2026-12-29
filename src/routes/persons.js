@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const { param, query } = require('express-validator');
 const personsController = require('../controllers/persons.controller');
+const { searchableTerm } = require('../utils/queryValidators');
 
 const validatePersonId = [
   param('id')
@@ -35,6 +36,8 @@ const validatePersonsQuery = [
     .trim()
     .isLength({ min: 2, max: 200 })
     .withMessage('q must be between 2 and 200 characters'),
+  searchableTerm('search'),
+  searchableTerm('q'),
 
   query('signature')
     .optional({ values: 'falsy' })

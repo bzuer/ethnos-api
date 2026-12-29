@@ -29,7 +29,10 @@ const validatePagination = [
 const validateCitationType = [
   query('type')
     .optional({ values: 'falsy' })
-    .customSanitizer(value => (typeof value === 'string' && value.toLowerCase() !== 'all' ? value.toUpperCase() : value))
+    .customSanitizer(value => {
+      if (typeof value !== 'string') return value;
+      return value.toLowerCase() === 'all' ? 'all' : value.toUpperCase();
+    })
     .isIn(['all', 'POSITIVE', 'NEUTRAL', 'NEGATIVE', 'SELF'])
     .withMessage('Type must be one of: all, POSITIVE, NEUTRAL, NEGATIVE, SELF')
 ];
@@ -57,7 +60,10 @@ const validateNetworkDepth = [
  *     description: >-
  *       Works that cite the target, matched by direct work link (`cited_work_id`) or by any DOI of the target's
  *       publications (`cited_doi`), one row per citing work, newest edge first. Each entry carries
- *       `citation.type` and `citation.status`. `pagination.total` is an exact `COUNT(DISTINCT citing_work_id)`.
+ *       `citation.type` and `citation.status`; a reference stored without a type is reported, filtered and
+ *       counted as `NEUTRAL`. `pagination.total` counts distinct citing works; when that count exceeds its
+ *       2 s budget it is the number of matching reference rows and `meta.pagination_total_exact` is false.
+ *       A page that cannot be assembled inside its budget answers 503 `REQUEST_TIMEOUT`.
  *     parameters:
  *       - name: id
  *         in: path
@@ -68,7 +74,7 @@ const validateNetworkDepth = [
  *           example: 1
  *       - name: type
  *         in: query
- *         description: Filter by citation type (case-insensitive; `all` disables the filter).
+ *         description: Filter by citation type (case-insensitive; `all` disables the filter). `NEUTRAL` includes references stored without a type.
  *         schema:
  *           type: string
  *           enum: [all, POSITIVE, NEUTRAL, NEGATIVE, SELF]
@@ -126,7 +132,9 @@ router.get('/works/:id/citations', [...validateWorkId, ...validatePagination, ..
  *   get:
  *     summary: Get works referenced by this work
  *     tags: [Citations]
- *     description: Retrieve resolved references and unresolved DOI references (`unresolved_references`, alias `unsolved`) for the specified work.
+ *     description: >-
+ *       Retrieve resolved references and unresolved DOI references (`unresolved_references`, alias `unsolved`)
+ *       for the specified work. A reference stored without a type is reported as `NEUTRAL`.
  *     parameters:
  *       - name: id
  *         in: path
@@ -181,6 +189,8 @@ router.get('/works/:id/references', [...validateWorkId, ...validatePagination], 
  *       Citation/reference counts, citation-type breakdown, temporal span and impact indicators for a
  *       work. `total_citations_received` counts RESOLVED `work_references` rows by `cited_work_id` and can
  *       differ from the denormalized `works.citation_count` surfaced as `cited_by_count` on `/works`.
+ *       References stored without a type count as `NEUTRAL`, so `citation_types` adds up to that total.
+ *       `impact_indicators.citation_velocity` is null when no citing work has a usable year.
  *       `temporal_metrics` date each citing work by its earliest publication and leave out those without
  *       a year or dated before this work; `citations_by_year` is the resulting series. When a heavily cited
  *       work exceeds the budget, the total is kept, the other citation statistics are null and

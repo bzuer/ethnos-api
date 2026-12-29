@@ -1,4 +1,5 @@
 const { query } = require('express-validator');
+const { hasSearchableTerm } = require('./fulltext');
 
 const WORK_TYPES = ['ARTICLE', 'BOOK', 'CHAPTER', 'THESIS', 'CONFERENCE', 'CONFERENCE_PAPER', 'REPORT', 'DATASET', 'PREPRINT', 'REVIEW', 'EDITORIAL', 'OTHER'];
 const READING_TYPES = ['REQUIRED', 'RECOMMENDED', 'SUPPLEMENTARY'];
@@ -22,6 +23,11 @@ const yearQuery = (field, minYear) => query(field)
   .withMessage(`${field} must be a year between ${minYear} and next year`)
   .toInt();
 
+const searchableTerm = (field) => query(field)
+  .optional({ values: 'falsy' })
+  .custom((value) => String(value).length < 2 || hasSearchableTerm(String(value)))
+  .withMessage(`${field} has no searchable term: use at least one word of two or more letters or digits`);
+
 module.exports = {
   WORK_TYPES,
   READING_TYPES,
@@ -30,5 +36,6 @@ module.exports = {
   COURSE_MIN_YEAR,
   maxYear,
   upperCaseEnum,
-  yearQuery
+  yearQuery,
+  searchableTerm
 };

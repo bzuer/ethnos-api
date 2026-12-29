@@ -27,6 +27,7 @@ This chapter documents only what is specific to search. The envelope, pagination
 ## Rules shared by every search endpoint
 
 - **Query text is literal.** Only letters, combining marks, digits, `_` and whitespace reach the engine. Every other character is a word separator, including `? % * " ' & : . - | @ ( )`. The text is also lower-cased. So `ritual&myth` is the same query as `ritual myth`, `culture?` is the same as `culture`, and words such as `MAYBE`, `NEAR`, `SENTENCE` or `ZONE` are ordinary terms. There are no operators, phrases or wildcards.
+- **A text parameter needs a searchable word.** Words shorter than two letters or digits are not indexed (`min_word_len = 2`). A `q`, `author`, `subject` or `venue_name` without any longer word (`q=!!`, `q=a b`) is a **400 `VALIDATION_ERROR`** ("q has no searchable term: …") on `/search/works`, `/search/advanced`, `/search/global`, `/search/persons` and `/publications` (since 2026-12-29; before, it silently matched nothing, or was ignored next to another text term). Single letters next to a real word are just skipped: `q=a ritual` searches `ritual`.
 - **Every term is required (AND).** In the content fields (`title`, `subtitle`, `abstract`, `subjects`), each term also matches its inflected forms through Portuguese and English stemming: `movimentos` finds *movimento*. In `authors` and `venue`, terms match verbatim, so names are never stemmed. A query that matches nothing is revised: misspellings are corrected, and failing that the conflicting term is dropped. See [Query revision](#query-revision-typo-tolerance).
 - **Match window.** Full-text results can be paged up to the first 100,000 matches. A request with `offset + limit > 100000` returns **400 `VALIDATION_ERROR`**: "Full-text results can be paged up to the first 100000 matches; narrow the query or use a different sort".
 - **Time budget.** Every Manticore query carries `max_query_time = 4000 ms`, below the 5 s request ceiling. When the page query hits it, the request fails with **503 `REQUEST_TIMEOUT`** rather than serving a truncated page. When only the count hits it, the page is served with `meta.pagination_total_exact: false` and a lower-bound `total` (one more than the rows seen while a full page came back, so `hasNext` stays usable).
@@ -144,16 +145,16 @@ Works search. `q` is optional, and the request takes one of two paths depending 
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `q` | string | — | 2–200 chars after trimming | Free text over every text field (see the shared rules). |
+| `q` | string | — | 2–200 chars after trimming, with a searchable word | Free text over every text field (see the shared rules). |
 | `type` | enum | — | `ARTICLE, BOOK, CHAPTER, THESIS, CONFERENCE, CONFERENCE_PAPER, REPORT, DATASET, PREPRINT, REVIEW, EDITORIAL, OTHER` (case-insensitive) | Matches a work if any of its publications is of that type. |
 | `language` | string | — | 2–5 chars (`en`, `pt`, …) | Language filter. |
 | `peer_reviewed` | boolean | — | `1/0/true/false` | Peer-review flag of any publication. |
 | `open_access` | boolean | — | `1/0/true/false` | Open-access flag of any publication. |
-| `venue_name` | string | — | 2–255 chars | Manticore `venue` field: the name or abbreviation of the venue of any of the work's publications, verbatim words. Counts as a text term. |
+| `venue_name` | string | — | 2–255 chars, with a searchable word | Manticore `venue` field: the name or abbreviation of the venue of any of the work's publications, verbatim words. Counts as a text term. |
 | `venue` | string | — | 2–255 chars | Alias of `venue_name`. |
 | `year_from` / `year_to` | integer | — | 1000 .. next year | Publication-year bounds (any publication). |
-| `author` | string | — | 2–255 chars | Manticore `authors` field (AUTHOR-role names, verbatim). |
-| `subject` | string | — | 2–255 chars | Manticore `subjects` field (stemmed). |
+| `author` | string | — | 2–255 chars, with a searchable word | Manticore `authors` field (AUTHOR-role names, verbatim). |
+| `subject` | string | — | 2–255 chars, with a searchable word | Manticore `subjects` field (stemmed). |
 | `sort_by` | enum | relevance with a text term, otherwise `id DESC` | `cited_by_count, references_count, publication_year, id, relevance` (aliases `citation_count, reference_count, year, work_id`) | Primary sort key. |
 | `sort_order` | enum | `DESC` | `ASC`/`DESC`, case-insensitive | Sort direction. |
 | `autocorrect` | boolean | `true` | `1/0/true/false` (400 otherwise) | `false` serves the literal query and only suggests a revision. See [Query revision](#query-revision-typo-tolerance). |
@@ -203,7 +204,6 @@ GET /search/works?type=THESIS&language=pt                              # no text
       "author_count": 1,
       "first_author": { "person_id": 374840, "name": "Hortense J Spillers" },
       "first_author_id": 374840,
-      "first_author_identifiers": null,
       "cited_by_count": 1075,
       "references_count": 0,
       "added_to_database": "2025-08-29T17:47:32.000Z",
@@ -241,7 +241,7 @@ The row is the `/works` list item. Its full field table is in [works › `GET /w
 | `meta.query` | Echoed `q`; empty string when absent. |
 | `meta.search_type` | Constant `"fulltext"`, on both paths. |
 | `meta.match_mode` | `"any_publication"`. |
-| `meta.pagination_total_exact` | `true` on the full-text path. On the browse path it is `false` when the count fell back to the corpus estimate. |
+| `meta.pagination_total_exact` | On the full-text path, `true` unless Manticore cut the count short at its query time limit (the total is then a lower bound, see *Time budget*). On the browse path it is `false` when the count fell back to the corpus estimate. A `false` full-text response is not cached. |
 | `meta.page_degraded`, `meta.note` | Browse path only, when the page query exceeded its statement budget: `data` is empty and `pagination_total_exact` is `false`. Forwarded from `/works` since 2026-11-01 (before, the empty page arrived unflagged and was cached for 5 minutes). |
 | `meta.query_revision` | Present only when the text query was revised or a revision is suggested. See [Query revision](#query-revision-typo-tolerance). |
 | `meta.query_revision_degraded` | Present (`true`) only when the revision could not complete; the response is not cached. See [`query_revision_degraded`](#query_revision_degraded). |
@@ -255,7 +255,7 @@ The row is the `/works` list item. Its full field table is in [works › `GET /w
   - A BM25 term and a citation boost (`min(citation_count, 1000)`) are added.
 
   An exact title query therefore ranks that title first: `q=Cultural Nationalism in Contemporary Japan` returns the book at #1. The attribute sorts skip relevance scoring.
-- `sort_by=publication_year` orders by the latest publication year of the work. On the full-text path, works without any year are indexed as year 0, so they open an ascending sort and close a descending one.
+- `sort_by=publication_year` orders by the latest publication year of the work. On the full-text path, works without any year (indexed as year 0, 776 on 2026-12-29) close the list in both directions; until 2026-12-29 they opened an ascending sort.
 - An inverted year range (`year_from > year_to`) is swapped on the full-text path.
 - **Searching for editors or translators.** The `authors` field holds AUTHOR-role contributors only. `author=barry kernfeld` matches 523 works, while the person also has 837 edited volumes. List everything a person contributed through [`/persons/{id}/works`](./persons.md#get-personsidworks).
 - Every request with a non-empty `q` is recorded for [`/search/popular`](#get-searchpopular).
@@ -313,7 +313,6 @@ GET /search/advanced?q=ritual&peer_reviewed=1
         "author_count": 1,
         "first_author": { "person_id": 3621666, "name": "Sónia Silva" },
         "first_author_id": 3621666,
-        "first_author_identifiers": null,
         "cited_by_count": 4,
         "references_count": 10,
         "added_to_database": "2025-10-07T17:29:47.000Z",
@@ -364,7 +363,7 @@ Works and persons in one round trip, for a unified search box. There is no cross
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `q` | string | — | **required**, 2–200 chars | Run against the works and persons indexes. |
+| `q` | string | — | **required**, 2–200 chars, with a searchable word | Run against the works and persons indexes. |
 | `limit` | integer | 5 | 1–20 (400 outside) | Rows per entity block. |
 | `autocorrect` | boolean | `true` | `1/0/true/false` (400 otherwise) | `false` serves the literal query in both blocks and only suggests revisions. |
 
@@ -405,7 +404,6 @@ Works and persons in one round trip, for a unified search box. There is no cross
           "author_count": 4,
           "first_author": { "person_id": 3591298, "name": "George E Marcus" },
           "first_author_id": 3591298,
-          "first_author_identifiers": null,
           "cited_by_count": 1071,
           "references_count": 0,
           "added_to_database": "2026-02-03T23:33:26.000Z",
@@ -480,7 +478,7 @@ Researcher and author name search over `preferred_name, given_names, family_name
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `q` | string | — | **required**, 2–200 chars | Name query. |
+| `q` | string | — | **required**, 2–200 chars, with a searchable word | Name query. |
 | `verified` | boolean | — | `1/0/true/false` (400 otherwise) | Restrict by `is_verified`. Echoed as a boolean in `meta.verified`. |
 | `autocorrect` | boolean | `true` | `1/0/true/false` (400 otherwise) | `false` serves the literal query and only suggests a revision. |
 
@@ -603,7 +601,7 @@ Typeahead suggestions blending work **titles**, **author** names and **venue** n
 | `suggestions[].text` | string | Display text. |
 | `suggestions[].type` | enum | `"title"` \| `"author"` \| `"venue"`. |
 | `suggestions[].relevance` | int | **Title items only.** Number of matched works sharing that exact title. Titles are ordered by this count, then by the citations of their most-cited work. |
-| `suggestions[].work_count` | int | **Author and venue items only.** Number of works carrying that name **among the sampled matches** (the top `limit × 5` matching works by citations), not the person's or venue's total. The `preview` string reuses this number. |
+| `suggestions[].work_count` | int | **Author and venue items only.** Number of works carrying that name **among the sampled matches** (the top `limit × 5` matching works by citations for one kind; with `type=all`, the top `ceil(limit / 3) × 5` per kind), not the person's or venue's total. The `preview` string reuses this number. |
 | `suggestions[].name` / `abbreviated_name` | string | **Venue items only.** |
 | `suggestions[].preview` | string | Ready-to-display string. |
 | `data.type`, `data.count`, `data.generated_at` | | Absent in the short shape. |
@@ -618,7 +616,7 @@ Typeahead suggestions blending work **titles**, **author** names and **venue** n
   - A trailing fragment shorter than 3 characters is ignored while earlier terms exist: `antropologia ur` suggests for `antropologia`.
   - A lone 2-character query matches that exact word.
   - Prefix expansion is capped at the 128 most frequent completions.
-- **Author and venue items** must contain every typed term (case- and accent-insensitive substring), so names that matched only through a co-author or a sibling publication are dropped. Author suggestions come from the AUTHOR-role `authors` field. Title items match on stems.
+- **Author and venue items** must contain every typed term (case- and accent-insensitive substring), so names that matched only through a co-author or a sibling publication are dropped. Author suggestions come from the AUTHOR-role `authors` field and list AUTHOR-role contributors only (until 2026-12-29 an editor or translator of a matched work could be suggested). Title items match on stems.
 - **Correction fallback.** When the typed text yields no suggestion, its completed words are corrected against the dictionary and the suggestions of the corrected text are returned with `data.query_revision`: `lkuiz fernando d` suggests for `luiz fernando d`. The last word is treated as a prefix being typed and left alone, unless no dictionary word starts with it, or it matches nothing as a prefix next to the other words. Autocomplete never drops a word.
 - If the full-text lookup fails, the endpoint returns an empty `suggestions` list, never an error inside a success envelope.
 
@@ -637,7 +635,7 @@ The most frequent recent search queries, for "trending" chips on an empty search
 - The endpoint counts identical query strings over every retained entry (up to 5,000) of each of the last 7 days.
 - Queries shorter than 2 characters and single common stop words are skipped.
 - Results are sorted by frequency, then alphabetically.
-- The top 50 are cached for 600 s under `autocomplete:v3:popular:terms:v2` and sliced to `limit`.
+- The top 50 are cached for 600 s under `autocomplete:v5:popular:terms:v2` and sliced to `limit`.
 
 Without Redis the list is empty: it is never an error and never a corpus scan.
 

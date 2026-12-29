@@ -18,7 +18,7 @@ const { ERROR_CODES } = require('../utils/responseBuilder');
 const { hydrateAuthorsForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
 const { publicPersonValueSql, visiblePersonSql } = require('../utils/personVisibility');
 const { fetchReviewRelations } = require('../utils/reviewRelations');
-const { fetchCitingRows } = require('../utils/citations');
+const { fetchCitationBlocks } = require('../utils/citations');
 const searchEngine = require('./searchEngine.service');
 const homepageStats = require('./homepageStats.service');
 const { isAutocorrectEnabled } = require('../utils/spelling');
@@ -50,16 +50,16 @@ const resolveWorksOrderClause = (sortBy, sortOrder) => {
     case 'cited_by_count':
     case 'citation_count':
     case 'citations':
-      return { withPub: `w.citation_count ${dir}, MAX(p.year) DESC, w.id DESC`, noPub: `w.citation_count ${dir}, w.id ${dir === 'ASC' ? 'DESC' : 'ASC'}`, needsPub: false };
+      return { orderSql: `w.citation_count ${dir}, w.id ${dir === 'ASC' ? 'DESC' : 'ASC'}` };
     case 'references_count':
     case 'reference_count':
-      return { withPub: `w.reference_count ${dir}, MAX(p.year) DESC, w.id DESC`, noPub: `w.reference_count ${dir}, w.id ${dir}`, needsPub: false };
+      return { orderSql: `w.reference_count ${dir}, w.id ${dir}` };
     case 'publication_year':
     case 'year':
-      return { withPub: `MAX(p.year) ${dir}, w.id DESC`, noPub: `w.latest_publication_year ${dir}, w.id ${dir}`, needsPub: false };
+      return { orderSql: `w.latest_publication_year ${dir}, w.id ${dir}` };
     case 'id':
     case 'work_id':
-      return { withPub: `w.id ${dir}`, noPub: `w.id ${dir}`, needsPub: false, byId: true, dir };
+      return { orderSql: `w.id ${dir}`, byId: true, dir };
     default:
       return null;
   }
@@ -68,7 +68,24 @@ const resolveWorksOrderClause = (sortBy, sortOrder) => {
 const FALLBACK_WORKS_TOTAL = 7422574;
 const estimatedWorksTotal = () => homepageStats.getTotal('total_works', FALLBACK_WORKS_TOTAL);
 const WORKS_COUNT_BUDGET_MS = 2000;
+const WORKS_PAGE_BUDGET_MS = 3500;
+const WORKS_STATEMENT_FLOOR_MS = 250;
 const PUBLICATION_DRIVEN_SORT_MAX = 250000;
+const PUBLISHED_WORKS_EXACT_COUNT_MAX = 500000;
+const HAS_PUBLICATION_SQL = '(SELECT 1 FROM publications hasp WHERE hasp.work_id = w.id LIMIT 1) IS NOT NULL';
+
+const countWithin = (sql, replacements, budgetMs) => sequelize.query(withTimeout(sql, budgetMs), {
+  replacements,
+  type: sequelize.QueryTypes.SELECT
+}).then(([row]) => parseInt(row?.total, 10) || 0).catch((error) => {
+  if (isStatementTimeout(error)) return null;
+  throw error;
+});
+
+const corpusEstimateAfterTimeout = () => {
+  logger.warn('Works count exceeded its budget; serving the corpus estimate', { budget_ms: WORKS_COUNT_BUDGET_MS });
+  return { total: estimatedWorksTotal(), exact: false };
+};
 
 const normalizeWorksListFilters = (filters = {}) => {
   const text = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
@@ -97,8 +114,8 @@ const normalizeWorksListFilters = (filters = {}) => {
   };
 };
 
-const worksListCacheKey = (prefix, page, limit, f) => [
-  prefix, `p${page}`, `l${limit}`,
+const worksListCacheKey = (prefix, { page, limit, offset }, f) => [
+  prefix, `p${page}`, `l${limit}`, `o${offset}`,
   ...['search', 'type', 'language', 'year_from', 'year_to', 'open_access', 'peer_reviewed', 'venue_id',
     'venue_name', 'author', 'subject', 'cited_by_min', 'cited_by_max', 'sort_by', 'sort_order', 'autocorrect']
     .map((key) => `${key}=${f[key] ?? ''}`)
@@ -291,8 +308,8 @@ const PUBLICATION_LIST_COLUMNS = `
 class WorksService {
   async getWorks(filters = {}) {
     const t0 = Date.now();
-    const { page, limit, offset } = normalizePagination(filters);
-    const effectiveLimit = Math.min(limit, 100);
+    const pagination = normalizePagination(filters);
+    const { page, limit, offset } = pagination;
     const f = normalizeWorksListFilters(filters);
     const hasFulltext = Boolean(f.search || f.venue_name || f.author || f.subject);
 
@@ -300,13 +317,13 @@ class WorksService {
       throw new AppError('venue_id cannot be combined with full-text terms (q, author, subject, venue_name); use venue_name instead', 400, ERROR_CODES.VALIDATION);
     }
 
-    const cacheKey = worksListCacheKey('works:list:v11', page, effectiveLimit, f);
+    const cacheKey = worksListCacheKey('works:list:v12', pagination, f);
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;
 
     const result = hasFulltext
-      ? await this._getWorksSearch(f, effectiveLimit, offset, page)
-      : await this._getWorksVitrine(f, effectiveLimit, offset, page);
+      ? await this._getWorksSearch(f, limit, offset, page)
+      : await this._getWorksVitrine(f, limit, offset, page);
 
     result.performance = { ...(result.performance || {}), elapsed_ms: Date.now() - t0 };
     if (cacheService.isCacheableResult(result.meta, { fullText: hasFulltext })) {
@@ -317,15 +334,15 @@ class WorksService {
 
   async getWorksVitrine(filters = {}) {
     const t0 = Date.now();
-    const { page, limit, offset } = normalizePagination(filters);
-    const effectiveLimit = Math.min(limit, 100);
+    const pagination = normalizePagination(filters);
+    const { page, limit, offset } = pagination;
     const f = normalizeWorksListFilters({ ...filters, search: null, venue_name: null, author: null, subject: null });
-    const cacheKey = worksListCacheKey('works:vitrine:v9', page, effectiveLimit, f);
+    const cacheKey = worksListCacheKey('works:vitrine:v10', pagination, f);
 
     const cached = await cacheService.get(cacheKey);
     if (cached) return cached;
 
-    const result = await this._getWorksVitrine(f, effectiveLimit, offset, page);
+    const result = await this._getWorksVitrine(f, limit, offset, page);
     result.performance = { ...(result.performance || {}), elapsed_ms: Date.now() - t0, query_type: 'showcase_optimized' };
     if (cacheService.isCacheableResult(result.meta)) {
       await cacheService.set(cacheKey, result, 1800);
@@ -339,31 +356,39 @@ class WorksService {
       return { total: estimatedWorksTotal(), exact: false };
     }
 
-    let sql;
-    let params;
     if (match.conds.length === 0) {
-      sql = `SELECT COUNT(*) AS total FROM works w WHERE ${worksConds.join(' AND ')}`;
-      params = worksParams;
-    } else if (worksConds.length === 0) {
-      sql = `SELECT COUNT(DISTINCT p.work_id) AS total FROM publications p WHERE ${match.sql}`;
-      params = match.params;
-    } else {
-      sql = `SELECT COUNT(DISTINCT p.work_id) AS total FROM publications p INNER JOIN works w ON w.id = p.work_id WHERE ${match.sql} AND ${worksConds.join(' AND ')}`;
-      params = [...match.params, ...worksParams];
+      return this._countPublishedWorks(worksConds, worksParams);
     }
 
+    const sql = worksConds.length === 0
+      ? `SELECT COUNT(DISTINCT p.work_id) AS total FROM publications p WHERE ${match.sql}`
+      : `SELECT COUNT(DISTINCT p.work_id) AS total FROM publications p INNER JOIN works w ON w.id = p.work_id WHERE ${match.sql} AND ${worksConds.join(' AND ')}`;
+    const params = worksConds.length === 0 ? match.params : [...match.params, ...worksParams];
+
     return cacheService.rememberCount('works:count:v1', sql, params, async () => {
-      try {
-        const [row] = await sequelize.query(withTimeout(sql, WORKS_COUNT_BUDGET_MS), {
-          replacements: params,
-          type: sequelize.QueryTypes.SELECT
-        });
-        return { total: parseInt(row?.total, 10) || 0, exact: true };
-      } catch (error) {
-        if (!isStatementTimeout(error)) throw error;
-        logger.warn('Works count exceeded its budget; serving the corpus estimate', { budget_ms: WORKS_COUNT_BUDGET_MS });
-        return { total: estimatedWorksTotal(), exact: false };
+      const total = await countWithin(sql, params, WORKS_COUNT_BUDGET_MS);
+      return total === null ? corpusEstimateAfterTimeout() : { total, exact: true };
+    });
+  }
+
+  async _countPublishedWorks(worksConds, worksParams) {
+    const where = worksConds.join(' AND ');
+    const sql = `SELECT COUNT(*) AS total FROM works w WHERE ${where} AND ${HAS_PUBLICATION_SQL}`;
+
+    return cacheService.rememberCount('works:count:v1', sql, worksParams, async () => {
+      const startedAt = Date.now();
+      const upperBound = await countWithin(`SELECT COUNT(*) AS total FROM works w WHERE ${where}`, worksParams, WORKS_COUNT_BUDGET_MS);
+      if (upperBound === null) return corpusEstimateAfterTimeout();
+      if (upperBound === 0) return { total: 0, exact: true };
+      if (upperBound > PUBLISHED_WORKS_EXACT_COUNT_MAX) return { total: upperBound, exact: false };
+
+      const remainingMs = Math.max(WORKS_STATEMENT_FLOOR_MS, WORKS_COUNT_BUDGET_MS - (Date.now() - startedAt));
+      const total = await countWithin(sql, worksParams, remainingMs);
+      if (total === null) {
+        logger.warn('Published works count exceeded its budget; serving the works count', { budget_ms: WORKS_COUNT_BUDGET_MS });
+        return { total: upperBound, exact: false };
       }
+      return { total, exact: true };
     });
   }
 
@@ -380,8 +405,10 @@ class WorksService {
     const byId = !customOrder || customOrder.byId === true;
     const idDir = customOrder?.dir || 'DESC';
     const worksWhere = worksConds.length ? ` AND ${worksConds.join(' AND ')}` : '';
+    const startedAt = Date.now();
+    const remainingPageMs = () => Math.max(WORKS_STATEMENT_FLOOR_MS, WORKS_PAGE_BUDGET_MS - (Date.now() - startedAt));
 
-    const runSelection = (sql, replacements) => sequelize.query(withTimeout(sql), { replacements, type: sequelize.QueryTypes.SELECT })
+    const runSelection = (sql, replacements) => sequelize.query(withTimeout(sql, remainingPageMs()), { replacements, type: sequelize.QueryTypes.SELECT })
       .then((rows) => ({ rows }))
       .catch((error) => {
         if (isStatementTimeout(error)) return { degraded: true };
@@ -389,12 +416,12 @@ class WorksService {
       });
 
     const buildSelection = (counted) => {
-      if (!hasPublicationFilter && worksConds.length === 0 && !customOrder) {
-        return ['SELECT DISTINCT work_id FROM publications ORDER BY work_id DESC LIMIT ? OFFSET ?', [limit, offset]];
+      if (!hasPublicationFilter && worksConds.length === 0 && byId) {
+        return [`SELECT DISTINCT work_id FROM publications ORDER BY work_id ${idDir} LIMIT ? OFFSET ?`, [limit, offset]];
       }
       if (!hasPublicationFilter) {
         return [
-          `SELECT w.id AS work_id FROM works w ${worksConds.length ? `WHERE ${worksConds.join(' AND ')}` : ''} ORDER BY ${customOrder ? customOrder.noPub : 'w.id DESC'} LIMIT ? OFFSET ?`,
+          `SELECT w.id AS work_id FROM works w WHERE ${[...worksConds, HAS_PUBLICATION_SQL].join(' AND ')} ORDER BY ${customOrder ? customOrder.orderSql : 'w.id DESC'} LIMIT ? OFFSET ?`,
           [...worksParams, limit, offset]
         ];
       }
@@ -406,19 +433,18 @@ class WorksService {
       }
       if (counted && counted.exact && counted.total <= PUBLICATION_DRIVEN_SORT_MAX) {
         return [
-          `SELECT w.id AS work_id FROM works w WHERE w.id IN (SELECT p.work_id FROM publications p WHERE ${selectionMatch.sql})${worksWhere} ORDER BY ${customOrder.noPub} LIMIT ? OFFSET ?`,
+          `SELECT w.id AS work_id FROM works w WHERE w.id IN (SELECT p.work_id FROM publications p WHERE ${selectionMatch.sql})${worksWhere} ORDER BY ${customOrder.orderSql} LIMIT ? OFFSET ?`,
           [...selectionMatch.params, ...worksParams, limit, offset]
         ];
       }
       const walkMatch = buildPublicationMatch(f, 'fp');
       return [
-        `SELECT w.id AS work_id FROM works w WHERE (SELECT 1 FROM publications fp WHERE fp.work_id = w.id AND ${walkMatch.sql} LIMIT 1) IS NOT NULL${worksWhere} ORDER BY ${customOrder.noPub} LIMIT ? OFFSET ?`,
+        `SELECT w.id AS work_id FROM works w WHERE (SELECT 1 FROM publications fp WHERE fp.work_id = w.id AND ${walkMatch.sql} LIMIT 1) IS NOT NULL${worksWhere} ORDER BY ${customOrder.orderSql} LIMIT ? OFFSET ?`,
         [...walkMatch.params, ...worksParams, limit, offset]
       ];
     };
 
     const dependsOnCount = hasPublicationFilter && !byId;
-    const primaryStart = process.hrtime.bigint();
     const selectionPromise = dependsOnCount ? null : runSelection(...buildSelection(null));
     let counted;
     try {
@@ -431,7 +457,7 @@ class WorksService {
       if (selectionPromise) selectionPromise.catch(() => {});
       return {
         data: [],
-        pagination: createPagination(page, limit, 0),
+        pagination: createPagination(page, limit, 0, offset),
         meta: { match_mode: 'any_publication', pagination_total_exact: true },
         performance: { engine: 'MariaDB', query_type: 'showcase_optimized' }
       };
@@ -441,7 +467,7 @@ class WorksService {
     if (selection.degraded) {
       return {
         data: [],
-        pagination: createPagination(page, limit, counted.total),
+        pagination: createPagination(page, limit, counted.total, offset),
         meta: {
           match_mode: 'any_publication',
           pagination_total_exact: false,
@@ -454,11 +480,11 @@ class WorksService {
 
     const workIds = selection.rows.map((r) => r.work_id).filter(Boolean);
     const data = await this._hydrateWorkList(workIds, buildPublicationMatch(f, 'p2'), { dataSource: 'full_api', engine: 'MariaDB' });
-    const primaryQueryMs = Number(((process.hrtime.bigint() - primaryStart) / BigInt(1e6)).toString());
+    const primaryQueryMs = Date.now() - startedAt;
 
     return {
       data,
-      pagination: createPagination(page, limit, counted.total),
+      pagination: createPagination(page, limit, counted.total, offset),
       meta: {
         match_mode: 'any_publication',
         pagination_total_exact: counted.exact,
@@ -493,7 +519,7 @@ class WorksService {
 
     return {
       data,
-      pagination: createPagination(page, limit, mres.total),
+      pagination: createPagination(page, limit, mres.total, offset),
       meta: {
         match_mode: 'any_publication',
         pagination_total_exact: mres.exact,
@@ -551,7 +577,6 @@ class WorksService {
         author_count: authorCounts.get(row.id) ?? countDistinctContributors(authors),
         first_author: first ? first.preferred_name : null,
         first_author_id: first ? first.person_id : null,
-        first_author_identifiers: null,
         cited_by_count: row.work_citation_count,
         references_count: row.work_reference_count,
         added_to_database: row.work_created_at,
@@ -564,7 +589,7 @@ class WorksService {
   async getWorkById(id, options = {}) {
     const includeCitations = options.includeCitations !== false;
     const includeReferences = options.includeReferences !== false;
-    const cacheKey = `work:v9:${id}:c${includeCitations ? 1 : 0}:r${includeReferences ? 1 : 0}`;
+    const cacheKey = `work:v10:${id}:c${includeCitations ? 1 : 0}:r${includeReferences ? 1 : 0}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -910,10 +935,7 @@ class WorksService {
       Object.entries(identifiersAgg).map(([k, set]) => [k, Array.from(set)])
     );
 
-    const citationData = await this._fetchCitationsForWork(id, identifiersAggPlain.doi || [], {
-      includeCitations,
-      includeReferences
-    }).catch(err => {
+    const citationData = await fetchCitationBlocks({ workId: id, includeCitations, includeReferences }).catch(err => {
       logger.warn('Work citations fetch failed', { id, error: err.message });
       degradedBlocks.push('citations');
       return { cited_by: [], references: [], unresolved_references: [] };
@@ -993,116 +1015,6 @@ class WorksService {
     return formatWorkDetails(completeWork);
   }
 
-  async _fetchCitationsForWork(workId, primaryDois, options = {}) {
-    const includeCitations = options.includeCitations !== false;
-    const includeReferences = options.includeReferences !== false;
-    const dois = Array.isArray(primaryDois) ? primaryDois : [primaryDois];
-
-    const incomingRows = includeCitations
-      ? await fetchCitingRows({ workId, dois, limit: 100 })
-      : [];
-
-    const outgoingResolvedRows = includeReferences
-      ? await sequelize.query(`
-          SELECT wr.cited_work_id, MIN(wr.citation_type) AS citation_type, MIN(wr.cited_doi) AS cited_doi
-          FROM work_references wr
-          WHERE wr.citing_work_id = ?
-            AND wr.cited_work_id IS NOT NULL
-            AND wr.status = 'RESOLVED'
-          GROUP BY wr.cited_work_id
-          ORDER BY wr.cited_work_id DESC
-          LIMIT 100
-        `, { replacements: [workId], type: sequelize.QueryTypes.SELECT })
-      : [];
-
-    const unresolvedRows = includeReferences
-      ? await sequelize.query(`
-          SELECT wr.cited_doi, wr.status, wr.created_at, wr.resolved_at, wr.citation_type
-          FROM work_references wr
-          WHERE wr.citing_work_id = ?
-            AND wr.status IN ('PENDING', 'FAILED')
-          ORDER BY wr.id DESC
-          LIMIT 100
-        `, { replacements: [workId], type: sequelize.QueryTypes.SELECT })
-      : [];
-
-    const allWorkIds = Array.from(new Set([
-      ...incomingRows.map(r => r.citing_work_id),
-      ...outgoingResolvedRows.map(r => r.cited_work_id)
-    ].filter(Number.isFinite)));
-
-    let workMap = {};
-    if (allWorkIds.length) {
-      const placeholders = allWorkIds.map(() => '?').join(',');
-      const rows = await sequelize.query(`
-        SELECT
-          w.id AS work_id,
-          w.title,
-          p.type AS work_type,
-          p.year,
-          p.doi,
-          p.open_access,
-          v.name AS venue_name,
-          v.abbreviated_name AS venue_abbreviated_name
-        FROM works w
-        ${latestPublicationJoin('p', 'LEFT')}
-        LEFT JOIN venues v ON v.id = p.venue_id
-        WHERE w.id IN (${placeholders})
-      `, { replacements: allWorkIds, type: sequelize.QueryTypes.SELECT });
-
-      const authorMap = await hydrateAuthorsForWorks(allWorkIds, 3);
-      for (const row of rows) {
-        const authorsForWork = authorMap.get(row.work_id) || [];
-        workMap[row.work_id] = {
-          ...row,
-          authors_string: contributorNames(authorsForWork).join('; ') || null
-        };
-      }
-    }
-
-    const cited_by = incomingRows.map(row => {
-      const wm = workMap[row.citing_work_id] || {};
-      return {
-        work_id: row.citing_work_id,
-        title: wm.title || null,
-        authors: wm.authors_string || null,
-        publication_year: wm.year || null,
-        venue_name: wm.venue_name || wm.venue_abbreviated_name || null,
-        venue_abbreviated_name: wm.venue_abbreviated_name || null,
-        open_access: wm.open_access,
-        citation_type: row.citation_type || 'NEUTRAL',
-        citation_status: row.citation_status || null,
-        citation_context: null
-      };
-    });
-
-    const references = outgoingResolvedRows.map(row => {
-      const wm = workMap[row.cited_work_id] || {};
-      return {
-        work_id: row.cited_work_id,
-        title: wm.title || null,
-        authors: wm.authors_string || null,
-        publication_year: wm.year || null,
-        venue_name: wm.venue_name || wm.venue_abbreviated_name || null,
-        venue_abbreviated_name: wm.venue_abbreviated_name || null,
-        doi: wm.doi || row.cited_doi || null,
-        open_access: wm.open_access,
-        citation_type: row.citation_type || 'NEUTRAL',
-        citation_context: null
-      };
-    });
-
-    const unresolved_references = unresolvedRows.map(row => ({
-      cited_doi: row.cited_doi || null,
-      status: row.status || 'PENDING',
-      citation_type: row.citation_type || 'NEUTRAL',
-      created_at: row.created_at || null,
-      resolved_at: row.resolved_at || null
-    }));
-
-    return { cited_by, references, unresolved_references };
-  }
-
   async getWorkBibliography(workId, filters = {}) {
     const pagination = normalizePagination(filters);
     const { page, limit, offset } = pagination;
@@ -1151,30 +1063,22 @@ class WorksService {
         whereParams.push(year_to);
       }
 
-      const groupOrderClause = `
-        GROUP BY c.id, c.code, c.name, c.year, c.program_id, cb.reading_type
-        ORDER BY c.year DESC, c.name ASC
-      `;
-
-      const paginatedQuery = `${baseQuery} ${groupOrderClause} LIMIT ? OFFSET ?`;
-      const params = [...whereParams, limit, offset];
-
-      const { pool } = require('../config/database');
-      const [bibliography] = await pool.execute(
-        { sql: paginatedQuery, timeout: parseInt(process.env.DB_QUERY_TIMEOUT_MS || '3000', 10) },
-        params
-      );
-
-      const countQuery = `SELECT COUNT(*) as total FROM ( ${baseQuery} ${groupOrderClause} ) t`;
-      const [countRows] = await pool.execute(
-        { sql: countQuery, timeout: parseInt(process.env.DB_QUERY_TIMEOUT_MS || '3000', 10) },
-        whereParams
-      );
-      const total = parseInt(countRows?.[0]?.total, 10) || 0;
+      const groupedQuery = `${baseQuery} GROUP BY c.id, c.code, c.name, c.year, c.program_id, cb.reading_type`;
+      const [bibliography, [countRow]] = await Promise.all([
+        sequelize.query(withTimeout(`${groupedQuery} ORDER BY c.year DESC, c.name ASC LIMIT ? OFFSET ?`), {
+          replacements: [...whereParams, limit, offset],
+          type: sequelize.QueryTypes.SELECT
+        }),
+        sequelize.query(withTimeout(`SELECT COUNT(*) AS total FROM (${groupedQuery}) t`), {
+          replacements: whereParams,
+          type: sequelize.QueryTypes.SELECT
+        })
+      ]);
+      const total = parseInt(countRow?.total, 10) || 0;
 
       const result = {
         data: bibliography,
-        pagination: createPagination(page, limit, total)
+        pagination: createPagination(page, limit, total, offset)
       };
 
       await cacheService.set(cacheKey, result, 1800);

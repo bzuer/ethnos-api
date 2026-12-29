@@ -3,7 +3,30 @@ const router = express.Router();
 const { param, query } = require('express-validator');
 const worksController = require('../controllers/works.controller');
 
-const WORK_TYPES = ['ARTICLE', 'BOOK', 'CHAPTER', 'THESIS', 'CONFERENCE', 'CONFERENCE_PAPER', 'REPORT', 'DATASET', 'PREPRINT', 'REVIEW', 'EDITORIAL', 'OTHER'];
+const { WORK_TYPES, searchableTerm } = require('../utils/queryValidators');
+const SORT_KEYS = ['cited_by_count', 'citation_count', 'references_count', 'reference_count', 'publication_year', 'year', 'id', 'work_id', 'relevance'];
+
+const textTerm = (name) => query(name)
+  .optional({ values: 'falsy' })
+  .trim()
+  .isLength({ min: 2, max: 200 })
+  .withMessage(`${name} must be between 2 and 200 characters`);
+
+const citationBound = (name) => query(name)
+  .optional({ values: 'falsy' })
+  .isInt({ min: 0 })
+  .withMessage(`${name} must be a non-negative integer`);
+
+const sortKey = (name) => query(name)
+  .optional({ values: 'falsy' })
+  .isIn(SORT_KEYS)
+  .withMessage(`${name} must be one of: cited_by_count, references_count, publication_year, id, relevance`);
+
+const sortDirection = (name) => query(name)
+  .optional({ values: 'falsy' })
+  .customSanitizer(value => (typeof value === 'string' ? value.toUpperCase() : value))
+  .isIn(['ASC', 'DESC'])
+  .withMessage(`${name} must be ASC or DESC`);
 
 const validateWorkId = [
   param('id')
@@ -27,17 +50,8 @@ const validateWorksQuery = [
     .isInt({ min: 0 })
     .withMessage('Offset must be a non-negative integer'),
   
-  query('search')
-    .optional({ values: 'falsy' })
-    .trim()
-    .isLength({ min: 2, max: 200 })
-    .withMessage('search must be between 2 and 200 characters'),
-
-  query('q')
-    .optional({ values: 'falsy' })
-    .trim()
-    .isLength({ min: 2, max: 200 })
-    .withMessage('q must be between 2 and 200 characters'),
+  ...['search', 'q', 'author', 'subject', 'venue_name', 'venue'].map(textTerm),
+  ...['search', 'q', 'author', 'subject', 'venue_name', 'venue'].map(searchableTerm),
 
   query('type')
     .optional({ values: 'falsy' })
@@ -81,26 +95,9 @@ const validateWorksQuery = [
     .isInt({ min: 1000 })
     .withMessage('Year to must be a valid year'),
 
-  query('cited_by_min')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 0 })
-    .withMessage('cited_by_min must be a non-negative integer'),
-
-  query('cited_by_max')
-    .optional({ values: 'falsy' })
-    .isInt({ min: 0 })
-    .withMessage('cited_by_max must be a non-negative integer'),
-
-  query('sort_by')
-    .optional({ values: 'falsy' })
-    .isIn(['cited_by_count', 'citation_count', 'references_count', 'reference_count', 'publication_year', 'year', 'id', 'work_id', 'relevance'])
-    .withMessage('sort_by must be one of: cited_by_count, references_count, publication_year, id, relevance'),
-
-  query('sort_order')
-    .optional({ values: 'falsy' })
-    .customSanitizer(value => (typeof value === 'string' ? value.toUpperCase() : value))
-    .isIn(['ASC', 'DESC'])
-    .withMessage('sort_order must be ASC or DESC'),
+  ...['cited_by_min', 'cited_by_max', 'citation_count_min', 'citation_count_max'].map(citationBound),
+  ...['sort_by', 'sortBy'].map(sortKey),
+  ...['sort_order', 'sortOrder'].map(sortDirection),
 
   query('autocorrect')
     .optional({ values: 'falsy' })
@@ -121,7 +118,8 @@ const validateWorksQuery = [
  *       and each card displays one publication among those that match: the
  *       one with a DOI first, then the latest year, then the highest id.
  *       Without publication filters it is the `primary_publication` of the
- *       detail endpoint; with them the two can differ.
+ *       detail endpoint; with them the two can differ. Works without any
+ *       publication are never listed.
  *
  *       Backend routing: the default browse and the structured filters
  *       (`type`, `language`, `year_from`/`year_to`, `open_access`,
@@ -150,7 +148,11 @@ const validateWorksQuery = [
  *       path and when the filtered count finishes inside its 2 s budget;
  *       otherwise, and on the unfiltered browse, `total` is the whole-corpus
  *       total counted hourly, with `pagination_total_exact: false` — not an
- *       approximation of the filtered set. If the page query exceeds its
+ *       approximation of the filtered set. A filter on `language` or
+ *       `cited_by_*` alone that matches more than 500,000 works reports the
+ *       number of matching works, which can include a few without a
+ *       publication, with `pagination_total_exact: false`. If the page
+ *       query exceeds its
  *       statement budget the response is 200 with `data: []`,
  *       `meta.page_degraded: true`, `meta.note` and
  *       `pagination_total_exact: false`; selective publication filters
@@ -194,24 +196,32 @@ const validateWorksQuery = [
  *         name: author
  *         schema:
  *           type: string
+ *           minLength: 2
+ *           maxLength: 200
  *         description: Manticore authors filter (AND semantics).
  *         example: silva
  *       - in: query
  *         name: subject
  *         schema:
  *           type: string
+ *           minLength: 2
+ *           maxLength: 200
  *         description: Manticore subjects filter (AND semantics).
  *         example: anthropology
  *       - in: query
  *         name: venue_name
  *         schema:
  *           type: string
+ *           minLength: 2
+ *           maxLength: 200
  *         description: Manticore venue filter (venue name and abbreviation, AND semantics). `venue` is an accepted alias.
  *         example: mana
  *       - in: query
  *         name: venue
  *         schema:
  *           type: string
+ *           minLength: 2
+ *           maxLength: 200
  *         description: Alias of `venue_name`.
  *       - in: query
  *         name: venue_id
@@ -346,6 +356,8 @@ const validateWorksQuery = [
  *         $ref: '#/components/responses/RateLimitExceeded'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/RequestTimeout'
  */
 
 /**
@@ -357,7 +369,9 @@ const validateWorksQuery = [
  *       MariaDB browse with the same row shape (`WorkListItem`) and `meta` as
  *       `GET /works`. Filters apply with **`match_mode: "any_publication"`**
  *       semantics: a work appears if any of its publications matches, and the
- *       card displays the latest matching publication. This endpoint reads
+ *       card displays one publication among those that match: the one with a
+ *       DOI first, then the latest year, then the highest id. Works without
+ *       any publication are never listed. This endpoint reads
  *       only the structured filters below; `q` / `search` / `author` /
  *       `subject` / `venue_name` are ignored (`q` / `search` are still
  *       length-validated). Totals, the corpus-estimate fallback
@@ -490,6 +504,8 @@ const validateWorksQuery = [
  *         $ref: '#/components/responses/RateLimitExceeded'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/RequestTimeout'
  */
 router.get('/showcase', validateWorksQuery, worksController.getWorksVitrine);
 
@@ -649,6 +665,8 @@ router.get('/:id', validateWorkId, worksController.getWork);
  *         $ref: '#/components/responses/RateLimitExceeded'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/RequestTimeout'
  */
 const validateWorkBibliography = [
   ...validateWorkId,

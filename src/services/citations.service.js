@@ -3,10 +3,10 @@ const cacheService = require('./cache.service');
 const { logger } = require('../middleware/errorHandler');
 const { createPagination } = require('../utils/pagination');
 const { withTimeout, isStatementTimeout, latestPublicationJoin, primaryPublicationId } = require('../utils/db');
-const { fetchCitingRows, countCitingWorks } = require('../utils/citations');
+const { citationTypeSql, fetchWorkDois, fetchCitingRows, countCitingWorks } = require('../utils/citations');
 const { hydrateAuthorsForWorks } = require('../utils/hydration');
 const { contributorNames } = require('../dto/helpers');
-const { formatCitationWork, formatRelatedWork } = require('../dto/citations.dto');
+const { formatCitationWork, formatRelatedWork, formatUnresolvedReference } = require('../dto/citations.dto');
 
 const fetchWorkSummaryByIds = async (workIds) => {
   if (!workIds || workIds.length === 0) return {};
@@ -109,7 +109,7 @@ class CitationsService {
     const { page = 1, limit = 20, type = 'all' } = filters;
     const offset = Number.isFinite(parseInt(filters.offset, 10)) ? Math.max(0, parseInt(filters.offset, 10)) : (page - 1) * limit;
     
-    const cacheKey = `citations:v3:${workId}:${JSON.stringify(filters)}`;
+    const cacheKey = `citations:v4:${workId}:${JSON.stringify(filters)}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -124,24 +124,16 @@ class CitationsService {
         { replacements: [workIdInt], type: sequelize.QueryTypes.SELECT }
       );
       if (!workExists) return null;
-      const doiRows = await sequelize.query(
-        `SELECT doi
-         FROM publications
-         WHERE work_id = :workId
-           AND doi IS NOT NULL
-           AND TRIM(doi) <> ''`,
-        { replacements: { workId: workIdInt }, type: sequelize.QueryTypes.SELECT }
-      );
       const requestedType = String(type).toUpperCase();
       const target = {
         workId: workIdInt,
-        dois: doiRows.map(row => row.doi),
+        dois: await fetchWorkDois(workIdInt),
         citationType: CITATION_TYPES.includes(requestedType) ? requestedType : null
       };
 
       const [citingRows, count] = await Promise.all([
         fetchCitingRows({ ...target, limit: parseInt(limit, 10), offset }),
-        cacheService.rememberCount('citations:count:v1', 'citing-works', target, () => countCitingWorks(target))
+        cacheService.rememberCount('citations:count:v2', 'citing-works', target, () => countCitingWorks(target))
       ]);
       const total = count.total;
 
@@ -158,14 +150,14 @@ class CitationsService {
           venue_abbreviated_name: sw.venue_abbrev || null,
           doi: sw.doi || null,
           authors_count: sw.authors_count || 0,
-          citation: { type: row.citation_type || null, status: row.citation_status || null, context: null }
+          citation: { type: row.citation_type, status: row.citation_status || null, context: null }
         };
       }).map(formatCitationWork);
 
       const result = {
         work_id: parseInt(workId),
         citing_works: citingWorks,
-        pagination: createPagination(parseInt(page), parseInt(limit), total),
+        pagination: createPagination(parseInt(page), parseInt(limit), total, offset),
         filters: {
           type: type
         },
@@ -186,7 +178,7 @@ class CitationsService {
     const { page = 1, limit = 20 } = filters;
     const offset = Number.isFinite(parseInt(filters.offset, 10)) ? Math.max(0, parseInt(filters.offset, 10)) : (page - 1) * limit;
     
-    const cacheKey = `references:v2:${workId}:${JSON.stringify(filters)}`;
+    const cacheKey = `references:v3:${workId}:${JSON.stringify(filters)}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -207,7 +199,7 @@ class CitationsService {
           wr.cited_work_id,
           wr.cited_doi,
           wr.status,
-          wr.citation_type,
+          ${citationTypeSql('wr')} AS citation_type,
           wr.created_at,
           wr.resolved_at
         FROM work_references wr
@@ -252,19 +244,13 @@ class CitationsService {
           venue_abbreviated_name: sw.venue_abbrev || null,
           doi: sw.doi || row.cited_doi || null,
           authors_count: sw.authors_count || 0,
-          citation: { type: row.citation_type || null, context: null }
+          citation: { type: row.citation_type, context: null }
         };
       }).map(formatCitationWork);
 
       const unresolvedReferences = referencesRows
         .filter(row => row.status === 'PENDING' || row.status === 'FAILED')
-        .map(row => ({
-          cited_doi: row.cited_doi || null,
-          status: row.status || 'PENDING',
-          citation_type: row.citation_type || 'NEUTRAL',
-          created_at: row.created_at || null,
-          resolved_at: row.resolved_at || null
-        }));
+        .map(formatUnresolvedReference);
 
       const result = {
         work_id: parseInt(workId),
@@ -272,7 +258,7 @@ class CitationsService {
         unresolved_references: unresolvedReferences,
         unsolved: unresolvedReferences,
         counts: { total, resolved: resolvedTotal, unresolved: unresolvedTotal },
-        pagination: createPagination(parseInt(page), parseInt(limit), parseInt(total))
+        pagination: createPagination(parseInt(page), parseInt(limit), parseInt(total), offset)
       };
 
       await cacheService.set(cacheKey, result, 300);
@@ -286,7 +272,7 @@ class CitationsService {
   }
 
   async getWorkMetrics(workId) {
-    const cacheKey = `metrics:work:v4:${workId}`;
+    const cacheKey = `metrics:work:v5:${workId}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -325,9 +311,9 @@ class CitationsService {
       const citationsPerYear = degraded || !work.year
         ? null
         : parseFloat((incoming.unique_citing_works / Math.max(1, currentYear - work.year)).toFixed(2));
-      const velocity = latestYear >= currentYear
-        ? 'current'
-        : latestYear >= currentYear - 2 ? 'recent' : 'historical';
+      const velocity = latestYear === null
+        ? null
+        : latestYear >= currentYear ? 'current' : latestYear >= currentYear - 2 ? 'recent' : 'historical';
 
       const result = {
         work_id: id,
@@ -378,7 +364,7 @@ class CitationsService {
           COALESCE(SUM(incoming.citation_type = 'NEGATIVE'), 0) AS negative,
           COALESCE(SUM(incoming.citation_type = 'SELF'), 0) AS self
         FROM (
-          SELECT wr.citing_work_id, wr.citation_type, MIN(p.year) AS citing_year
+          SELECT wr.citing_work_id, ${citationTypeSql('wr')} AS citation_type, MIN(p.year) AS citing_year
           FROM work_references wr
           LEFT JOIN publications p
             ON p.work_id = wr.citing_work_id AND p.year BETWEEN 1000 AND YEAR(CURDATE()) + 1
@@ -489,7 +475,7 @@ class CitationsService {
   }
 
   async getCitationNetwork(workId, depth = 1) {
-    const cacheKey = `network:${workId}:depth${depth}`;
+    const cacheKey = `network:v2:${workId}:depth${depth}`;
     
     try {
       const cached = await cacheService.get(cacheKey);
@@ -518,14 +504,14 @@ class CitationsService {
         const ph = frontier.map(() => '?').join(',');
         const [outRows, inRows] = await Promise.all([
           sequelize.query(
-            withTimeout(`SELECT wr.citing_work_id AS source_work_id, wr.cited_work_id AS target_work_id, wr.citation_type
+            withTimeout(`SELECT wr.citing_work_id AS source_work_id, wr.cited_work_id AS target_work_id, ${citationTypeSql('wr')} AS citation_type
               FROM work_references wr
               WHERE wr.status = 'RESOLVED' AND wr.cited_work_id IS NOT NULL AND wr.citing_work_id IN (${ph})
               ORDER BY wr.id DESC LIMIT ?`),
             { replacements: [...frontier, PER_LEVEL_CAP], type: sequelize.QueryTypes.SELECT }
           ),
           sequelize.query(
-            withTimeout(`SELECT wr.citing_work_id AS source_work_id, wr.cited_work_id AS target_work_id, wr.citation_type
+            withTimeout(`SELECT wr.citing_work_id AS source_work_id, wr.cited_work_id AS target_work_id, ${citationTypeSql('wr')} AS citation_type
               FROM work_references wr
               WHERE wr.status = 'RESOLVED' AND wr.cited_work_id IS NOT NULL AND wr.cited_work_id IN (${ph})
               ORDER BY wr.id DESC LIMIT ?`),

@@ -10,6 +10,7 @@ const {
   pickPrimaryAuthor,
   summarizeContributorRoles
 } = require('./helpers');
+const { formatCitationEntry, formatUnresolvedReference } = require('./citations.dto');
 
 function buildContributorsPreview(row = {}, limit = 3) {
   const source = Array.isArray(row.contributors_preview)
@@ -127,7 +128,6 @@ function formatWorkListItem(row = {}) {
       ? { person_id: firstAuthorId, name: firstAuthorName }
       : null,
     first_author_id: firstAuthorId,
-    first_author_identifiers: row.first_author_identifiers || null,
     cited_by_count: citedByCount !== null ? citedByCount : 0,
     references_count: referencesCount !== null ? referencesCount : 0,
     added_to_database: row.added_to_database || row.created_at || null,
@@ -282,44 +282,11 @@ function formatWorkDetails(work = {}) {
     : [];
 
   const citations = work.citations || {};
+  const citationList = (rows, format) => (rows === null ? null : (Array.isArray(rows) ? rows : []).map(format));
   const processedCitations = {
-    cited_by: citations.cited_by === null ? null : Array.isArray(citations.cited_by) && citations.cited_by.length > 0
-      ? citations.cited_by.map(citation => ({
-          work_id: toOptionalInteger(citation.work_id),
-          title: citation.title || null,
-          authors: citation.authors || null,
-          publication_year: toOptionalInteger(citation.publication_year),
-          venue_name: citation.venue_name || null,
-          venue_abbreviated_name: citation.venue_abbreviated_name || citation.venue_abbrev || null,
-          open_access: toOptionalBoolean(citation.open_access),
-          citation_type: citation.citation_type || 'NEUTRAL',
-          citation_status: citation.citation_status || null,
-          citation_context: citation.citation_context || null
-        }))
-      : [],
-    references: citations.references === null ? null : Array.isArray(citations.references) && citations.references.length > 0
-      ? citations.references.map(ref => ({
-          work_id: toOptionalInteger(ref.work_id),
-          title: ref.title || null,
-          authors: ref.authors || null,
-          publication_year: toOptionalInteger(ref.publication_year),
-          venue_name: ref.venue_name || null,
-          venue_abbreviated_name: ref.venue_abbreviated_name || ref.venue_abbrev || null,
-          doi: ref.doi || null,
-          open_access: toOptionalBoolean(ref.open_access),
-          citation_type: ref.citation_type || 'NEUTRAL',
-          citation_context: ref.citation_context || null
-        }))
-      : [],
-    unresolved_references: citations.unresolved_references === null ? null : Array.isArray(citations.unresolved_references) && citations.unresolved_references.length > 0
-      ? citations.unresolved_references.map(unres => ({
-          cited_doi: unres.cited_doi || null,
-          status: unres.status || 'PENDING',
-          citation_type: unres.citation_type || 'NEUTRAL',
-          created_at: unres.created_at || null,
-          resolved_at: unres.resolved_at || null
-        }))
-      : []
+    cited_by: citationList(citations.cited_by, formatCitationEntry),
+    references: citationList(citations.references, formatCitationEntry),
+    unresolved_references: citationList(citations.unresolved_references, formatUnresolvedReference)
   };
   processedCitations.unsolved = processedCitations.unresolved_references;
 
@@ -481,9 +448,5 @@ function formatWorkDetails(work = {}) {
 module.exports = {
   formatWorkListItem,
   formatWorkDetails,
-  formatReviewRelations,
-  toOptionalBoolean,
-  toOptionalInteger,
-  normalizeType,
-  normalizeVenue
+  formatReviewRelations
 };

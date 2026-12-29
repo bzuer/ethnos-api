@@ -6,21 +6,21 @@ const {
   formatPublicationListItem,
   formatPublicationDetails
 } = require('../dto/publication.dto');
-const {
-  normalizeType,
-  toOptionalInteger,
-  contributorNames,
-  countDistinctContributors
-} = require('../dto/helpers');
-const { withTimeout, latestPublicationJoin, isStatementTimeout } = require('../utils/db');
-const { hydrateAuthorsForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
+const { normalizeType, toOptionalInteger } = require('../dto/helpers');
+const { withTimeout, DEFAULT_MS, isStatementTimeout } = require('../utils/db');
+const { hydrateAuthorsForWorks } = require('../utils/hydration');
 const { fetchReviewRelations } = require('../utils/reviewRelations');
-const { normalizeDoiValue, buildDoiCandidates, fetchCitingRows } = require('../utils/citations');
+const { normalizeDoiValue, buildDoiCandidates, fetchCitationBlocks } = require('../utils/citations');
+const { buildRequiredBooleanQuery } = require('../utils/fulltext');
 const searchEngine = require('./searchEngine.service');
 const homepageStats = require('./homepageStats.service');
 
 const FALLBACK_PUBLICATIONS_TOTAL = 7507204;
 const estimatedPublicationsTotal = () => homepageStats.getTotal('total_publications', FALLBACK_PUBLICATIONS_TOTAL);
+
+const COUNT_BUDGET_MS = 2000;
+const PAGE_STATEMENT_FLOOR_MS = 250;
+const FULLTEXT_WORK_CAP = parseInt(process.env.MANTICORE_PUBLICATIONS_WORK_CAP || '5000', 10);
 
 const toBoolFlag = (value) => {
   if (value === undefined || value === null || value === '') return null;
@@ -38,43 +38,27 @@ const toNonNegativeInt = (value) => {
   return parsed;
 };
 
-const sanitizeBooleanTokens = (input) => {
-  if (typeof input !== 'string') return [];
-  return input
-    .replace(/["\\]/g, '')
-    .split(/\s+/)
-    .filter(Boolean)
-    .map(token => `+${token}`);
-};
+const DEFAULT_ORDER = { sql: 'p.id DESC', nullsLastField: null };
 
-const buildBooleanExpr = (...values) => {
-  const tokens = [];
-  for (const value of values) {
-    if (!value) continue;
-    tokens.push(...sanitizeBooleanTokens(value));
-  }
-  return tokens.length > 0 ? tokens.join(' ') : null;
-};
-
-const resolvePublicationsOrderClause = (sortBy, sortOrder) => {
+const resolvePublicationsOrder = (sortBy, sortOrder) => {
   const dir = typeof sortOrder === 'string' && sortOrder.toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
   const key = (typeof sortBy === 'string' ? sortBy : '').toLowerCase();
   switch (key) {
     case 'cited_by_count':
     case 'citation_count':
     case 'citations':
-      return `p.citation_count ${dir}, p.id ${dir}`;
+      return { sql: `p.citation_count ${dir}, p.id ${dir}`, nullsLastField: null };
     case 'references_count':
     case 'reference_count':
-      return `p.reference_count ${dir}, p.id ${dir}`;
+      return { sql: `p.reference_count ${dir}, p.id ${dir}`, nullsLastField: null };
     case 'publication_year':
     case 'year':
-      return `p.year ${dir}, p.id DESC`;
+      return { sql: `p.year ${dir}, p.id ${dir}`, nullsLastField: dir === 'ASC' ? 'p.year' : null };
     case 'id':
     case 'publication_id':
-      return `p.id ${dir}`;
+      return { sql: `p.id ${dir}`, nullsLastField: null };
     default:
-      return null;
+      return DEFAULT_ORDER;
   }
 };
 
@@ -206,11 +190,82 @@ const hydrateFilesForPublications = async (publicationIds, cap = 200) => {
   return map;
 };
 
+const hydrateFileFlags = async (publicationIds) => {
+  const map = new Map();
+  if (!Array.isArray(publicationIds) || publicationIds.length === 0) return map;
+  const rows = await sequelize.query(`
+    SELECT
+      f.publication_id,
+      MAX(f.scimag_id IS NOT NULL) AS has_scimag_file,
+      MAX(f.libgen_id IS NOT NULL) AS has_libgen_file
+    FROM files f
+    WHERE f.publication_id IN (${publicationIds.map(() => '?').join(',')})
+    GROUP BY f.publication_id
+  `, { replacements: publicationIds, type: sequelize.QueryTypes.SELECT });
+  for (const row of rows) {
+    const pubId = parseInt(row.publication_id, 10);
+    if (!Number.isFinite(pubId)) continue;
+    map.set(pubId, {
+      has_scimag_file: Number(row.has_scimag_file) ? 1 : 0,
+      has_libgen_file: Number(row.has_libgen_file) ? 1 : 0
+    });
+  }
+  return map;
+};
+
+const selectFilesIndexPage = async (limit, offset) => {
+  const rows = await sequelize.query(withTimeout(`
+    SELECT p.id
+    FROM (
+      SELECT DISTINCT f.publication_id AS pid
+      FROM files f
+      ORDER BY f.publication_id DESC
+      LIMIT ? OFFSET ?
+    ) ff
+    JOIN publications p ON p.id = ff.pid
+    ORDER BY p.id DESC
+  `), { replacements: [limit, offset], type: sequelize.QueryTypes.SELECT });
+  return rows.map(row => parseInt(row.id, 10)).filter(Number.isFinite);
+};
+
+const selectPublicationPage = async ({ fromClause, where, params, order, limit, offset }) => {
+  const startedAt = Date.now();
+  const remainingMs = () => Math.max(PAGE_STATEMENT_FLOOR_MS, DEFAULT_MS - (Date.now() - startedAt));
+  const whereSql = conditions => (conditions.length ? `WHERE ${conditions.join(' AND ')}` : '');
+  const selectIds = async (conditions, orderSql, lim, off) => {
+    const rows = await sequelize.query(withTimeout(`
+      SELECT p.id
+      ${fromClause}
+      ${whereSql(conditions)}
+      ORDER BY ${orderSql}
+      LIMIT ? OFFSET ?
+    `, remainingMs()), { replacements: [...params, lim, off], type: sequelize.QueryTypes.SELECT });
+    return rows.map(row => parseInt(row.id, 10)).filter(Number.isFinite);
+  };
+
+  if (!order.nullsLastField) return selectIds(where, order.sql, limit, offset);
+
+  const keyedConditions = [...where, `${order.nullsLastField} IS NOT NULL`];
+  const keyed = await selectIds(keyedConditions, order.sql, limit, offset);
+  if (keyed.length === limit) return keyed;
+
+  let tailOffset = 0;
+  if (keyed.length === 0) {
+    const [row] = await sequelize.query(withTimeout(
+      `SELECT COUNT(*) AS total ${fromClause} ${whereSql(keyedConditions)}`,
+      remainingMs()
+    ), { replacements: params, type: sequelize.QueryTypes.SELECT });
+    tailOffset = Math.max(0, offset - (parseInt(row?.total, 10) || 0));
+  }
+  const tail = await selectIds([...where, `${order.nullsLastField} IS NULL`], 'p.id ASC', limit - keyed.length, tailOffset);
+  return [...keyed, ...tail];
+};
+
 class PublicationsService {
   async getPublicationById(id, options = {}) {
     const includeCitations = options.includeCitations !== false;
     const includeReferences = options.includeReferences !== false;
-    const cacheKey = `publication:${id}:v8:c${includeCitations ? 1 : 0}:r${includeReferences ? 1 : 0}`;
+    const cacheKey = `publication:${id}:v9:c${includeCitations ? 1 : 0}:r${includeReferences ? 1 : 0}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -286,23 +341,20 @@ class PublicationsService {
     `, { replacements: [row.work_id, id], type: sequelize.QueryTypes.SELECT });
 
     const siblingIds = siblings.map(s => parseInt(s.publication_id, 10)).filter(Number.isFinite);
-    const siblingFilesMap = siblingIds.length
-      ? await hydrateFilesForPublications(siblingIds, 500).catch((siblingFilesError) => {
-        degradedBlocks.push('siblings');
-        logger.warn('Sibling files fetch failed; continuing without them', { id, error: siblingFilesError.message });
-        return new Map();
-      })
-      : new Map();
+    const siblingFileFlags = await hydrateFileFlags(siblingIds).catch((siblingFilesError) => {
+      degradedBlocks.push('siblings');
+      logger.warn('Sibling files fetch failed; continuing without them', { id, error: siblingFilesError.message });
+      return new Map();
+    });
     for (const sibling of siblings) {
-      const files = siblingFilesMap.get(parseInt(sibling.publication_id, 10)) || [];
-      sibling.has_files = files.length > 0 ? 1 : 0;
+      sibling.has_files = siblingFileFlags.has(parseInt(sibling.publication_id, 10)) ? 1 : 0;
     }
 
     const extras = { siblings, review_relations: reviewRelations };
 
     if (includeCitations || includeReferences) {
       try {
-        const citationData = await this._fetchCitationsForWork(row.work_id, row.doi, {
+        const citationData = await this._fetchCitationsForWork(row.work_id, {
           includeCitations,
           includeReferences
         });
@@ -311,7 +363,10 @@ class PublicationsService {
           ? { resolved: citationData.references, unresolved: citationData.unresolved_references }
           : null;
       } catch (citationError) {
-        degradedBlocks.push('citations');
+        if (includeCitations) degradedBlocks.push('citations');
+        if (includeReferences) degradedBlocks.push('references');
+        extras.citations = includeCitations ? [] : null;
+        extras.references = includeReferences ? { resolved: [], unresolved: [] } : null;
         logger.warn('Publication citations fetch failed', {
           id,
           work_id: row.work_id,
@@ -389,7 +444,7 @@ class PublicationsService {
     const pagination = normalizePagination(filters);
     const { page, limit, offset } = pagination;
 
-    const cacheKey = `publications:list:v7:p${page}:l${limit}:o${offset}:${JSON.stringify(filters)}`;
+    const cacheKey = `publications:list:v8:p${page}:l${limit}:o${offset}:${JSON.stringify(filters)}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
@@ -407,7 +462,7 @@ class PublicationsService {
     const citedByMax = toNonNegativeInt(filters.cited_by_max ?? filters.citation_count_max);
     const sortBy = filters.sort_by ?? filters.sortBy ?? null;
     const sortOrder = filters.sort_order ?? filters.sortOrder ?? null;
-    const orderClause = resolvePublicationsOrderClause(sortBy, sortOrder) || 'p.id DESC';
+    const order = resolvePublicationsOrder(sortBy, sortOrder);
 
     const where = [];
     const params = [];
@@ -458,9 +513,10 @@ class PublicationsService {
       const normalized = normalizeDoiValue(filters.doi);
       if (normalized) {
         const candidates = buildDoiCandidates([normalized]);
-        const placeholders = candidates.map(() => '?').join(',');
-        where.push(`p.doi IN (${placeholders})`);
+        where.push(`p.doi IN (${candidates.map(() => '?').join(',')})`);
         params.push(...candidates);
+      } else {
+        where.push('1 = 0');
       }
     }
 
@@ -477,13 +533,20 @@ class PublicationsService {
     let queryRevision = null;
     let queryRevisionDegraded = false;
     if (searchTerm || authorFilter || subjectFilter) {
-      const cap = parseInt(process.env.MANTICORE_PUBLICATIONS_WORK_CAP || '5000', 10);
       const ft = await searchEngine.fetchWorkIdsForFilters({
         q: searchTerm,
         author: authorFilter,
         subject: subjectFilter,
+        type: workType,
+        language: filters.language,
+        year_from: filters.year_from,
+        year_to: filters.year_to,
+        open_access: oaFlag,
+        peer_reviewed: peerFlag,
+        cited_by_min: citedByMin,
+        cited_by_max: citedByMax,
         autocorrect: filters.autocorrect
-      }, cap);
+      }, FULLTEXT_WORK_CAP);
       ftCapped = ft.capped;
       queryRevision = ft.revision;
       queryRevisionDegraded = Boolean(ft.revisionDegraded);
@@ -495,22 +558,23 @@ class PublicationsService {
       }
     }
 
-    const venueExpr = buildBooleanExpr(venueFilter);
-    if (venueExpr) {
-      where.push('p.venue_id IN (SELECT v_ft.id FROM venues v_ft WHERE MATCH(v_ft.name, v_ft.abbreviated_name) AGAINST (? IN BOOLEAN MODE))');
-      params.push(venueExpr);
+    if (venueFilter) {
+      const venueQuery = buildRequiredBooleanQuery(venueFilter);
+      if (venueQuery) {
+        where.push('p.venue_id IN (SELECT v_ft.id FROM venues v_ft WHERE MATCH(v_ft.name, v_ft.abbreviated_name) AGAINST (? IN BOOLEAN MODE))');
+        params.push(venueQuery);
+      } else {
+        where.push('1 = 0');
+      }
     }
 
-    const COUNT_BUDGET_MS = 2000;
-
-    const useFilesFastPath = filesFlag === 1 && where.length === 0 && orderClause === 'p.id DESC';
+    const useFilesFastPath = filesFlag === 1 && where.length === 0 && order.sql === DEFAULT_ORDER.sql;
     if (filesFlag !== null && !useFilesFastPath) {
       where.push(`(SELECT 1 FROM files f WHERE f.publication_id = p.id LIMIT 1) IS ${filesFlag === 1 ? 'NOT NULL' : 'NULL'}`);
     }
 
-    const effectiveWhere = where;
-    const whereClause = effectiveWhere.length ? `WHERE ${effectiveWhere.join(' AND ')}` : '';
-    const idSelectionNeedsWorks = /\bw\./.test(whereClause) || /\bw\./.test(orderClause);
+    const joinsWorks = where.some(condition => /\bw\./.test(condition));
+    const fromClause = `FROM publications p ${joinsWorks ? 'INNER JOIN works w ON w.id = p.work_id' : ''}`;
 
     let countPromise;
     if (useFilesFastPath) {
@@ -522,15 +586,10 @@ class PublicationsService {
           if (!isStatementTimeout(countError)) throw countError;
           return { total: estimatedPublicationsTotal(), exact: false };
         });
-    } else if (effectiveWhere.length === 0) {
+    } else if (where.length === 0) {
       countPromise = Promise.resolve({ total: estimatedPublicationsTotal(), exact: false });
     } else {
-      const countSql = `
-        SELECT COUNT(*) AS total
-        FROM publications p
-        ${/\bw\./.test(whereClause) ? 'INNER JOIN works w ON w.id = p.work_id' : ''}
-        ${whereClause}
-      `;
+      const countSql = `SELECT COUNT(*) AS total ${fromClause} WHERE ${where.join(' AND ')}`;
       countPromise = cacheService.rememberCount('publications:count:v1', countSql, params, () => sequelize.query(withTimeout(countSql, COUNT_BUDGET_MS), {
         replacements: params,
         type: sequelize.QueryTypes.SELECT
@@ -543,50 +602,25 @@ class PublicationsService {
         }));
     }
 
-    const idSelectionSql = useFilesFastPath
-      ? `
-        SELECT p.id
-        FROM (
-          SELECT DISTINCT f.publication_id AS pid
-          FROM files f
-          ORDER BY f.publication_id DESC
-          LIMIT ? OFFSET ?
-        ) ff
-        JOIN publications p ON p.id = ff.pid
-        ORDER BY p.id DESC
-      `
-      : `
-        SELECT p.id
-        FROM publications p
-        ${idSelectionNeedsWorks ? 'INNER JOIN works w ON w.id = p.work_id' : ''}
-        ${whereClause}
-        ORDER BY ${orderClause}
-        LIMIT ? OFFSET ?
-      `;
-    const idSelectionParams = useFilesFastPath ? [limit, offset] : [...params, limit, offset];
-
-    const idPromise = sequelize.query(withTimeout(idSelectionSql), {
-      replacements: idSelectionParams,
-      type: sequelize.QueryTypes.SELECT
-    })
-      .then((selected) => ({ rows: selected, degraded: false }))
+    const idPromise = (useFilesFastPath
+      ? selectFilesIndexPage(limit, offset)
+      : selectPublicationPage({ fromClause, where, params, order, limit, offset }))
+      .then(ids => ({ ids, degraded: false }))
       .catch((pageError) => {
         if (!isStatementTimeout(pageError)) throw pageError;
         logger.warn('Publications list page query exceeded budget; serving empty page', {
-          error: pageError.message, sort: orderClause
+          error: pageError.message, sort: order.sql
         });
-        return { rows: [], degraded: true };
+        return { ids: [], degraded: true };
       });
 
     const [countOutcome, idOutcome] = await Promise.all([countPromise, idPromise]);
     const totalItems = countOutcome.total;
-    let totalIsExact = countOutcome.exact && !ftCapped;
-    const idRows = idOutcome.rows;
     const pageDegraded = idOutcome.degraded;
-    if (pageDegraded) totalIsExact = false;
+    const totalIsExact = countOutcome.exact && !ftCapped && !pageDegraded;
 
-    const pageIds = idRows.map(r => parseInt(r.id, 10)).filter(Number.isFinite);
-    const rows = pageIds.length === 0 ? [] : await sequelize.query(withTimeout(`
+    const pageIds = idOutcome.ids;
+    const loaded = pageIds.length === 0 ? [] : await sequelize.query(withTimeout(`
       SELECT
         ${PUBLICATION_BASE_COLUMNS}
       FROM publications p
@@ -594,28 +628,32 @@ class PublicationsService {
       LEFT JOIN venues v ON v.id = p.venue_id
       LEFT JOIN organizations publisher ON publisher.id = p.publisher_id
       WHERE p.id IN (${pageIds.map(() => '?').join(',')})
-      ORDER BY ${orderClause}
     `), {
       replacements: pageIds,
       type: sequelize.QueryTypes.SELECT
     });
+    const rowsById = new Map(loaded.map(row => [parseInt(row.publication_id, 10), row]));
+    const rows = pageIds.map(id => rowsById.get(id)).filter(Boolean);
 
     const workIds = Array.from(new Set(rows.map(r => r.work_id).filter(Number.isFinite)));
     const pubIds = rows.map(r => parseInt(r.publication_id, 10)).filter(Number.isFinite);
 
-    const [authorsMap, filesMap] = await Promise.all([
+    const degradedBlocks = [];
+    const [authorsMap, fileFlags] = await Promise.all([
       hydrateAuthorsForWorks(workIds),
-      hydrateFilesForPublications(pubIds, 500).catch(() => new Map())
+      hydrateFileFlags(pubIds).catch((filesError) => {
+        degradedBlocks.push('files');
+        logger.warn('Publications list file lookup failed; serving the page uncached', { error: filesError.message });
+        return new Map();
+      })
     ]);
 
     const data = rows.map(row => {
-      const authors = authorsMap.get(row.work_id) || [];
-      row.authors_json = authors;
-      const files = filesMap.get(parseInt(row.publication_id, 10)) || [];
-      row.files_json = files;
-      row.has_files = files.length > 0 ? 1 : 0;
-      row.has_scimag_file = files.some(f => f.scimag_id !== null && f.scimag_id !== undefined) ? 1 : 0;
-      row.has_libgen_file = files.some(f => f.libgen_id !== null && f.libgen_id !== undefined) ? 1 : 0;
+      const flags = fileFlags.get(parseInt(row.publication_id, 10));
+      row.authors_json = authorsMap.get(row.work_id) || [];
+      row.has_files = flags ? 1 : 0;
+      row.has_scimag_file = flags?.has_scimag_file ?? 0;
+      row.has_libgen_file = flags?.has_libgen_file ?? 0;
       return formatPublicationListItem(row);
     });
 
@@ -626,15 +664,16 @@ class PublicationsService {
         engine: (searchTerm || authorFilter || subjectFilter) ? 'Manticore' : 'MariaDB',
         pagination_total_exact: totalIsExact,
         ...(pageDegraded ? { page_degraded: true, note: 'This sort exceeded the statement budget; try a narrower filter or a different sort.' } : {}),
-        ...(ftCapped ? { fulltext_truncated: true, fulltext_work_cap: parseInt(process.env.MANTICORE_PUBLICATIONS_WORK_CAP || '5000', 10) } : {}),
+        ...(ftCapped ? { fulltext_truncated: true, fulltext_work_cap: FULLTEXT_WORK_CAP } : {}),
         ...(queryRevision ? { query_revision: queryRevision } : {}),
         ...(queryRevisionDegraded ? { query_revision_degraded: true } : {}),
         ...(useFilesFastPath ? { has_files_source: 'files_index' } : {}),
+        ...(degradedBlocks.length ? { degraded_blocks: degradedBlocks } : {}),
         elapsed_ms: Date.now() - t0
       }
     };
 
-    if (cacheService.isCacheableResult(result.meta)) {
+    if (cacheService.isCacheableResult(result.meta) && degradedBlocks.length === 0) {
       try {
         await cacheService.set(cacheKey, result, 1800);
       } catch (cacheError) {
@@ -645,105 +684,8 @@ class PublicationsService {
     return result;
   }
 
-  async _fetchCitationsForWork(workId, primaryDoi, options = {}) {
-    const includeCitations = options.includeCitations !== false;
-    const includeReferences = options.includeReferences !== false;
-
-    const incomingRows = includeCitations
-      ? await fetchCitingRows({ workId, dois: [primaryDoi], limit: 100 })
-      : [];
-
-    const outgoingResolvedRows = includeReferences
-      ? await sequelize.query(`
-          SELECT wr.cited_work_id, MIN(wr.citation_type) AS citation_type, MIN(wr.cited_doi) AS cited_doi
-          FROM work_references wr
-          WHERE wr.citing_work_id = ?
-            AND wr.cited_work_id IS NOT NULL
-            AND wr.status = 'RESOLVED'
-          GROUP BY wr.cited_work_id
-          ORDER BY wr.cited_work_id DESC
-          LIMIT 100
-        `, { replacements: [workId], type: sequelize.QueryTypes.SELECT })
-      : [];
-
-    const unresolvedRows = includeReferences
-      ? await sequelize.query(`
-          SELECT wr.cited_doi, wr.status, wr.created_at, wr.resolved_at, wr.citation_type
-          FROM work_references wr
-          WHERE wr.citing_work_id = ?
-            AND wr.status IN ('PENDING', 'FAILED')
-          ORDER BY wr.id DESC
-          LIMIT 100
-        `, { replacements: [workId], type: sequelize.QueryTypes.SELECT })
-      : [];
-
-    const allWorkIds = Array.from(new Set([
-      ...incomingRows.map(r => r.citing_work_id),
-      ...outgoingResolvedRows.map(r => r.cited_work_id)
-    ].filter(Number.isFinite)));
-
-    let workMap = {};
-    if (allWorkIds.length) {
-      const placeholders = allWorkIds.map(() => '?').join(',');
-      const rows = await sequelize.query(`
-        SELECT
-          w.id AS work_id,
-          w.title,
-          p.type AS work_type,
-          p.year,
-          p.doi,
-          p.open_access,
-          v.name AS venue_name,
-          v.abbreviated_name AS venue_abbreviated_name
-        FROM works w
-        ${latestPublicationJoin('p', 'LEFT')}
-        LEFT JOIN venues v ON v.id = p.venue_id
-        WHERE w.id IN (${placeholders})
-      `, { replacements: allWorkIds, type: sequelize.QueryTypes.SELECT });
-      const [authorsMap, countsMap] = await Promise.all([
-        hydrateAuthorsForWorks(allWorkIds, 3),
-        hydrateAuthorCountsByWork(allWorkIds)
-      ]);
-      for (const row of rows) {
-        const authors = authorsMap.get(row.work_id) || [];
-        workMap[row.work_id] = {
-          ...row,
-          authors_count: countsMap.get(row.work_id) ?? countDistinctContributors(authors),
-          authors_string: contributorNames(authors).join('; ') || null
-        };
-      }
-    }
-
-    const projectCitation = (row, idField) => {
-      const wm = workMap[row[idField]] || {};
-      return {
-        work_id: row[idField],
-        title: wm.title || null,
-        type: wm.work_type || null,
-        publication_year: wm.year || null,
-        venue_name: wm.venue_name || wm.venue_abbreviated_name || null,
-        venue_abbreviated_name: wm.venue_abbreviated_name || null,
-        doi: wm.doi || row.cited_doi || null,
-        authors: wm.authors_string || null,
-        authors_count: wm.authors_count || 0,
-        open_access: typeof wm.open_access === 'number' ? Boolean(wm.open_access) : null,
-        citation_type: row.citation_type || 'NEUTRAL',
-        citation_status: row.citation_status || null,
-        citation_context: null
-      };
-    };
-
-    return {
-      cited_by: incomingRows.map(r => projectCitation(r, 'citing_work_id')),
-      references: outgoingResolvedRows.map(r => projectCitation(r, 'cited_work_id')),
-      unresolved_references: unresolvedRows.map(row => ({
-        cited_doi: row.cited_doi || null,
-        status: row.status || 'PENDING',
-        citation_type: row.citation_type || 'NEUTRAL',
-        created_at: row.created_at || null,
-        resolved_at: row.resolved_at || null
-      }))
-    };
+  _fetchCitationsForWork(workId, { includeCitations = true, includeReferences = true } = {}) {
+    return fetchCitationBlocks({ workId, includeCitations, includeReferences });
   }
 }
 

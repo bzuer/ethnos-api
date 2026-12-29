@@ -217,8 +217,9 @@ function formatPublicationDetails(row = {}, extras = {}) {
     subjects
   };
 
+  const id = toOptionalInteger(row.publication_id || row.id);
   return {
-    id: toOptionalInteger(row.publication_id || row.id),
+    id,
     type: normalizeType(row.work_type || row.type),
     identifiers: publicationIdentifiers(row),
     publication_date: row.publication_date || null,
@@ -248,7 +249,8 @@ function formatPublicationDetails(row = {}, extras = {}) {
     citations: extras.citations || null,
     references: extras.references || null,
     created_at: row.created_at || null,
-    updated_at: row.updated_at || null
+    updated_at: row.updated_at || null,
+    _links: id !== null ? { self: `/publications/${id}` } : null
   };
 }
 
@@ -259,7 +261,6 @@ function formatPublicationEntry(row = {}) {
   delete detail.siblings;
   delete detail.citations;
   delete detail.references;
-  detail._links = detail.id !== null ? { self: `/publications/${detail.id}` } : null;
   return detail;
 }
 

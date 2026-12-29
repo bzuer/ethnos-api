@@ -9,16 +9,8 @@ const { visiblePersonSql } = require('../utils/personVisibility');
 
 class AutocompleteService {
     constructor() {
-        this.cachePrefix = 'autocomplete:v4:';
+        this.cachePrefix = 'autocomplete:v5:';
         this.cacheTTL = 3600;
-        this.minQueryLength = 2;
-        this.maxSuggestions = 10;
-
-        this.suggestionTypes = {
-            titles: 'title_suggestions',
-            authors: 'author_suggestions',
-            venues: 'venue_suggestions'
-        };
 
         this.stopWords = new Set([
             'from', 'with', 'that', 'this', 'than', 'them', 'then', 'they',
@@ -33,10 +25,6 @@ class AutocompleteService {
 
 
     async getSuggestions(query, type = 'all', limit = 10) {
-        if (!query || query.length < this.minQueryLength) {
-            return { suggestions: [], type: 'none' };
-        }
-
         const cacheKey = `${this.cachePrefix}${type}:${limit}:${query.toLowerCase()}`;
 
         if (redis.connected) {
@@ -187,6 +175,7 @@ class AutocompleteService {
              FROM authorships a
              INNER JOIN persons p ON p.id = a.person_id
              WHERE a.work_id IN (:ids)
+               AND a.role = 'AUTHOR'
                AND ${visiblePersonSql('p')}
                AND p.preferred_name IS NOT NULL
                AND p.preferred_name != ''

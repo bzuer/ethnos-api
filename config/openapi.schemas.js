@@ -111,11 +111,6 @@ module.exports = {
         "nullable": true,
         "description": "Duplicate of first_author.person_id; null when the first author has no public profile."
       },
-      "first_author_identifiers": {
-        "type": "object",
-        "nullable": true,
-        "description": "Always null on list rows."
-      },
       "cited_by_count": {
         "type": "integer",
         "description": "Incoming citations (works.citation_count)."
@@ -476,53 +471,7 @@ module.exports = {
           "cited_by": {
             "type": "array",
             "items": {
-              "type": "object",
-              "properties": {
-                "work_id": {
-                  "type": "integer"
-                },
-                "title": {
-                  "type": "string",
-                  "nullable": true
-                },
-                "authors": {
-                  "type": "string",
-                  "nullable": true,
-                  "description": "Semicolon-joined author names."
-                },
-                "publication_year": {
-                  "type": "integer",
-                  "nullable": true
-                },
-                "venue_name": {
-                  "type": "string",
-                  "nullable": true
-                },
-                "venue_abbreviated_name": {
-                  "type": "string",
-                  "nullable": true
-                },
-                "open_access": {
-                  "type": "boolean",
-                  "nullable": true
-                },
-                "citation_type": {
-                  "type": "string",
-                  "description": "Default NEUTRAL."
-                },
-                "citation_status": {
-                  "type": "string",
-                  "enum": [
-                    "RESOLVED",
-                    "PENDING",
-                    "FAILED"
-                  ]
-                },
-                "citation_context": {
-                  "type": "string",
-                  "nullable": true
-                }
-              }
+              "$ref": "#/components/schemas/PublicationCitationRow"
             },
             "description": "Works citing this one (<=100); null when include_citations is false/0/no.",
             "nullable": true
@@ -530,47 +479,7 @@ module.exports = {
           "references": {
             "type": "array",
             "items": {
-              "type": "object",
-              "properties": {
-                "work_id": {
-                  "type": "integer"
-                },
-                "title": {
-                  "type": "string",
-                  "nullable": true
-                },
-                "authors": {
-                  "type": "string",
-                  "nullable": true
-                },
-                "publication_year": {
-                  "type": "integer",
-                  "nullable": true
-                },
-                "venue_name": {
-                  "type": "string",
-                  "nullable": true
-                },
-                "venue_abbreviated_name": {
-                  "type": "string",
-                  "nullable": true
-                },
-                "doi": {
-                  "type": "string",
-                  "nullable": true
-                },
-                "open_access": {
-                  "type": "boolean",
-                  "nullable": true
-                },
-                "citation_type": {
-                  "type": "string"
-                },
-                "citation_context": {
-                  "type": "string",
-                  "nullable": true
-                }
-              }
+              "$ref": "#/components/schemas/PublicationCitationRow"
             },
             "description": "Resolved outgoing references (<=100); null when include_references is false/0/no.",
             "nullable": true
@@ -1588,14 +1497,14 @@ module.exports = {
         "properties": {
           "type": {
             "type": "string",
-            "nullable": true,
+            "nullable": false,
             "enum": [
               "POSITIVE",
               "NEUTRAL",
               "NEGATIVE",
               "SELF"
             ],
-            "description": "Aggregated citation type (MIN over edges)."
+            "description": "Aggregated citation type (MIN over edges). An untyped edge (NULL citation_type) counts as NEUTRAL."
           },
           "status": {
             "type": "string",
@@ -1688,13 +1597,14 @@ module.exports = {
               "properties": {
                 "type": {
                   "type": "string",
-                  "nullable": true,
+                  "nullable": false,
                   "enum": [
                     "POSITIVE",
                     "NEUTRAL",
                     "NEGATIVE",
                     "SELF"
-                  ]
+                  ],
+                  "description": "An untyped edge counts as NEUTRAL."
                 },
                 "context": {
                   "type": "string",
@@ -1867,7 +1777,7 @@ module.exports = {
           },
           "citation_types": {
             "type": "object",
-            "description": "Breakdown of citing edges by citation type. Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
+            "description": "Citing works by citation type; untyped edges count as neutral, so the types sum to total_citations_received.",
             "properties": {
               "positive": {
                 "type": "integer"
@@ -1936,7 +1846,7 @@ module.exports = {
               "recent",
               "historical"
             ],
-            "description": "current = latest citation is this year or later; recent = within the last 2 years; historical = older or no citations. Null when meta.degraded_blocks is present (the citing works could not be read within the budget).",
+            "description": "current = latest citation is this year or later; recent = within the last 2 years; historical = older or no citations. Null when meta.degraded_blocks is present (the citing works could not be read within the budget). Null when no citing work has a usable year, or when meta.degraded_blocks is present.",
             "nullable": true
           }
         }
@@ -2096,13 +2006,14 @@ module.exports = {
             },
             "citation_type": {
               "type": "string",
-              "nullable": true,
+              "nullable": false,
               "enum": [
                 "POSITIVE",
                 "NEUTRAL",
                 "NEGATIVE",
                 "SELF"
-              ]
+              ],
+              "description": "Never null: an untyped edge is NEUTRAL."
             },
             "source_year": {
               "type": "integer",
@@ -2670,7 +2581,7 @@ module.exports = {
   },
   "PublicationCitationRow": {
     "type": "object",
-    "description": "A citing/cited resolved work row.",
+    "description": "A citing or referenced work, matched by work link or by any DOI of the parent work; the same row on /works/{id} and /publications/{id}.",
     "properties": {
       "work_id": {
         "type": "integer"
@@ -2715,12 +2626,19 @@ module.exports = {
       },
       "citation_type": {
         "type": "string",
-        "description": "e.g. NEUTRAL."
+        "description": "Citation type of the edge; an untyped edge (NULL citation_type) is NEUTRAL.",
+        "nullable": false,
+        "enum": [
+          "POSITIVE",
+          "NEUTRAL",
+          "NEGATIVE",
+          "SELF"
+        ]
       },
       "citation_status": {
         "type": "string",
         "nullable": true,
-        "description": "RESOLVED | PENDING | FAILED | null."
+        "description": "RESOLVED | PENDING | FAILED on citations; always RESOLVED on references."
       },
       "citation_context": {
         "type": "string",
@@ -2881,7 +2799,7 @@ module.exports = {
       "citations": {
         "type": "array",
         "nullable": true,
-        "description": "Works citing the parent work; null when include_citations is false/0/no (independent of include_references).",
+        "description": "Works citing the parent work; null when include_citations is false/0/no (independent of include_references); empty and named in meta.degraded_blocks when the read failed.",
         "items": {
           "$ref": "#/components/schemas/PublicationCitationRow"
         }
@@ -2889,7 +2807,7 @@ module.exports = {
       "references": {
         "type": "object",
         "nullable": true,
-        "description": "References of the parent work; null when include_references is false/0/no (independent of include_citations).",
+        "description": "References of the parent work; null when include_references is false/0/no (independent of include_citations). Empty ([] / {resolved:[],unresolved:[]}) and named in meta.degraded_blocks when the read failed.",
         "properties": {
           "resolved": {
             "type": "array",
@@ -2914,6 +2832,15 @@ module.exports = {
         "type": "string",
         "format": "date-time",
         "nullable": true
+      },
+      "_links": {
+        "type": "object",
+        "properties": {
+          "self": {
+            "type": "string",
+            "example": "/publications/1124210777"
+          }
+        }
       }
     }
   },
@@ -2952,7 +2879,7 @@ module.exports = {
       },
       "identifiers": {
         "type": "object",
-        "description": "Person identifiers (the only place identifiers appear). orcid is populated on every path; lattes_id/scopus_id only on /persons/{id}; wikidata_id/openalex_id/url have no source column and are always null.",
+        "description": "Person identifiers (the only place identifiers appear). orcid, lattes_id and scopus_id are read on every path (list, signature, search, detail, /signatures/{id}/persons); wikidata_id/openalex_id/url have no source column and are always null.",
         "properties": {
           "orcid": {
             "type": "string",
@@ -3039,7 +2966,7 @@ module.exports = {
       },
       "identifiers": {
         "type": "object",
-        "description": "Person identifiers (the only place identifiers appear). orcid is populated on every path; lattes_id/scopus_id only on /persons/{id}; wikidata_id/openalex_id/url have no source column and are always null.",
+        "description": "Person identifiers (the only place identifiers appear). orcid, lattes_id and scopus_id are read on every path (list, signature, search, detail, /signatures/{id}/persons); wikidata_id/openalex_id/url have no source column and are always null.",
         "properties": {
           "orcid": {
             "type": "string",
@@ -3086,7 +3013,7 @@ module.exports = {
       "primary_affiliation": {
         "type": "object",
         "nullable": true,
-        "description": "Most-frequent affiliated organization (compact; NOT a full Organization). Null when no affiliation.",
+        "description": "Organization attached to most of the person's works (distinct works; ties by the lower organization id). Null when the block failed (named in meta.degraded_blocks) or no affiliation is known.",
         "properties": {
           "id": {
             "type": "integer"
@@ -3156,7 +3083,7 @@ module.exports = {
       },
       "subject_expertise": {
         "type": "array",
-        "description": "Top 10 subjects by works_count.",
+        "description": "Top 10 subjects by works_count. Empty and named in meta.degraded_blocks when the block failed.",
         "items": {
           "type": "object",
           "properties": {
@@ -3179,7 +3106,7 @@ module.exports = {
       },
       "top_collaborators": {
         "type": "array",
-        "description": "Top 10 collaborators by shared works.",
+        "description": "Top 10 collaborators by shared works; ties by person id. Empty and named in meta.degraded_blocks when the block failed.",
         "items": {
           "type": "object",
           "properties": {
@@ -3614,7 +3541,7 @@ module.exports = {
   },
   "PersonNetwork": {
     "type": "object",
-    "description": "Co-authorship ego-network for /persons/{id}/network. Nodes are keyed by stringified person-id (map, not array); edges are undirected co-authorship links with shared-work weight >= 2. Capped at 120 nodes with a per-node fan-out of 20 direct collaborators.",
+    "description": "Co-authorship ego-network for /persons/{id}/network. Nodes are keyed by stringified person-id (map, not array); edges are undirected co-authorship links with shared-work weight >= 2. Capped at 120 nodes with a per-node fan-out of 20 direct collaborators. Each person contributes its strongest new links (weight DESC, then person id), at most 20. All levels share a 3.5 s statement budget; a network cut short is flagged by meta.network_truncated and meta.depth_reached and is not cached.",
     "properties": {
       "central_person_id": {
         "type": "integer",
@@ -3785,6 +3712,11 @@ module.exports = {
         "type": "integer",
         "nullable": true,
         "description": "Last year of coverage; may hold a future/garbage year from source data."
+      },
+      "first_publish_year": {
+        "type": "integer",
+        "nullable": true,
+        "description": "Catalogue first publish year (venues.first_publish_year); set on source books, null elsewhere."
       },
       "works_count": {
         "type": "integer",
@@ -4185,7 +4117,7 @@ module.exports = {
           },
           "top_authors": {
             "type": "array",
-            "description": "Top contributors in the venue (gated by include_top_authors; up to 10), ordered by works_count DESC, best_position ASC, person_id ASC.",
+            "description": "Top contributors in the venue (gated by include_top_authors; up to 10), Ordered by works_count DESC, best_position ASC (nulls last), person_id ASC.",
             "items": {
               "type": "object",
               "properties": {
@@ -4202,7 +4134,8 @@ module.exports = {
                 },
                 "best_position": {
                   "type": "integer",
-                  "nullable": true
+                  "nullable": true,
+                  "description": "Best position held as AUTHOR in the venue; null when the person only edited or translated there."
                 },
                 "is_corresponding": {
                   "type": "boolean",
@@ -4733,7 +4666,7 @@ module.exports = {
       },
       "relevance": {
         "type": "number",
-        "description": "Natural-language name relevance, 0 for acronym-only matches; informational: rows are ordered acronym_exact, name_exact, publication_count DESC, relevance DESC, id."
+        "description": "Present only when rows are ordered by relevance (a search without sort_by, or sort_by=relevance). Natural-language name relevance, 0 for acronym-only matches; informational: rows are ordered acronym_exact, name_exact, publication_count DESC, relevance DESC, id."
       }
     }
   },
@@ -4927,28 +4860,34 @@ module.exports = {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/OrganizationRelationshipRef"
-            }
+            },
+            "description": "At most 200 organizations, ordered by name then id."
           },
           "children": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/OrganizationRelationshipRef"
-            }
+            },
+            "description": "At most 200 organizations, ordered by name then id."
           },
           "related": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/OrganizationRelationshipRef"
-            }
+            },
+            "description": "At most 200 organizations, ordered by name then id."
           },
           "parents_count": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Full total; above the list length when the list was cut at 200."
           },
           "children_count": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Full total; above the list length when the list was cut at 200."
           },
           "related_count": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Full total; above the list length when the list was cut at 200."
           }
         }
       },
@@ -5058,7 +4997,7 @@ module.exports = {
   },
   "AffiliatedWork": {
     "type": "object",
-    "description": "A work row from /institutions/{id}/works, /institutions/{id}/funded-works, and OrganizationDetail.recent_works. grant_number is always present as a key: null on the affiliation surface, populated (where recorded) on funded-works. The displayed publication is, among those matching the publication filters, the one with a DOI first, then the latest year, then the highest id.",
+    "description": "A work row from /institutions/{id}/works, /institutions/{id}/funded-works, and OrganizationDetail.recent_works. grant_number and grant_numbers appear only on /institutions/{id}/funded-works. The displayed publication is, among those matching the publication filters, the one with a DOI first, then the latest year, then the highest id.",
     "properties": {
       "id": {
         "type": "integer",
@@ -5093,10 +5032,13 @@ module.exports = {
       },
       "open_access": {
         "type": "boolean",
-        "description": "Open-access flag of the shown publication."
+        "description": "Null when the work has no shown publication.",
+        "nullable": true
       },
       "peer_reviewed": {
-        "type": "boolean"
+        "type": "boolean",
+        "nullable": true,
+        "description": "Null when the work has no shown publication."
       },
       "cited_by_count": {
         "type": "integer",
@@ -5136,10 +5078,14 @@ module.exports = {
             "nullable": true
           },
           "open_access": {
-            "type": "boolean"
+            "type": "boolean",
+            "nullable": true,
+            "description": "Null when the work has no shown publication."
           },
           "peer_reviewed": {
-            "type": "boolean"
+            "type": "boolean",
+            "nullable": true,
+            "description": "Null when the work has no shown publication."
           }
         }
       },
@@ -5184,7 +5130,7 @@ module.exports = {
           "author_string": {
             "type": "string",
             "nullable": true,
-            "description": "'; '-joined preferred names of all hydrated authors."
+            "description": "'; '-joined names of the first 20 distinct contributors (role rank, position)."
           },
           "authors_preview": {
             "type": "array",
@@ -7176,11 +7122,11 @@ module.exports = {
       },
       "linked_signatures": {
         "type": "integer",
-        "description": "Distinct signatures referenced by at least one persons.signature_id."
+        "description": "Distinct signatures carried by at least one person with a public profile."
       },
       "unlinked_signatures": {
         "type": "integer",
-        "description": "total_signatures minus linked_signatures."
+        "description": "total_signatures minus linked_signatures: signatures whose /signatures/{id} reports persons_count 0 because every person carrying them lacks a public profile."
       }
     }
   },
@@ -7283,7 +7229,7 @@ module.exports = {
       "name_signature": {
         "type": "string",
         "nullable": true,
-        "description": "Signature form of the name; often null."
+        "description": "The signature itself (signatures.signature), as on GET /persons."
       },
       "identifiers": {
         "type": "object",
@@ -7312,7 +7258,8 @@ module.exports = {
             "type": "string",
             "nullable": true
           }
-        }
+        },
+        "description": "Person identifiers (the only place identifiers appear). orcid, lattes_id and scopus_id are read on every path (list, signature, search, detail, /signatures/{id}/persons); wikidata_id/openalex_id/url have no source column and are always null."
       },
       "is_verified": {
         "type": "boolean"

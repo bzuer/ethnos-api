@@ -2,7 +2,7 @@
 
 The publications domain exposes individual *published instances* of a work: one row per `publications` record (`publications.id`), carrying its own type, DOI, venue, publisher, dates, identifiers, files and citation counts. A single [work](./works.md) is a multi-manifestation record and may own several publications (e.g. a `PREPRINT` and an `ARTICLE`), which appear as `siblings` of one another. The read path is `publications p INNER JOIN works w LEFT JOIN venues v LEFT JOIN organizations publisher`. The corpus holds 7,615,582 publications (measured 2026-12-17).
 
-Filter routing: the full-text filters (`q`/`search`, `author`, `subject`) resolve matching work ids through **Manticore** and then keep `p.work_id IN (…)`; the `venue`/`venue_name` filter matches venue names through MariaDB `ft_venues_search`; every other filter hits a B-tree index directly.
+Filter routing: the full-text filters (`q`/`search`, `author`, `subject`) resolve matching work ids through **Manticore**, which also applies `type`, `language`, the years, `open_access`, `peer_reviewed` and the citation bounds to the works (a work qualifies when any of its publications does), and then keep `p.work_id IN (…)`; the `venue`/`venue_name` filter matches venue names through MariaDB `ft_venues_search`; every filter is then checked per publication on B-tree indexes.
 
 This chapter assumes you have read [../00-conventions.md](../00-conventions.md) for the response envelope, `page`/`limit` and `offset`/`limit` pagination, auth/rate-limit rules, error codes, boolean/date normalization, the shared `meta` flags and the citation/sort query params. Related: [./works.md](./works.md) (the parent entity), [./venues.md](./venues.md), [./institutions.md](./institutions.md) (publishers are `organizations`).
 
@@ -19,10 +19,10 @@ List publications, paginated. No auth. `meta.engine` is `"Manticore"` whenever a
 | `page` | integer | 1 | ≥ 1 | 1-based page; ignored when `offset` is given. |
 | `limit` | integer | 10 | 1..100 (400 outside) | rows per page. |
 | `offset` | integer | 0 | ≥ 0 | rows to skip, served exactly as given and echoed in `meta.pagination_extras.offset`. |
-| `q` | string | — | 2..200 chars after trimming (400 otherwise) | Manticore full-text over the parent work's title, subtitle, abstract, authors, subjects and venue. |
-| `search` | string | — | 2..200 chars | alias of `q`, validated the same way. |
-| `author` | string | — | ≤ 255 chars | Manticore authors filter; AND semantics across words. |
-| `subject` | string | — | ≤ 255 chars | Manticore subjects filter. |
+| `q` | string | — | 2..200 chars after trimming, with at least one word of two or more letters or digits (400 otherwise: `q=!!`, `q=a b`) | Manticore full-text over the parent work's title, subtitle, abstract, authors, subjects and venue. |
+| `search` | string | — | as `q` | alias of `q`, validated the same way. |
+| `author` | string | — | 2..255 chars, with a searchable word (400 otherwise) | Manticore authors filter (AUTHOR-role contributors); AND semantics across words. |
+| `subject` | string | — | 2..255 chars, with a searchable word (400 otherwise) | Manticore subjects filter. |
 | `type` | string | — | `ARTICLE`, `BOOK`, `CHAPTER`, `THESIS`, `CONFERENCE`, `CONFERENCE_PAPER`, `REPORT`, `DATASET`, `PREPRINT`, `REVIEW`, `EDITORIAL`, `OTHER` (case-insensitive) | exact `p.type`. Any other value is a **400 `VALIDATION_ERROR`**. |
 | `language` | string | — | 2..5 chars, ISO 639-1 | `w.language = ?` (the work's language). |
 | `year_from` | integer | — | ≥ 1000 | inclusive `p.year >= ?`. |
@@ -30,12 +30,12 @@ List publications, paginated. No auth. `meta.engine` is `"Manticore"` whenever a
 | `open_access` | boolean | — | `1/0/true/false` | `p.open_access`. |
 | `peer_reviewed` | boolean | — | `1/0/true/false` | `p.peer_reviewed`. Every publication is currently flagged peer-reviewed, so `false` returns an empty, exact page. |
 | `has_files` | boolean | — | `1/0/true/false` | keep only publications with (or without) attached files — see *has_files* below. |
-| `venue` | string | — | 2..255 chars | word match against venue name and abbreviation via MariaDB `ft_venues_search` (boolean mode, every word required). |
+| `venue` | string | — | 2..255 chars | word match against venue name and abbreviation via MariaDB `ft_venues_search` (boolean mode, every word required). Punctuation separates words; words under 3 characters and the InnoDB stopwords (`de`, `la`, `of`, `the`, …) are not required, so `Revista de Antropologia` matches like `Revista Antropologia` (13,739 publications, 2026-12-29); a value with no other word (`de la`) matches nothing. |
 | `venue_name` | string | — | 2..255 chars | alias of `venue`, validated the same way. |
 | `venue_id` | integer | — | ≥ 1 | exact `p.venue_id`. |
 | `publisher_id` | integer | — | ≥ 1 | exact `p.publisher_id`. |
 | `work_id` | integer | — | ≥ 1 | the publications of one work (its manifestations). |
-| `doi` | string | — | ≤ 255 chars | exact DOI lookup; `https://doi.org/` / `doi:` prefixes are stripped and case is ignored. |
+| `doi` | string | — | ≤ 255 chars | exact DOI lookup; `https://doi.org/` / `doi:` prefixes are stripped and case is ignored. A value that is only a prefix (`doi:`, `https://doi.org/`) matches nothing. |
 | `cited_by_min` / `cited_by_max` | integer | — | ≥ 0 | inclusive bounds on `p.citation_count` (an exact mirror of the parent work's `works.citation_count`). Aliases `citation_count_min` / `citation_count_max`. |
 | `sort_by` | string | `p.id DESC` | `cited_by_count`, `citation_count`, `references_count`, `reference_count`, `publication_year`, `year`, `id`, `publication_id`, `relevance` (camelCase `sortBy` also accepted) | primary sort key, see below. |
 | `sort_order` | string | `DESC` | `ASC`/`DESC`, case-insensitive (alias `sortOrder`) | sort direction. |
@@ -43,9 +43,9 @@ List publications, paginated. No auth. `meta.engine` is `"Manticore"` whenever a
 
 Sort resolution:
 
-- `cited_by_count` (`citation_count`) → `p.citation_count <dir>, p.id <dir>`; `references_count` (`reference_count`) → `p.reference_count <dir>, p.id <dir>`; `publication_year` (`year`) → `p.year <dir>, p.id DESC`; `id` (`publication_id`) → `p.id <dir>`.
+- `cited_by_count` (`citation_count`) → `p.citation_count <dir>, p.id <dir>`; `references_count` (`reference_count`) → `p.reference_count <dir>, p.id <dir>`; `publication_year` (`year`) → `p.year <dir>, p.id <dir>`; `id` (`publication_id`) → `p.id <dir>`. Every order walks an index (the year sort used `p.id DESC` as tie-break until 2026-12-29, which forced a filesort: 1.75 s for an ascending page at offset 500,000, 6.3 s with `type=ARTICLE`; now 0.04 s and 0.01 s).
 - Without `sort_by` the order is `p.id DESC` (newest publication record first). **`sort_by=relevance` is accepted but behaves like the default** — publications are never ordered by full-text relevance, even with `q`.
-- Ascending `publication_year` lists publications with no date first; descending starts with out-of-range future years present in the source data.
+- Publications with no year (3,956 on 2026-12-29) come last in both directions: an ascending page reads the dated publications first and continues into the undated ones by id. Descending starts with out-of-range future years present in the source data.
 
 **has_files**
 
@@ -206,9 +206,10 @@ A capped full-text query (`GET /publications?q=ritual`) reports `"meta": { "engi
 - `pagination.total` is exact (`meta.pagination_total_exact: true`) when its count finishes inside a 2 s budget. Measured 2026-10-14: `type=ARTICLE` → 7,055,450, `type=BOOK` → 396,140, `year_from=2015&year_to=2020` → 1,391,184, `language=pt` → 292,206, `venue=journal` → 1,913,840, `cited_by_min=50` → 53,459.
 - It is the corpus total counted hourly in the background (7,507,204 on 2026-12-18) with `pagination_total_exact: false` on the unfiltered listing and whenever the count exceeds its budget (e.g. `has_files=false` alone). That fallback is the whole-corpus figure, not an approximation of the filtered set; treat `false` as "no usable total" and stop paging when `data.length < limit`.
 - Count outcomes are cached per filter set (an estimate for 10 minutes, an exact count for 1 hour), so only the first request for a filter waits on the count; its other pages and sorts reuse it.
-- **Full-text cap.** `q`/`author`/`subject` keep at most the first 5,000 matching works by relevance (`MANTICORE_PUBLICATIONS_WORK_CAP`). When the cap is hit the response sets `meta.fulltext_truncated: true`, `meta.fulltext_work_cap: 5000` and `pagination_total_exact: false`: the total counts the publications of those 5,000 works only (`q=ritual` → 4,976 publications, while 53,180 works match on `/works?q=ritual`). Below the cap the total is exact.
+- **Full-text cap.** `q`/`author`/`subject` keep at most the first 5,000 matching works by relevance (`MANTICORE_PUBLICATIONS_WORK_CAP`), after Manticore has applied `type`, `language`, the years, `open_access`, `peer_reviewed` and the citation bounds (until 2026-12-29 the cap came first: `q=history&type=PREPRINT` answered 0 rows, now 255 publications; `q=ritual&year_from=2024&year_to=2024` 315, now 3,082). When the cap is hit the response sets `meta.fulltext_truncated: true`, `meta.fulltext_work_cap: 5000` and `pagination_total_exact: false`: the total counts the publications of those 5,000 works only (`q=ritual` → 4,976 publications, while 53,180 works match on `/works?q=ritual`). Below the cap the total is exact.
 - **Query revision.** When `q`/`author`/`subject` match no work, misspelled terms are corrected (and, failing that, the conflicting `q` term dropped) exactly as on [`/works`](./works.md#get-works), and `meta.query_revision` describes the revised query: `q=lkuiz fernando dias duarte` → 54 publications of the 56 works of `luiz fernando dias duarte`. Here `revised_total` counts matching works (capped at 5,000), not publications. Unlike `/works`, there is no first-page suggestion. A revision that could not complete sets `meta.query_revision_degraded: true` and the page is not cached. See [search › Query revision](./search.md#query-revision-typo-tolerance).
 - If the id selection exceeds its statement budget the page degrades to `data: []` with `meta.page_degraded: true`, a `meta.note` and `pagination_total_exact: false` instead of failing. A degraded page is not cached (until 2026-11-01 it was, for 30 minutes).
+- `has_files` / `has_scimag_file` / `has_libgen_file` are read per publication (one grouped row each). If that lookup fails, they read false on every row, `meta.degraded_blocks: ["files"]` is set and the page is not cached (until 2026-12-29 the failure was silent and cached for 30 minutes, and a page with more than 500 file rows could read false for its last publications).
 - Invalid `sort_by`, `limit` outside 1..100, a non-integer id filter, etc. → 400 `VALIDATION_ERROR` with the express-validator `errors[]` array.
 
 ---
@@ -320,7 +321,7 @@ GET /publications/1127609346?include_citations=false&include_references=false
           "authors_count": 2,
           "open_access": false,
           "citation_type": "NEUTRAL",
-          "citation_status": null,
+          "citation_status": "RESOLVED",
           "citation_context": null
         }
         // ... (47 total)
@@ -371,6 +372,7 @@ A multi-manifestation example: `GET /publications/1124210777` answers `"type": "
 | `citations` | array \| null | works citing the parent work, capped at 100; `[]` if none; `null` when `include_citations` is disabled. |
 | `references` | object \| null | the parent work's outgoing references `{ resolved[], unresolved[] }`, each capped at 100; `null` when `include_references` is disabled. |
 | `created_at` / `updated_at` | string(date-time) \| null | publication record timestamps. |
+| `_links.self` | string | `/publications/{id}` (added 2026-12-29; the DOI resolver returns it too). |
 
 **`files[]` items:**
 
@@ -430,7 +432,7 @@ A multi-manifestation example: `GET /publications/1124210777` answers `"type": "
 | `authors_count` | int | distinct contributors of the whole work (not capped at 3). |
 | `open_access` | bool \| null | |
 | `citation_type` | string | default `NEUTRAL`. |
-| `citation_status` | string \| null | `RESOLVED` \| `PENDING` \| `FAILED` on citations; null on references. |
+| `citation_status` | string \| null | `RESOLVED` \| `PENDING` \| `FAILED` on citations; always `RESOLVED` on references (a reference row exists only when the cited work is in the database). Citations are matched by work link or by any DOI of the parent work, as on `/works/{id}` (one helper, `fetchCitationBlocks`, builds both pages since 2026-12-29). |
 | `citation_context` | string \| null | currently always null. |
 
 **`references.unresolved[]` items** (references whose cited work is not in the corpus yet):
@@ -487,7 +489,7 @@ The reviewed book's own publication (`GET /publications/1128490006`, `type: "BOO
 - `citations` and `references` describe the **parent work**, so every manifestation of a work shows the same lists.
 - `files[]` and the `has_*` flags are read live from the `files` table; if that read fails the service logs it and returns an empty file list rather than failing the request.
 - For the work-level file roll-up, the venues roll-up and per-work metrics use [`GET /works/{id}`](./works.md); this endpoint is publication-scoped.
-- Every database statement is bounded (4.5 s); a detail request that exceeds it answers 503 `REQUEST_TIMEOUT` and can be retried. If one block fails (`citations`, `files`, `review_relations`, `siblings`), the rest is served, the block is empty and named in `meta.degraded_blocks`, and the response is not cached, so a retry can be complete.
+- Every database statement is bounded (4.5 s); a detail request that exceeds it answers 503 `REQUEST_TIMEOUT` and can be retried. If one block fails (`citations`, `references`, `files`, `review_relations`, `siblings`), the rest is served, the block is empty (`citations: []`, `references: { resolved: [], unresolved: [] }`) and named in `meta.degraded_blocks`, and the response is not cached, so a retry can be complete. A block turned off with `include_*=false` stays `null` and is never reported. Until 2026-12-29 a failed citation read nulled both blocks and named only `citations`.
 
 ---
 

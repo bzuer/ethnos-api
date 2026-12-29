@@ -6,8 +6,8 @@ const { commonValidations } = require('../middleware/validation');
 const { logger } = require('../middleware/errorHandler');
 const { createPagination, normalizePagination } = require('../utils/pagination');
 const { ERROR_CODES } = require('../utils/responseBuilder');
+const { WORK_TYPES, searchableTerm } = require('../utils/queryValidators');
 
-const WORK_TYPES = ['ARTICLE', 'BOOK', 'CHAPTER', 'THESIS', 'CONFERENCE', 'CONFERENCE_PAPER', 'REPORT', 'DATASET', 'PREPRINT', 'REVIEW', 'EDITORIAL', 'OTHER'];
 const MAX_YEAR = new Date().getFullYear() + 1;
 
 const toBooleanParam = (value) => {
@@ -18,6 +18,7 @@ const toBooleanParam = (value) => {
 
 const validateWorksSearch = [
   commonValidations.optionalSearchText('q'),
+  searchableTerm('q'),
   ...commonValidations.pagination,
   query('type')
     .optional({ values: 'falsy' })
@@ -40,10 +41,12 @@ const validateWorksSearch = [
     .optional({ values: 'falsy' })
     .isLength({ min: 2, max: 255 })
     .withMessage('venue_name must have between 2 and 255 characters'),
+  searchableTerm('venue_name'),
   query('venue')
     .optional({ values: 'falsy' })
     .isLength({ min: 2, max: 255 })
     .withMessage('venue must have between 2 and 255 characters'),
+  searchableTerm('venue'),
   query('year_from')
     .optional({ values: 'falsy' })
     .isInt({ min: 1000, max: MAX_YEAR })
@@ -58,10 +61,12 @@ const validateWorksSearch = [
     .optional({ values: 'falsy' })
     .isLength({ min: 2, max: 255 })
     .withMessage('author must have between 2 and 255 characters'),
+  searchableTerm('author'),
   query('subject')
     .optional({ values: 'falsy' })
     .isLength({ min: 2, max: 255 })
     .withMessage('subject must have between 2 and 255 characters'),
+  searchableTerm('subject'),
   query('cited_by_min')
     .optional({ values: 'falsy' })
     .isInt({ min: 0 })
@@ -94,7 +99,10 @@ const validateWorksSearch = [
  *     description: >-
  *       Works search. With a text term (`q`, `author`, `subject` or `venue`/`venue_name`)
  *       it runs on Manticore over (title, subtitle, abstract, authors, subjects, venue),
- *       defaults to relevance order and reports an exact Manticore count. Without a text
+ *       defaults to relevance order and reports the Manticore count (exact unless Manticore
+ *       cut it short at its query time limit, then a lower bound with
+ *       `meta.pagination_total_exact=false`). A text term without any word of two or more
+ *       letters or digits (`q=!!`, `q=a b`) is a 400. Without a text
  *       term it is the MariaDB `/works` browse (default order `id DESC`; the count has a
  *       2 s budget and falls back to the corpus estimate with
  *       `meta.pagination_total_exact=false`). Query text is literal: only letters, digits,
@@ -102,7 +110,8 @@ const validateWorksSearch = [
  *       or wildcards) and every term is required. The `authors` field holds AUTHOR-role
  *       contributors only. Pages beyond the first 100,000 full-text matches return 400.
  *       Each row shows one publication among those matching the filters: the one with a DOI
- *       first, then the latest year, then the highest id. Requests with `q`
+ *       first, then the latest year, then the highest id. With a text term, a
+ *       `publication_year` sort puts works without a year last in both directions. Requests with `q`
  *       are recorded for /search/popular.
  *       When a text query matches nothing, misspelled terms are corrected against the
  *       Manticore dictionary and, failing that, the `q` term that conflicts with the others is
@@ -116,7 +125,7 @@ const validateWorksSearch = [
  *       - name: q
  *         in: query
  *         required: false
- *         description: Free-text query (2-200 characters after trimming). Optional.
+ *         description: Free-text query (2-200 characters after trimming, with at least one word of two or more letters or digits). Optional.
  *         schema:
  *           type: string
  *           minLength: 2
@@ -251,7 +260,9 @@ const validateWorksSearch = [
  *                           example: any_publication
  *                         pagination_total_exact:
  *                           type: boolean
- *                           description: False when the browse-path count fell back to the corpus estimate.
+ *                           description: >-
+ *                             False when the browse-path count fell back to the corpus estimate, or when
+ *                             Manticore cut a full-text count short (the total is then a lower bound).
  *                         page_degraded:
  *                           type: boolean
  *                           description: Present (true) when the browse-path page query exceeded its statement budget and `data` is empty.
@@ -292,7 +303,7 @@ router.get('/works', validateWorksSearch, searchController.searchWorks);
  *       - name: q
  *         in: query
  *         required: true
- *         description: Search query (2-200 characters after trimming).
+ *         description: Search query (2-200 characters after trimming, with at least one word of two or more letters or digits).
  *         schema:
  *           type: string
  *           minLength: 2
@@ -332,6 +343,7 @@ router.get('/works', validateWorksSearch, searchController.searchWorks);
  */
 router.get('/global', [
   ...commonValidations.searchQuery,
+  searchableTerm('q'),
   query('limit')
     .optional({ values: 'falsy' })
     .isInt({ min: 1, max: 20 })
@@ -363,7 +375,7 @@ router.get('/global', [
  *       - name: q
  *         in: query
  *         required: true
- *         description: Person name query (2-200 characters after trimming).
+ *         description: Person name query (2-200 characters after trimming, with at least one word of two or more letters or digits).
  *         schema:
  *           type: string
  *           minLength: 2
@@ -412,6 +424,7 @@ router.get('/global', [
  */
 router.get('/persons', [
   ...commonValidations.searchQuery,
+  searchableTerm('q'),
   ...commonValidations.pagination,
   query('verified')
     .optional({ values: 'falsy' })
@@ -442,7 +455,7 @@ router.get('/persons', [
  *       - name: q
  *         in: query
  *         required: false
- *         description: Free-text query (2-200 characters after trimming). Optional.
+ *         description: Free-text query (2-200 characters after trimming, with at least one word of two or more letters or digits). Optional.
  *         schema:
  *           type: string
  *           minLength: 2
@@ -790,9 +803,11 @@ const autocompleteService = require('../services/autocomplete.service');
  *       Each kind is searched in its own Manticore field (titles, author names, venue
  *       names) with the last term matched as a prefix (from 3 characters) and earlier
  *       terms as whole words; the most-cited matching works are hydrated from MariaDB.
- *       Author and venue suggestions contain every typed term. Author and venue
+ *       Author and venue suggestions contain every typed term; author suggestions are
+ *       AUTHOR-role contributors, like the Manticore `authors` field. Author and venue
  *       `work_count` counts works among the sampled matches (the top `limit` x 5 by
- *       citations), not the total. For a query shorter than 2 characters (or absent)
+ *       citations for a single kind; with `type=all`, ceil(`limit` / 3) x 5 per kind),
+ *       not the total. For a query shorter than 2 characters (or absent)
  *       the endpoint still returns HTTP 200 but with the reduced shape
  *       `data: { suggestions: [], message: "Query too short" }` (no
  *       `query`/`type`/`count`/`generated_at`, and `meta.engine` absent). Requests are
@@ -916,7 +931,7 @@ router.get('/autocomplete', [
  *       non-empty `q` and every /search/global request appends its query (trimmed,
  *       lower-cased, whole string) to the Redis list `search_analytics:YYYY-MM-DD`
  *       (UTC date; newest 5000 entries kept per day, 30-day expiry). The endpoint counts
- *       identical queries over the newest 2000 entries of each of the last 7 days, sorts
+ *       identical queries over every retained entry of each of the last 7 days, sorts
  *       by frequency then alphabetically, and caches the top 50 for 600 s. Without Redis
  *       the list is empty.
  *     parameters:

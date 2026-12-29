@@ -117,4 +117,4 @@ const fetchReviewRelations = async ({ workId, publicationId = null }) => {
   }
 };
 
-module.exports = { fetchReviewRelations, REVIEW_RELATIONS_CAP };
+module.exports = { fetchReviewRelations };

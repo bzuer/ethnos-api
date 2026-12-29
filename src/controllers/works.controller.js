@@ -136,7 +136,7 @@ class WorksController {
     try {
       const errors = validationResult(req);
       if (!errors.isEmpty()) {
-        return res.fail('Invalid parameters', {
+        return res.fail('Validation failed', {
           statusCode: 400,
           code: ERROR_CODES.VALIDATION,
           errors: errors.array()
