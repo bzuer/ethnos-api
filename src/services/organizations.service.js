@@ -8,7 +8,9 @@ const {
   formatAffiliatedWork
 } = require('../dto/organization.dto');
 const { withTimeout, isStatementTimeout, latestPublicationJoin } = require('../utils/db');
-const { hydrateAuthorNamesForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
+const { buildRequiredBooleanQuery } = require('../utils/fulltext');
+const { hydrateAuthorsForWorks, hydrateAuthorCountsByWork } = require('../utils/hydration');
+const { contributorNames } = require('../dto/helpers');
 const { excludeHiddenPersonSql } = require('../utils/personVisibility');
 const homepageStats = require('./homepageStats.service');
 
@@ -17,12 +19,20 @@ const ORG_STATUSES = new Set(['active', 'inactive', 'withdrawn']);
 const TREND_YEARS = 15;
 const TOP_AUTHORS_LIMIT = 10;
 const RECENT_WORKS_LIMIT = 10;
+const RELATIONSHIPS_LIMIT = 200;
+const AFFILIATED_AUTHOR_NAMES_CAP = 20;
 const GRANT_SEPARATOR = '\u001f';
 const FALLBACK_WORKS_TOTAL = 7422574;
+const FALLBACK_ORGANIZATIONS_TOTAL = 1078997;
+const LIST_COUNT_BUDGET_MS = 2500;
+const ESTIMATE_PAGE_TTL_SECONDS = 600;
 const INDEX_ENTRIES_PER_ROW_READ = 500;
 const INDEX_WALK_MAX_ENTRIES = 3000000;
 const PAGE_BUDGET_MS = 3500;
 const PAGE_DEGRADED_NOTE = 'The page exceeded its time budget; narrow the filters or request a shallower page.';
+
+const estimatedOrganizationsTotal = () => homepageStats.getTotal('total_organizations', FALLBACK_ORGANIZATIONS_TOTAL);
+const pageTtl = (meta, ttl) => (meta.pagination_total_exact === false ? Math.min(ttl, ESTIMATE_PAGE_TTL_SECONDS) : ttl);
 
 const AFFILIATED_CORPUS = 'SELECT DISTINCT a.work_id FROM authorships a WHERE a.affiliation_id = :organizationId';
 const FUNDED_CORPUS = 'SELECT DISTINCT f.work_id FROM funding f WHERE f.funder_id = :organizationId';
@@ -63,22 +73,14 @@ function toBooleanFlag(value, fallback) {
   return fallback;
 }
 
-const FULLTEXT_MIN_TOKEN = 3;
-const FULLTEXT_STOPWORDS = new Set(['a', 'about', 'an', 'are', 'as', 'at', 'be', 'by', 'com', 'de', 'en', 'for', 'from', 'how', 'i', 'in', 'is', 'it', 'la', 'of', 'on', 'or', 'that', 'the', 'this', 'to', 'was', 'what', 'when', 'where', 'who', 'will', 'with', 'und', 'www']);
 
 class OrganizationsService {
-  resolveListSort(filters = {}) {
-    const rawKey = (typeof filters.sort_by === 'string'
-      ? filters.sort_by
-      : (typeof filters.sortBy === 'string' ? filters.sortBy : '')).trim().toLowerCase();
-    const rawOrder = (typeof filters.sort_order === 'string'
-      ? filters.sort_order
-      : (typeof filters.sortOrder === 'string' ? filters.sortOrder : '')).trim().toUpperCase();
+  resolveListSort(filters = {}, term = '') {
+    const rawKey = typeof filters.sort_by === 'string' ? filters.sort_by.trim().toLowerCase() : '';
+    const rawOrder = typeof filters.sort_order === 'string' ? filters.sort_order.trim().toUpperCase() : '';
 
-    const hasSearch = Boolean((filters.search || filters.q) && String(filters.search || filters.q).trim());
-
-    if (rawKey === 'relevance' || (!rawKey && hasSearch)) {
-      return { by: 'relevance', order: rawOrder === 'ASC' ? 'ASC' : 'DESC', column: null };
+    if (term && (rawKey === 'relevance' || !rawKey)) {
+      return { by: 'relevance', order: 'DESC', column: null };
     }
 
     const key = LIST_SORT_COLUMNS[rawKey] ? rawKey : 'works_count';
@@ -104,7 +106,7 @@ class OrganizationsService {
       replacements.openalexType = openalexType;
     }
 
-    const country = (filters.country || filters.country_code || '').trim().toUpperCase();
+    const country = (filters.country || '').trim().toUpperCase();
     if (country) {
       where.push('o.country_code = :country');
       replacements.country = country;
@@ -137,12 +139,12 @@ class OrganizationsService {
       replacements.researchersMin = researchersMin;
     }
 
-    const citedByMin = toNonNegativeInt(filters.cited_by_min ?? filters.citation_count_min);
+    const citedByMin = toNonNegativeInt(filters.cited_by_min);
     if (citedByMin !== null) {
       where.push('o.total_citations >= :citedByMin');
       replacements.citedByMin = citedByMin;
     }
-    const citedByMax = toNonNegativeInt(filters.cited_by_max ?? filters.citation_count_max);
+    const citedByMax = toNonNegativeInt(filters.cited_by_max);
     if (citedByMax !== null) {
       where.push('o.total_citations <= :citedByMax');
       replacements.citedByMax = citedByMax;
@@ -154,18 +156,14 @@ class OrganizationsService {
       replacements.hIndexMin = hIndexMin;
     }
 
-    const term = (filters.search || filters.q || '').trim();
+    const term = (filters.search || '').trim();
     if (term) {
       replacements.q = term;
       replacements.qupper = term.toUpperCase();
-      const required = term
-        .replace(/[+\-<>()~*"@]/g, ' ')
-        .split(/\s+/)
-        .filter((token) => [...token].length >= FULLTEXT_MIN_TOKEN && !FULLTEXT_STOPWORDS.has(token.toLowerCase()))
-        .map((token) => `+${token}*`);
+      const required = buildRequiredBooleanQuery(term, { prefix: true });
       const acronymMatch = 'JSON_CONTAINS(UPPER(o.acronyms), JSON_QUOTE(:qupper))';
-      if (required.length > 0) {
-        replacements.qbool = required.join(' ');
+      if (required) {
+        replacements.qbool = required;
         where.push(`(MATCH(o.name) AGAINST(:qbool IN BOOLEAN MODE) OR ${acronymMatch})`);
       } else {
         where.push(acronymMatch);
@@ -177,53 +175,63 @@ class OrganizationsService {
 
   async countWithBudget(sql, replacements) {
     try {
-      const rows = await sequelize.query(withTimeout(sql, 2500), {
+      const rows = await sequelize.query(withTimeout(sql, LIST_COUNT_BUDGET_MS), {
         replacements,
         type: sequelize.QueryTypes.SELECT
       });
       return { total: parseInt(rows?.[0]?.total || 0, 10), exact: true };
     } catch (error) {
-      logger.warn('Organizations count budget exceeded; returning estimate', { error: error.message });
+      if (!isStatementTimeout(error)) throw error;
+      logger.warn('Organizations count exceeded its budget; serving an estimate', { budget_ms: LIST_COUNT_BUDGET_MS });
       return { total: null, exact: false };
     }
+  }
+
+  async countOrganizations(whereClause, replacements) {
+    const sql = `SELECT COUNT(*) AS total FROM organizations o ${whereClause}`;
+    return cacheService.rememberCount('organization:count:v1', sql, replacements, async () => {
+      const count = await this.countWithBudget(sql, replacements);
+      return count.exact ? count : { total: estimatedOrganizationsTotal(), exact: false };
+    });
   }
 
   async getOrganizations(filters = {}) {
     const t0 = Date.now();
     const pagination = normalizePagination(filters);
     const { page, limit, offset } = pagination;
+    const withElapsed = (result) => ({ ...result, performance: { ...result.performance, elapsed_ms: Date.now() - t0 } });
 
-    const cacheKey = `organizations:v7:${JSON.stringify({ ...filters, page, limit, offset })}`;
+    const cacheKey = `organizations:v8:${JSON.stringify({ ...filters, page, limit, offset })}`;
 
     try {
       const cached = await cacheService.get(cacheKey);
       if (cached) {
         logger.info('Organizations list retrieved from cache');
-        return cached;
+        return withElapsed(cached);
       }
 
-      const sort = this.resolveListSort(filters);
       const { where, replacements, term } = this.buildListFilters(filters);
+      const sort = this.resolveListSort(filters, term);
       const whereClause = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
       let orderClause;
       let relevanceSelect = '';
-      if (sort.by === 'relevance' && term) {
+      if (sort.by === 'relevance') {
         relevanceSelect = `,
             COALESCE(JSON_CONTAINS(UPPER(o.acronyms), JSON_QUOTE(:qupper)), 0) AS acronym_exact,
             (o.name = :q) AS name_exact,
             MATCH(o.name) AGAINST(:q IN NATURAL LANGUAGE MODE) AS relevance`;
         orderClause = 'acronym_exact DESC, name_exact DESC, o.publication_count DESC, relevance DESC, o.id ASC';
       } else {
-        const column = sort.column || 'o.publication_count';
-        const tieBreak = column === 'o.id' ? '' : ', o.id ASC';
-        orderClause = `${column} ${sort.order}${tieBreak}`;
+        const tieBreak = sort.column === 'o.id' ? '' : ', o.id ASC';
+        orderClause = `${sort.column} ${sort.order}${tieBreak}`;
       }
 
       const listReplacements = { ...replacements, limit: parseInt(limit, 10), offset: parseInt(offset, 10) };
 
+      let pageDegraded = false;
       const [rows, count] = await Promise.all([
-        sequelize.query(`
+        sequelize.query(withTimeout(`
           SELECT
             o.id, o.name, o.type, o.openalex_type, o.status,
             o.country_code, o.city, o.url, o.ror_id, o.grid_id, o.wikidata_id, o.openalex_id,
@@ -236,43 +244,38 @@ class OrganizationsService {
           ${whereClause}
           ORDER BY ${orderClause}
           LIMIT :limit OFFSET :offset
-        `, {
+        `, PAGE_BUDGET_MS), {
           replacements: listReplacements,
           type: sequelize.QueryTypes.SELECT
+        }).catch((pageError) => {
+          if (!isStatementTimeout(pageError)) throw pageError;
+          logger.warn('Organizations page exceeded its budget; serving an empty page', { sort: sort.by, offset, limit });
+          pageDegraded = true;
+          return [];
         }),
-        this.countWithBudget(`
-          SELECT COUNT(*) AS total
-          FROM organizations o
-          ${whereClause}
-        `, replacements)
+        this.countOrganizations(whereClause, replacements)
       ]);
 
-      const data = rows.map(formatOrganizationListItem);
-
-      let total = count.total;
-      let totalExact = count.exact;
-      if (total === null) {
-        total = offset + data.length + (data.length === limit ? limit : 0);
-      }
-
       const result = {
-        data,
-        pagination: createPagination(page, limit, total),
+        data: rows.map(formatOrganizationListItem),
+        pagination: createPagination(page, limit, count.total, offset),
         performance: {
           engine: term ? 'MariaDB-FULLTEXT' : 'MariaDB',
-          query_type: term ? 'search' : 'list',
-          elapsed_ms: Date.now() - t0
+          query_type: term ? 'search' : 'list'
         },
         meta: {
           source: 'organizations',
           sort: { by: sort.by, order: sort.order },
-          pagination_total_exact: totalExact
+          pagination_total_exact: count.exact && !pageDegraded,
+          ...(pageDegraded ? { page_degraded: true, note: PAGE_DEGRADED_NOTE } : {})
         }
       };
 
-      await cacheService.set(cacheKey, result, term ? 1800 : 14400);
-      logger.info(`Organizations list cached (${term ? 'search' : 'browse'})`);
-      return result;
+      if (cacheService.isCacheableResult(result.meta)) {
+        await cacheService.set(cacheKey, result, pageTtl(result.meta, term ? 1800 : 14400));
+        logger.info(`Organizations list cached (${term ? 'search' : 'browse'})`);
+      }
+      return withElapsed(result);
     } catch (error) {
       logger.error('Error fetching organizations:', error);
       throw error;
@@ -285,7 +288,7 @@ class OrganizationsService {
     const includeWorks = toBooleanFlag(options.include_works, true);
     const includeRelationships = toBooleanFlag(options.include_relationships, true);
 
-    const cacheKey = `organization:v10:${id}:${[
+    const cacheKey = `organization:v11:${id}:${[
       includeProduction ? 1 : 0,
       includeAuthors ? 1 : 0,
       includeWorks ? 1 : 0,
@@ -434,45 +437,65 @@ class OrganizationsService {
   }
 
   async getRelationships(id) {
-    const rows = await sequelize.query(withTimeout(`
-      SELECT 'children' AS bucket, o.id, o.name, o.type, o.country_code
-        FROM organization_relationships r
-        JOIN organizations o ON o.id = r.child_id
-        WHERE r.parent_id = :id AND r.relationship_type = 'PARENT_CHILD'
-      UNION ALL
-      SELECT 'parents' AS bucket, o.id, o.name, o.type, o.country_code
-        FROM organization_relationships r
-        JOIN organizations o ON o.id = r.parent_id
-        WHERE r.child_id = :id AND r.relationship_type = 'PARENT_CHILD'
-      UNION ALL
-      SELECT 'related' AS bucket, o.id, o.name, o.type, o.country_code
-        FROM organization_relationships r
-        JOIN organizations o ON o.id = r.child_id
-        WHERE r.parent_id = :id AND r.relationship_type = 'RELATED'
-      UNION ALL
-      SELECT 'related' AS bucket, o.id, o.name, o.type, o.country_code
-        FROM organization_relationships r
-        JOIN organizations o ON o.id = r.parent_id
-        WHERE r.child_id = :id AND r.relationship_type = 'RELATED'
-      LIMIT 200
-    `), { replacements: { id }, type: sequelize.QueryTypes.SELECT });
+    const replacements = { id, cap: RELATIONSHIPS_LIMIT };
+    const [rows, [counts]] = await Promise.all([
+      sequelize.query(withTimeout(`
+        (SELECT 'parents' AS bucket, o.id, o.name, o.type, o.country_code
+          FROM organization_relationships r
+          JOIN organizations o ON o.id = r.parent_id
+          WHERE r.child_id = :id AND r.relationship_type = 'PARENT_CHILD'
+          ORDER BY o.name, o.id
+          LIMIT :cap)
+        UNION ALL
+        (SELECT 'children' AS bucket, o.id, o.name, o.type, o.country_code
+          FROM organization_relationships r
+          JOIN organizations o ON o.id = r.child_id
+          WHERE r.parent_id = :id AND r.relationship_type = 'PARENT_CHILD'
+          ORDER BY o.name, o.id
+          LIMIT :cap)
+        UNION ALL
+        (SELECT 'related' AS bucket, o.id, o.name, o.type, o.country_code
+          FROM (
+            SELECT r.child_id AS organization_id
+              FROM organization_relationships r
+              WHERE r.parent_id = :id AND r.relationship_type = 'RELATED'
+            UNION ALL
+            SELECT r.parent_id
+              FROM organization_relationships r
+              WHERE r.child_id = :id AND r.relationship_type = 'RELATED'
+          ) rel
+          JOIN organizations o ON o.id = rel.organization_id
+          ORDER BY o.name, o.id
+          LIMIT :cap)
+      `), { replacements, type: sequelize.QueryTypes.SELECT }),
+      sequelize.query(withTimeout(`
+        SELECT
+          (SELECT COUNT(*) FROM organization_relationships r
+            WHERE r.child_id = :id AND r.relationship_type = 'PARENT_CHILD') AS parents_count,
+          (SELECT COUNT(*) FROM organization_relationships r
+            WHERE r.parent_id = :id AND r.relationship_type = 'PARENT_CHILD') AS children_count,
+          (SELECT COUNT(*) FROM organization_relationships r
+            WHERE (r.parent_id = :id OR r.child_id = :id) AND r.relationship_type = 'RELATED') AS related_count
+      `), { replacements, type: sequelize.QueryTypes.SELECT })
+    ]);
 
-    const buckets = { parents: [], children: [], related: [] };
+    const buckets = {
+      parents: [],
+      children: [],
+      related: [],
+      parents_count: parseInt(counts?.parents_count, 10) || 0,
+      children_count: parseInt(counts?.children_count, 10) || 0,
+      related_count: parseInt(counts?.related_count, 10) || 0
+    };
     for (const row of rows) {
-      if (buckets[row.bucket]) {
-        buckets[row.bucket].push(row);
-      }
+      if (Array.isArray(buckets[row.bucket])) buckets[row.bucket].push(row);
     }
     return buckets;
   }
 
   buildWorksSort(options = {}) {
-    const sortKey = (typeof options.sort_by === 'string'
-      ? options.sort_by
-      : (typeof options.sortBy === 'string' ? options.sortBy : '')).toLowerCase();
-    const sortDir = (typeof options.sort_order === 'string'
-      ? options.sort_order
-      : (typeof options.sortOrder === 'string' ? options.sortOrder : 'DESC')).toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+    const sortKey = typeof options.sort_by === 'string' ? options.sort_by.trim().toLowerCase() : '';
+    const sortDir = typeof options.sort_order === 'string' && options.sort_order.trim().toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
     switch (sortKey) {
       case 'cited_by_count':
@@ -495,7 +518,9 @@ class OrganizationsService {
       case 'publication_year':
       case 'year':
         return {
-          clause: `MAX(p.year) ${sortDir}, corpus.work_id DESC`,
+          clause: sortDir === 'ASC'
+            ? 'MAX(p.year) IS NULL, MAX(p.year) ASC, corpus.work_id DESC'
+            : 'MAX(p.year) DESC, corpus.work_id DESC',
           by: 'publication_year',
           order: sortDir
         };
@@ -535,12 +560,12 @@ class OrganizationsService {
       publicationMatch.push('year <= :yearTo');
       replacements.yearTo = yearTo;
     }
-    const citedByMin = toNonNegativeInt(options.cited_by_min ?? options.citation_count_min);
+    const citedByMin = toNonNegativeInt(options.cited_by_min);
     if (citedByMin !== null) {
       where.push('w.citation_count >= :citedByMin');
       replacements.citedByMin = citedByMin;
     }
-    const citedByMax = toNonNegativeInt(options.cited_by_max ?? options.citation_count_max);
+    const citedByMax = toNonNegativeInt(options.cited_by_max);
     if (citedByMax !== null) {
       where.push('w.citation_count <= :citedByMax');
       replacements.citedByMax = citedByMax;
@@ -639,7 +664,7 @@ class OrganizationsService {
   async hydrateCorpusRows(pageRows, filters) {
     if (!pageRows.length) return [];
     const workIds = pageRows.map((row) => row.work_id);
-    const [rows, authorNames, authorCounts] = await Promise.all([
+    const [rows, authorsByWork, authorCounts] = await Promise.all([
       sequelize.query(withTimeout(`
         SELECT
           w.id, w.title, w.subtitle, pub.type AS work_type, w.language,
@@ -655,13 +680,13 @@ class OrganizationsService {
         replacements: { ...filters.replacements, workIds },
         type: sequelize.QueryTypes.SELECT
       }),
-      hydrateAuthorNamesForWorks(workIds),
+      hydrateAuthorsForWorks(workIds, AFFILIATED_AUTHOR_NAMES_CAP),
       hydrateAuthorCountsByWork(workIds)
     ]);
     const rowsByWork = new Map(rows.map((row) => [row.id, row]));
     return workIds.filter((id) => rowsByWork.has(id)).map((id) => ({
       ...rowsByWork.get(id),
-      author_names: authorNames[id] || [],
+      author_names: contributorNames(authorsByWork.get(id) || []),
       author_count: authorCounts.get(id) || 0
     }));
   }
@@ -716,7 +741,7 @@ class OrganizationsService {
 
       const result = {
         data,
-        pagination: createPagination(page, limit, count.total),
+        pagination: createPagination(page, limit, count.total, offset),
         performance: { engine: 'MariaDB', query_type: queryType },
         meta: {
           match_mode: matchMode,
@@ -741,7 +766,7 @@ class OrganizationsService {
       organizationId,
       options,
       corpusSql: AFFILIATED_CORPUS,
-      cacheScope: 'works:v5',
+      cacheScope: 'works:v6',
       label: 'works',
       matchMode: 'affiliation',
       queryType: 'organization_works'
@@ -753,7 +778,7 @@ class OrganizationsService {
       organizationId,
       options,
       corpusSql: FUNDED_CORPUS,
-      cacheScope: 'funded:v5',
+      cacheScope: 'funded:v6',
       label: 'funded works',
       matchMode: 'funder',
       queryType: 'organization_funded_works',

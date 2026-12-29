@@ -183,6 +183,7 @@ const baseVenue = (venue = {}) => ({
   open_access: toNullableBoolean(venue.open_access),
   coverage_start_year: toNullableInt(venue.coverage_start_year),
   coverage_end_year: toNullableInt(venue.coverage_end_year),
+  first_publish_year: toNullableInt(venue.first_publish_year),
   works_count: toInteger(venue.works_count, 0),
   cited_by_count: toInteger(venue.cited_by_count, 0),
   publisher: buildPublisher(venue),

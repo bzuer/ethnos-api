@@ -2,12 +2,22 @@ const organizationsService = require('../services/organizations.service');
 const { logger } = require('../middleware/errorHandler');
 const { validationResult } = require('express-validator');
 const { ERROR_CODES } = require('../utils/responseBuilder');
+const { pickParam } = require('../utils/queryParams');
 
-function clean(value) {
-  if (value === undefined || value === null) return undefined;
-  const str = String(value).trim();
-  return str.length ? str : undefined;
-}
+const PAGINATION_PARAMS = ['page', 'limit', 'offset'];
+
+const LIST_PARAMS = [
+  ...PAGINATION_PARAMS, 'type', 'openalex_type', 'status', 'has_ror', 'works_min', 'works_max', 'researchers_min',
+  'h_index_min'
+];
+
+const WORK_PARAMS = [...PAGINATION_PARAMS, 'type', 'year_from', 'year_to', 'language', 'open_access', 'peer_reviewed'];
+
+const DETAIL_PARAMS = ['include_production', 'include_authors', 'include_works', 'include_relationships'];
+
+const pickParams = (query, names) => Object.fromEntries(names.map((name) => [name, pickParam(query, name)]));
+
+const parseOrganizationId = (value) => parseInt(value, 10);
 
 class OrganizationsController {
   validate(req, res) {
@@ -25,19 +35,11 @@ class OrganizationsController {
 
   buildWorkFilters(req) {
     return {
-      page: clean(req.query.page),
-      limit: clean(req.query.limit),
-      offset: clean(req.query.offset),
-      type: clean(req.query.type),
-      year_from: clean(req.query.year_from),
-      year_to: clean(req.query.year_to),
-      language: clean(req.query.language),
-      open_access: clean(req.query.open_access),
-      peer_reviewed: clean(req.query.peer_reviewed),
-      cited_by_min: clean(req.query.cited_by_min ?? req.query.citation_count_min),
-      cited_by_max: clean(req.query.cited_by_max ?? req.query.citation_count_max),
-      sort_by: clean(req.query.sort_by ?? req.query.sortBy),
-      sort_order: clean(req.query.sort_order ?? req.query.sortOrder)
+      ...pickParams(req.query, WORK_PARAMS),
+      cited_by_min: pickParam(req.query, 'cited_by_min', 'citation_count_min'),
+      cited_by_max: pickParam(req.query, 'cited_by_max', 'citation_count_max'),
+      sort_by: pickParam(req.query, 'sort_by', 'sortBy'),
+      sort_order: pickParam(req.query, 'sort_order', 'sortOrder')
     };
   }
 
@@ -46,23 +48,13 @@ class OrganizationsController {
       if (!this.validate(req, res)) return;
 
       const filters = {
-        page: clean(req.query.page),
-        limit: clean(req.query.limit),
-        offset: clean(req.query.offset),
-        search: clean(req.query.search ?? req.query.q),
-        type: clean(req.query.type),
-        openalex_type: clean(req.query.openalex_type),
-        country: clean(req.query.country ?? req.query.country_code),
-        status: clean(req.query.status),
-        has_ror: clean(req.query.has_ror),
-        works_min: clean(req.query.works_min),
-        works_max: clean(req.query.works_max),
-        researchers_min: clean(req.query.researchers_min),
-        cited_by_min: clean(req.query.cited_by_min ?? req.query.citation_count_min),
-        cited_by_max: clean(req.query.cited_by_max ?? req.query.citation_count_max),
-        h_index_min: clean(req.query.h_index_min),
-        sort_by: clean(req.query.sort_by ?? req.query.sortBy),
-        sort_order: clean(req.query.sort_order ?? req.query.sortOrder)
+        ...pickParams(req.query, LIST_PARAMS),
+        search: pickParam(req.query, 'search', 'q'),
+        country: pickParam(req.query, 'country', 'country_code'),
+        cited_by_min: pickParam(req.query, 'cited_by_min', 'citation_count_min'),
+        cited_by_max: pickParam(req.query, 'cited_by_max', 'citation_count_max'),
+        sort_by: pickParam(req.query, 'sort_by', 'sortBy'),
+        sort_order: pickParam(req.query, 'sort_order', 'sortOrder')
       };
 
       const result = await organizationsService.getOrganizations(filters);
@@ -84,15 +76,8 @@ class OrganizationsController {
     try {
       if (!this.validate(req, res)) return;
 
-      const { id } = req.params;
-      const options = {
-        include_production: clean(req.query.include_production),
-        include_authors: clean(req.query.include_authors),
-        include_works: clean(req.query.include_works),
-        include_relationships: clean(req.query.include_relationships)
-      };
-
-      const result = await organizationsService.getOrganizationById(id, options);
+      const id = parseOrganizationId(req.params.id);
+      const result = await organizationsService.getOrganizationById(id, pickParams(req.query, DETAIL_PARAMS));
       if (!result) {
         return res.fail(`Institution with ID ${id} not found`, {
           statusCode: 404,
@@ -113,7 +98,7 @@ class OrganizationsController {
     try {
       if (!this.validate(req, res)) return;
 
-      const { id } = req.params;
+      const id = parseOrganizationId(req.params.id);
       const result = await organizationsService.getOrganizationWorks(id, this.buildWorkFilters(req));
 
       if (!result) {
@@ -140,7 +125,7 @@ class OrganizationsController {
     try {
       if (!this.validate(req, res)) return;
 
-      const { id } = req.params;
+      const id = parseOrganizationId(req.params.id);
       const result = await organizationsService.getOrganizationFundedWorks(id, this.buildWorkFilters(req));
 
       if (!result) {

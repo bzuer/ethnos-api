@@ -48,7 +48,10 @@ function parseJsonArray(value) {
   return [];
 }
 
-function toBoolean(value) {
+function toNullableBoolean(value) {
+  if (value === null || value === undefined || value === '') {
+    return null;
+  }
   return value === 1 || value === true || value === '1';
 }
 
@@ -194,8 +197,8 @@ function formatAffiliatedWork(work = {}) {
     language: normalizeString(work.language),
     doi: normalizeString(work.doi),
     publication_year: year,
-    open_access: toBoolean(work.open_access),
-    peer_reviewed: toBoolean(work.peer_reviewed),
+    open_access: toNullableBoolean(work.open_access),
+    peer_reviewed: toNullableBoolean(work.peer_reviewed),
     cited_by_count: toOptionalInteger(work.citation_count ?? work.work_citation_count) || 0,
     references_count: toOptionalInteger(work.reference_count ?? work.work_reference_count) || 0,
     publication: {
@@ -205,8 +208,8 @@ function formatAffiliatedWork(work = {}) {
       volume: normalizeString(work.volume),
       issue: normalizeString(work.issue),
       pages: normalizeString(work.pages),
-      open_access: toBoolean(work.open_access),
-      peer_reviewed: toBoolean(work.peer_reviewed)
+      open_access: toNullableBoolean(work.open_access),
+      peer_reviewed: toNullableBoolean(work.peer_reviewed)
     },
     venue,
     authors: {

@@ -54,7 +54,8 @@ const validateVenueFilters = [
  *       scielo, scopus, oa_diamond,
  *       validation_status), `metrics` (impact_factor, citescore, sjr, sjr_best_quartile, snip, h_index, i10_index,
  *       two_yr_mean_citedness, overton, female_share), `ranking` (score, components, llm), and the `publisher`
- *       organization with its own identifiers and `_links.self`. `summary` is the editorial presentation of the venue,
+ *       organization with its own identifiers and `_links.self`. `first_publish_year`, next to the coverage years, is the
+ *       catalogue's first publish year (set on source books, null elsewhere). `summary` is the editorial presentation of the venue,
  *       truncated to 500 characters with `summary_truncated` flagging the cut; the full text is on `/venues/{id}`.
  *       Browse is activity-based: only venues whose stored `works_count` is above zero are listed (any venue still
  *       resolves on `/venues/{id}`); `/venues/statistics` reports that population as `with_works`.
@@ -94,7 +95,7 @@ const validateVenueFilters = [
  *           type: string
  *           minLength: 1
  *           maxLength: 200
- *         description: Free-text term matched with a MariaDB LIKE over `name`, `abbreviated_name`, `issn`, `eissn`, and the publisher name. `q` is an alias; when both are sent, `search` wins.
+ *         description: Free-text substring matched with a MariaDB LIKE over `name`, `abbreviated_name`, `issn`, `eissn`, and the publisher name; `%` and `_` match themselves (they are not wildcards). `q` is an alias; when both are sent, `search` wins unless it is empty.
  *         example: Nature
  *       - in: query
  *         name: q
@@ -115,7 +116,10 @@ const validateVenueFilters = [
  *           for `coverage_end_year` (DESC by default — most recently covered first). Rows with NULL coverage years are
  *           always pushed to the tail regardless of direction. Every order ends with `total_score DESC, id ASC`
  *           (`score` / `ranking` with `id ASC` alone, `id` with nothing), so it is total and pages never overlap.
- *           The snake_case spelling `sort_by` is also accepted.
+ *           `score`, `ranking`, `cited_by_count`, `coverage_end_year` / `newest` and `coverage_start_year` / `oldest`
+ *           requested against their default direction end with `total_score ASC, id DESC` instead: the list is then the
+ *           exact reverse of the default one (NULL coverage years still last), served from the same index.
+ *           The snake_case spelling `sort_by` is also accepted; an empty `sortBy` falls back to it.
  *         example: score
  *       - in: query
  *         name: sort_by
@@ -128,7 +132,7 @@ const validateVenueFilters = [
  *         schema:
  *           type: string
  *           enum: [ASC, DESC]
- *         description: Sort order. When omitted, numeric/ranking fields default to `DESC`; `id`, `name`, `type`, `coverage_start_year`, and `oldest` default to `ASC`; `coverage_end_year` and `newest` default to `DESC`. The snake_case spelling `sort_order` is also accepted.
+ *         description: Sort order. When omitted, numeric/ranking fields default to `DESC`; `id`, `name`, `type`, `coverage_start_year`, and `oldest` default to `ASC`; `coverage_end_year` and `newest` default to `DESC`. The snake_case spelling `sort_order` is also accepted; an empty `sortOrder` falls back to it.
  *         example: DESC
  *       - in: query
  *         name: sort_order
@@ -193,7 +197,7 @@ const validateVenueFilters = [
  *           type: string
  *           minLength: 2
  *           maxLength: 2
- *         description: ISO-2 country code of the venue (`country_code` is an accepted alias).
+ *         description: ISO-2 country code of the venue (`country_code` is an accepted alias, used when `country` is absent or empty).
  *         example: BR
  *       - in: query
  *         name: language
@@ -201,7 +205,7 @@ const validateVenueFilters = [
  *           type: string
  *           minLength: 2
  *           maxLength: 3
- *         description: Venue language from `venues.lang` (`lang` is an accepted alias).
+ *         description: Venue language from `venues.lang` (`lang` is an accepted alias, used when `language` is absent or empty).
  *         example: pt
  *       - in: query
  *         name: aggregation_type
@@ -220,7 +224,7 @@ const validateVenueFilters = [
  *         schema:
  *           type: string
  *           enum: [Q1, Q2, Q3, Q4]
- *         description: Filter by best SJR subject quartile (`quartile` is an accepted alias).
+ *         description: Filter by best SJR subject quartile (`quartile` is an accepted alias, used when `sjr_best_quartile` is absent or empty).
  *       - in: query
  *         name: validation_status
  *         schema:
@@ -316,7 +320,7 @@ const validateVenueFilters = [
  *         description: Inclusive lower bound on the ranking score (`venues.total_score`).
  *     responses:
  *       200:
- *         description: Paginated list of venues. An explicit `offset` is served as given and echoed under `meta.pagination_extras.offset`; `meta.sort` reports the effective `{ by, order }`, and `meta.filters` appears only when a filter is applied. `meta.pagination_total_exact` is always present; it is `false` when the count exceeded its 2 s budget and `pagination.total` is the corpus estimate. A page that exceeds its 3.5 s budget is served empty with `meta.page_degraded` and `meta.note`, and is not cached.
+ *         description: Paginated list of venues. An explicit `offset` is served as given and echoed under `meta.pagination_extras.offset`; `meta.sort` reports the effective `{ by, order }`, and `meta.filters` appears only when a filter is applied. `meta.pagination_total_exact` is always present; it is `false` when the count exceeded its 2 s budget and `pagination.total` is the corpus estimate (such a page is cached for 10 minutes at most). A page that exceeds its 3.5 s budget is served empty with `meta.page_degraded` and `meta.note`, and is not cached.
  *         content:
  *           application/json:
  *             schema:
@@ -439,6 +443,8 @@ router.get(
  *                       $ref: '#/components/schemas/VenueStatistics'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/RequestTimeout'
  *       429:
  *         $ref: '#/components/responses/RateLimitExceeded'
  */
@@ -452,7 +458,7 @@ router.get(
  * /venues/search:
  *   get:
  *     summary: Search venues
- *     description: Search venues by name (MariaDB LIKE over `name`, `abbreviated_name`, `issn`, `eissn`, and publisher name — the `summary` text is not searched), optionally filtered by type. Rows are the same shape as `/venues`; results are fixed-ordered by `total_score DESC, id ASC` (no sort param). `meta` carries `source` and the echoed `query`.
+ *     description: Search venues by name (MariaDB LIKE substring over `name`, `abbreviated_name`, `issn`, `eissn`, and publisher name, with `%` and `_` matched literally — the `summary` text is not searched), optionally filtered by type. Rows are the same shape as `/venues`; results are fixed-ordered by `total_score DESC, id ASC` (no sort param). `meta` carries `source`, the echoed `query` and `pagination_total_exact`, plus `page_degraded` and `note` when the page exceeded its budget.
  *     tags: [Venues]
  *     parameters:
  *       - in: query
@@ -478,13 +484,8 @@ router.get(
  *           maximum: 100
  *           default: 20
  *         description: Number of results per page
- *       - in: query
- *         name: offset
- *         schema:
- *           type: integer
- *           minimum: 0
- *           default: 0
- *         description: Number of items to skip
+ *       - $ref: '#/components/parameters/pageParam'
+ *       - $ref: '#/components/parameters/offsetParam'
  *     responses:
  *       200:
  *         description: Paginated venue search results (same row shape as `/venues`).
@@ -509,13 +510,18 @@ router.get(
  *                           example: venues
  *                         query:
  *                           type: string
- *                           description: Echo of the `q` search term.
+ *                           description: Echo of the trimmed `q` search term.
+ *                         pagination_total_exact:
+ *                           type: boolean
+ *                           description: False when the count exceeded its 2 s budget and `pagination.total` is the corpus estimate.
  *       400:
  *         $ref: '#/components/responses/BadRequest'
  *       429:
  *         $ref: '#/components/responses/RateLimitExceeded'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/RequestTimeout'
  */
 router.get(
   '/search',
@@ -528,15 +534,8 @@ router.get(
       .optional({ values: 'falsy' })
       .customSanitizer(value => (typeof value === 'string' ? value.trim().toUpperCase() : value))
       .isIn(VENUE_TYPES)
-      .withMessage('Type must be one of: JOURNAL, CONFERENCE, REPOSITORY, BOOK_SERIES, SOURCE_BOOK, OTHER'),
-    query('limit')
-      .optional({ values: 'falsy' })
-      .isInt({ min: 1, max: 100 })
-      .withMessage('Limit must be between 1 and 100'),
-    query('offset')
-      .optional({ values: 'falsy' })
-      .isInt({ min: 0 })
-      .withMessage('Offset must be a non-negative integer')
+      .withMessage(`Type must be one of: ${VENUE_TYPES.join(', ')}`),
+    ...commonValidations.pagination
   ],
   venuesController.searchVenues
 );
@@ -546,7 +545,7 @@ router.get(
  * /venues/{id}:
  *   get:
  *     summary: Get venue by ID
- *     description: Retrieve detailed information about a specific venue. `summary` carries the complete editorial presentation text (never truncated, so `summary_truncated` is always false).
+ *     description: Retrieve detailed information about a specific venue. `summary` carries the complete editorial presentation text (never truncated, so `summary_truncated` is always false). `top_authors` ranks people by distinct works in the venue, then by `best_position` (their best position as an `AUTHOR`, null when they only edited or translated there; nulls last), then by person id.
  *     tags: [Venues]
  *     parameters:
  *       - in: path
@@ -585,12 +584,16 @@ router.get(
  *                   properties:
  *                     data:
  *                       $ref: '#/components/schemas/VenueDetail'
+ *       400:
+ *         $ref: '#/components/responses/BadRequest'
  *       404:
  *         $ref: '#/components/responses/NotFound'
  *       429:
  *         $ref: '#/components/responses/RateLimitExceeded'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/RequestTimeout'
  */
 router.get(
   '/:id',
@@ -655,13 +658,8 @@ router.get(
  *           maximum: 100
  *           default: 20
  *         description: Number of results per page
- *       - in: query
- *         name: offset
- *         schema:
- *           type: integer
- *           minimum: 0
- *           default: 0
- *         description: Number of items to skip
+ *       - $ref: '#/components/parameters/pageParam'
+ *       - $ref: '#/components/parameters/offsetParam'
  *       - in: query
  *         name: year
  *         schema:
@@ -698,26 +696,26 @@ router.get(
  *         schema:
  *           type: string
  *           enum: [cited_by_count, references_count, publication_year, citation_count, reference_count, year]
- *         description: Primary sort key. `cited_by_count` surfaces the venue's most cited works first. Accepted aliases — `citation_count` (= `cited_by_count`), `reference_count` (= `references_count`), `year` (= `publication_year`); the camelCase spelling `sortBy` is also honoured.
+ *         description: Primary sort key. `cited_by_count` surfaces the venue's most cited works first. Accepted aliases — `citation_count` (= `cited_by_count`), `reference_count` (= `references_count`), `year` (= `publication_year`); the camelCase spelling `sortBy` is also honoured (used when `sort_by` is absent or empty).
  *       - in: query
  *         name: sort_order
  *         schema:
  *           type: string
  *           enum: [ASC, DESC]
  *           default: DESC
- *         description: Sort direction for `sort_by` (camelCase `sortOrder` also honoured).
+ *         description: Sort direction for `sort_by` (camelCase `sortOrder` also honoured, used when `sort_order` is absent or empty).
  *       - in: query
  *         name: citation_count_min
  *         schema:
  *           type: integer
  *           minimum: 0
- *         description: Alias of `cited_by_min`.
+ *         description: Alias of `cited_by_min`, used when `cited_by_min` is absent or empty.
  *       - in: query
  *         name: citation_count_max
  *         schema:
  *           type: integer
  *           minimum: 0
- *         description: Alias of `cited_by_max`.
+ *         description: Alias of `cited_by_max`, used when `cited_by_max` is absent or empty.
  *     responses:
  *       200:
  *         description: Paginated works published in the venue, one row per work. Rows key the publication year as `year` (not `publication_year`). `meta.match_mode` is `any_publication`; `meta.filters.year` echoes `year` when set.
@@ -736,12 +734,16 @@ router.get(
  *                       $ref: '#/components/schemas/PaginationMeta'
  *                     meta:
  *                       type: object
+ *       400:
+ *         $ref: '#/components/responses/BadRequest'
  *       404:
  *         $ref: '#/components/responses/NotFound'
  *       429:
  *         $ref: '#/components/responses/RateLimitExceeded'
  *       500:
  *         $ref: '#/components/responses/InternalError'
+ *       503:
+ *         $ref: '#/components/responses/RequestTimeout'
  */
 router.get(
   '/:id/works',
@@ -749,14 +751,7 @@ router.get(
     param('id')
       .isInt({ min: 1 })
       .withMessage('Venue ID must be a positive integer'),
-    query('limit')
-      .optional({ values: 'falsy' })
-      .isInt({ min: 1, max: 100 })
-      .withMessage('Limit must be between 1 and 100'),
-    query('offset')
-      .optional({ values: 'falsy' })
-      .isInt({ min: 0 })
-      .withMessage('Offset must be a non-negative integer'),
+    ...commonValidations.pagination,
     query('year')
       .optional({ values: 'falsy' })
       .isInt({ min: 1900 })

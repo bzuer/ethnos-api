@@ -518,7 +518,7 @@ describe('Venue listing access paths', () => {
     expect(result.pagination.total).toBe(465320);
     expect(result.meta.pagination_total_exact).toBe(true);
     expect(writes.some((key) => key.startsWith('venues:count:v1:'))).toBe(true);
-    expect(writes.some((key) => key.startsWith('venues:list:v12:'))).toBe(true);
+    expect(writes.some((key) => key.startsWith('venues:list:v13:'))).toBe(true);
   });
 
   test('a count over budget serves the corpus estimate, flagged', async () => {

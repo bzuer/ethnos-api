@@ -16,13 +16,15 @@ Paginated list of venues. Default sort is `score DESC` (global ranking, most imp
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `limit` | integer | 20 | 1..100 | page size |
+| `limit` | integer | 20 | 1..100 | page size; an empty `limit=` is the default 20 |
 | `page` | integer | 1 | ≥1 | 1-based page |
 | `offset` | integer | 0 | ≥0 | alternative to `page`; served as given (no snapping) and echoed at `meta.pagination_extras.offset` (e.g. `offset=5&limit=2` → rows 6–7, `pagination.page` 3, echoed offset 5) |
 | `type` | string | — | `JOURNAL`,`CONFERENCE`,`REPOSITORY`,`BOOK_SERIES`,`SOURCE_BOOK`,`OTHER` (case-insensitive) | filter by venue type; invalid value → 400. `SOURCE_BOOK` dominates the corpus |
-| `search` / `q` | string | — | 1..200 chars | free-text; MariaDB `LIKE` over `name`, `abbreviated_name`, `issn`, `eissn`, publisher name. `q` is an alias (until 2026-12-17 it was silently ignored here); when both are sent, `search` wins. Echoed as `meta.filters.search` |
+| `search` / `q` | string | — | 1..200 chars | free-text substring; MariaDB `LIKE` over `name`, `abbreviated_name`, `issn`, `eissn`, publisher name. `%` and `_` match themselves (until 2026-12-29 `q=%` or `q=_` listed every venue). `q` is an alias (until 2026-12-17 it was silently ignored here); when both are sent, `search` wins unless it is empty. Echoed, trimmed, as `meta.filters.search`; a blank term is no filter |
 | `sortBy` / `sort_by` | string | `score` | `name`,`type`,`id`,`score`,`ranking`,`works_count`,`cited_by_count`,`impact_factor`,`citescore`,`sjr`,`snip`,`h_index`,`i10_index`,`two_yr_mean_citedness`,`overton`,`female_share`,`coverage_start_year`,`coverage_end_year`,`oldest`,`newest`,`created_at`,`updated_at` | sort key; invalid → 400. `oldest`=alias of `coverage_start_year`, `newest`=alias of `coverage_end_year`, `ranking`=`score`. Rows with a NULL value on any nullable metric sort are pushed to the tail, and so are venues without a name on the `name` sort |
 | `sortOrder` / `sort_order` | string | see effect | `ASC`,`DESC` (snake alias is upper-cased) | direction. Default when omitted: numeric/ranking fields → `DESC`; `id`,`name`,`type`,`coverage_start_year`,`oldest` → `ASC`; `coverage_end_year`,`newest` → `DESC` |
+
+Every alias pair (`search`/`q`, `sortBy`/`sort_by`, `sortOrder`/`sort_order`, `country`/`country_code`, `language`/`lang`, `sjr_best_quartile`/`quartile`) reads the alias when the first name is absent **or empty**: `?search=&q=anthropology` searches for `anthropology` (until 2026-12-29 the empty `search` won and the whole listing came back).
 | `coverage_from` | integer | — | ≥0 | keep venues whose `coverage_start_year` ≥ value |
 | `coverage_to` | integer | — | ≥0 | keep venues whose `coverage_end_year` ≤ value |
 | `coverage_start_from` / `coverage_start_to` | integer | — | ≥0 | inclusive bounds on `coverage_start_year` |
@@ -49,9 +51,9 @@ Paginated list of venues. Default sort is `score DESC` (global ranking, most imp
 | `h_index_min` | integer | — | ≥0 | inclusive lower bound on `h_index` |
 | `score_min` | number | — | any | inclusive lower bound on the ranking score (`venues.total_score`) |
 
-Rows with NULL coverage years are always pushed to the tail regardless of sort direction. Every order ends with `total_score DESC, id ASC`: the default `score` (and `ranking`) sort is `total_score DESC, id ASC`, any other key is followed by `total_score DESC, id ASC`, and `sortBy=id` sorts by the id alone. The order is therefore total and adjacent pages never repeat or skip a venue, although large groups share a score (46,175 venues at 5.000 and 25,751 at 8.000 on 2026-12-23). Since 2026-12-23, venues with the same score are listed by id; before, they were listed by name, which forced a scan of the whole table on every request (see *Performance*). `meta.sort` reports the effective `{by,order}`; `meta.filters` appears only when a filter is applied.
+Rows with NULL coverage years are always pushed to the tail regardless of sort direction. Every order ends with `total_score DESC, id ASC`: the default `score` (and `ranking`) sort is `total_score DESC, id ASC`, any other key is followed by `total_score DESC, id ASC`, and `sortBy=id` sorts by the id alone. The exception (since 2026-12-29) is a key that has an index, asked against the index's direction: `score`/`ranking` `ASC`, `cited_by_count` `ASC`, `coverage_end_year`/`newest` `ASC` and `coverage_start_year`/`oldest` `DESC` end with `total_score ASC, id ASC` reversed, i.e. `total_score ASC, id DESC`. That list is the exact reverse of the default-direction one (with NULL coverage years still at the end), so the index is read backwards instead of sorting the table. The order is therefore total and adjacent pages never repeat or skip a venue, although large groups share a score (46,175 venues at 5.000 and 25,751 at 8.000 on 2026-12-23). Since 2026-12-23, venues with the same score are listed by id; before, they were listed by name, which forced a scan of the whole table on every request (see *Performance*). `meta.sort` reports the effective `{by,order}`; `meta.filters` appears only when a filter is applied.
 
-`meta.pagination_total_exact` is always present. It is `false` when the count exceeded its 2 s budget: `pagination.total` is then the number of venues in the corpus (467,581 on 2026-12-23), not the number that match. A page that exceeds its 3.5 s budget is served empty with `meta.page_degraded: true` and a `meta.note`, and is not cached. Retry it, or use the default sort or a `type` filter, which are served from an index.
+`meta.pagination_total_exact` is always present. It is `false` when the count exceeded its 2 s budget: `pagination.total` is then the number of venues in the corpus (467,581 on 2026-12-23), not the number that match, and the page is cached for 10 minutes at most (the lifetime of that estimate). A page that exceeds its 3.5 s budget is served empty with `meta.page_degraded: true` and a `meta.note`, and is not cached. Retry it, or use the default sort or a `type` filter, which are served from an index.
 
 ### Example requests
 
@@ -89,6 +91,7 @@ GET /venues?is_oa_diamond=true&sortBy=cited_by_count
       "open_access": false,
       "coverage_start_year": 1972,
       "coverage_end_year": 2026,
+      "first_publish_year": null,
       "works_count": 1230,
       "cited_by_count": 62126,
       "publisher": {
@@ -152,6 +155,7 @@ The `subjects[]` array is trimmed above; **list rows carry up to 5 subjects**. `
 | `open_access` | boolean\|null | fully-OA policy flag |
 | `coverage_start_year` | integer\|null | first covered year |
 | `coverage_end_year` | integer\|null | last covered year; **can hold a future/garbage year** (e.g. 2028/2029) — validate on display |
+| `first_publish_year` | integer\|null | the catalogue's first publish year (`venues.first_publish_year`, exposed since 2026-12-29); set on 369,711 `SOURCE_BOOK` venues, null on every other venue |
 | `works_count` | integer | stored count; defaults 0 |
 | `cited_by_count` | integer | stored count; defaults 0 |
 | `publisher` | object\|null | publishing organization; null when none linked |
@@ -214,16 +218,17 @@ Only four `venues` columns are withheld: the generated `name_dedup_key` (interna
 
 ## `GET /venues/search`
 
-Dedicated venue search. Same MariaDB `LIKE` surface as `/venues?search=` but **requires `q`** and returns a search-flavoured `meta` (`source` + echoed `query`, no `sort`). Rows are fixed-ordered by `COALESCE(total_score,0) DESC, name ASC, id ASC` — there is no sort parameter.
+Dedicated venue search. Same MariaDB `LIKE` surface as `/venues?search=` but **requires `q`** and returns a search-flavoured `meta` (`source` + echoed `query`, no `sort`). Rows are fixed-ordered by `total_score DESC, id ASC` — there is no sort parameter.
 
 ### Query parameters
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `q` | string | — (**required**) | 1..200 chars | search term; matched as a substring (`LIKE '%q%'`) over `name`, `abbreviated_name`, `issn`, `eissn`, and the name of the venue's publisher. Missing/empty → 400 |
+| `q` | string | — (**required**) | 1..200 chars | search term, trimmed; matched as a substring (`LIKE '%q%'`, with `%` and `_` matched literally) over `name`, `abbreviated_name`, `issn`, `eissn`, and the name of the venue's publisher. Missing/empty/blank → 400 |
 | `type` | string | — | six venue types (as above, case-insensitive) | optional type filter |
-| `limit` | integer | 20 | 1..100 | page size |
-| `offset` | integer | 0 | ≥0 | items to skip |
+| `limit` | integer | 20 | 1..100 | page size; empty → 20 |
+| `page` | integer | 1 | ≥1 | 1-based page |
+| `offset` | integer | 0 | ≥0 | items to skip; wins over `page` |
 
 ### Example requests
 
@@ -254,6 +259,7 @@ GET /venues/search?q=anthropology&offset=20&limit=20
       "open_access": true,
       "coverage_start_year": 1996,
       "coverage_end_year": 2026,
+      "first_publish_year": null,
       "works_count": 893,
       "cited_by_count": 6302,
       "publisher": {
@@ -443,6 +449,7 @@ GET /venues/1012128?include_top_authors=false
     "open_access": false,
     "coverage_start_year": 1972,
     "coverage_end_year": 2026,
+    "first_publish_year": null,
     "works_count": 1230,
     "cited_by_count": 62126,
     "publisher": {
@@ -548,11 +555,11 @@ Everything in the `/venues` list-item table above applies unchanged (same `ident
 | `yearly_stats[].publications_count` | integer | publication rows that year |
 | `yearly_stats[].oa_works_count` | integer | distinct works with an open-access publication that year |
 | `yearly_stats[].cited_by_count` | integer | sum of the citation counts of that year's distinct works (each work once) |
-| **`top_authors[]`** | array | gated by `include_top_authors`; up to 10, ordered by `works_count` DESC, `best_position` ASC, `person_id` ASC |
+| **`top_authors[]`** | array | gated by `include_top_authors`; up to 10, ordered by `works_count` DESC, `best_position` ASC (nulls last), `person_id` ASC |
 | `top_authors[].person_id` | integer | → [persons](./persons.md) |
 | `top_authors[].name` | string | |
 | `top_authors[].works_count` | integer | **distinct** works this person contributed to in the venue — a second role on the same work, or a second publication of the same work in the venue, is not counted twice |
-| `top_authors[].best_position` | integer\|null | best (lowest) author position achieved |
+| `top_authors[].best_position` | integer\|null | best (lowest) position held as an `AUTHOR` in the venue; null when the person only edited or translated there. Positions are numbered per role, so an editor's position 1 no longer counts (until 2026-12-29 it did) |
 | `top_authors[].is_corresponding` | boolean\|null | ever corresponding author here |
 | **`top_publications[]`** | array | **no include flag**; always present (possibly empty); the 10 most cited **works** of the venue, one row each, ordered by citations DESC, latest year DESC, work id DESC |
 | `top_publications[].publication_id` | integer | the work's shown publication in the venue → [publications](./publications.md) |
@@ -607,8 +614,9 @@ Works published in the venue, **one row per work**. A work holding several publi
 
 | param | type | default | accepted values / bounds | effect |
 |---|---|---|---|---|
-| `limit` | integer | 20 | 1..100 | page size |
-| `offset` | integer | 0 | ≥0 | items to skip; echoed at `meta.pagination_extras.offset` |
+| `limit` | integer | 20 | 1..100 | page size; empty → 20 |
+| `page` | integer | 1 | ≥1 | 1-based page |
+| `offset` | integer | 0 | ≥0 | items to skip, wins over `page`; echoed at `meta.pagination_extras.offset` |
 | `year` | integer | — | ≥1900 | exact publication-year filter; echoed at `meta.filters.year` |
 | `year_from` | integer | — | ≥1000 | inclusive lower year bound |
 | `year_to` | integer | — | ≥1000 | inclusive upper year bound |
@@ -616,6 +624,8 @@ Works published in the venue, **one row per work**. A work holding several publi
 | `cited_by_max` / `citation_count_max` | integer | — | ≥0 | keep works with `cited_by_count ≤ value` |
 | `sort_by` / `sortBy` | string | — | `cited_by_count`,`references_count`,`publication_year` (+ aliases `citation_count`=`cited_by_count`, `reference_count`=`references_count`, `year`=`publication_year`) | primary sort key |
 | `sort_order` / `sortOrder` | string | `DESC` | `ASC`,`DESC` | direction |
+
+The camelCase and `citation_count_*` aliases are read when the first name is absent or empty (`sort_by=&sortBy=cited_by_count` sorts by citations).
 
 These are the shared citation/sort params documented in [../00-conventions.md](../00-conventions.md); this endpoint's specific enum is above. Default order when `sort_by` is omitted is most recent first: the work's latest publication year in the venue DESC, then work id DESC. An ascending year sort puts works without a year last. Every sort ends with the work id, so pages are stable.
 
@@ -713,6 +723,15 @@ GET /venues/1012121/works?year=2024
 | default, offset 24,975 (frontend page 1000) | 0.78 s | 0.027 s |
 | `type=JOURNAL`, default order | — | 0.0003 s |
 | `sort_by=cited_by_count`, `newest`, `oldest` | 0.14 s | 0.14 s (table scan until the operator adds the indexes requested in `database/required_objects.sql`) |
+
+**Sort indexes in both directions (2026-12-29).** The operator added `idx_venues_cited_by (cited_by_count DESC, total_score DESC)`, `idx_venues_coverage_end (coverage_end_year DESC, total_score DESC)` and `idx_venues_coverage_start (coverage_start_year, total_score DESC)` on 2026-12-29. They serve `cited_by_count` / `newest` `DESC` and `oldest` `ASC` as written. The reverse directions (`cited_by_count` `ASC`, `newest` `ASC`, `oldest` `DESC`, and `score` `ASC` on `idx_venues_total_score`) still scanned and sorted the table, so they now end with `total_score ASC, id DESC`: the same index read backwards, no filesort (checked with `EXPLAIN` for all twelve sort and direction pairs, and 48 pages, including the boundary between dated and undated venues, compared with a `ROW_NUMBER()` reference).
+
+| request (dev server, SQL time, client start-up of ~0.02 s included) | before | after |
+|---|---|---|
+| `cited_by_count` `ASC`, page 1 | 0.15 s | 0.02 s |
+| `newest` `ASC`, page 1 | 0.65 s | 0.02 s |
+| `cited_by_count` `ASC`, offset 24,975 | 0.19 s | 0.04 s |
+| `newest` `ASC`, offset 24,975 | 0.70 s | 0.06 s |
 
 Measured on the development server (MariaDB master) on 2026-10-14, uncached first request through the full HTTP stack, before → after the 2026-10-14 query rework. No new index was needed; every access path below was already indexed.
 

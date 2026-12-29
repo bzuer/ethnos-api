@@ -66,8 +66,12 @@ const validateOrganizationWorksQuery = [
  *       `publication_count > 0`, so only INSTITUTE and UNIVERSITY organizations are listed; FUNDER and
  *       PUBLISHER organizations carry 0 publications and are reachable only by id (`/institutions/{id}`,
  *       and for funders `/institutions/{id}/funded-works`). `meta.engine` is `MariaDB` on browse and
- *       `MariaDB-FULLTEXT` on a search; `meta.sort` echoes the effective `{by,order}`. The count runs under a
- *       2.5 s budget; if it fires, `pagination.total` is an estimate and `meta.pagination_total_exact` is `false`.
+ *       `MariaDB-FULLTEXT` on a search; `meta.sort` echoes the order actually applied. The count runs under a
+ *       2.5 s budget; if it fires, `pagination.total` is the size of the whole organizations table (not a usable
+ *       total), `meta.pagination_total_exact` is `false` and the page is cached for 10 minutes at most. A page that
+ *       exceeds its 3.5 s budget is served empty with `meta.page_degraded` and `meta.note`, and is not cached.
+ *       An alias (`q`, `country_code`, `citation_count_min`/`_max`, `sortBy`, `sortOrder`) is used when its primary
+ *       parameter is absent or empty.
  *     tags: [Institutions]
  *     parameters:
  *       - $ref: '#/components/parameters/pageParam'
@@ -85,7 +89,7 @@ const validateOrganizationWorksQuery = [
  *       - in: query
  *         name: q
  *         schema: { type: string, minLength: 2, maxLength: 255 }
- *         description: Alias of `search`. Presence switches the response to search mode (adds a top-level `relevance` per row; `meta.engine=MariaDB-FULLTEXT`).
+ *         description: Alias of `search`, used when `search` is absent or empty. A search term switches the response to search mode (`meta.engine=MariaDB-FULLTEXT`, relevance order by default).
  *       - in: query
  *         name: type
  *         schema: { type: string, enum: [UNIVERSITY, INSTITUTE, PUBLISHER, FUNDER, COMPANY, OTHER] }
@@ -144,14 +148,16 @@ const validateOrganizationWorksQuery = [
  *         description: >-
  *           Sort key (`citations` == `cited_by_count`, both on the stored `total_citations`). `relevance` applies only
  *           with a search term and is the default when searching: exact acronym match first, then exact name match,
- *           then `publication_count` DESC, then name relevance DESC, then id. camelCase alias `sortBy` is also honored.
+ *           then `publication_count` DESC, then name relevance DESC, then id; it is always descending (`sort_order` is
+ *           ignored and `meta.sort.order` reports `DESC`). Without a search term `relevance` falls back to the default
+ *           `works_count` order, as `meta.sort` reports. camelCase alias `sortBy` is also honored.
  *       - in: query
  *         name: sort_order
  *         schema: { type: string, enum: [ASC, DESC] }
  *         description: Sort direction (numeric keys default DESC, name/id default ASC). camelCase alias `sortOrder` is also honored.
  *     responses:
  *       200:
- *         description: Paginated list of organizations. Each row is an OrganizationListItem; the top-level `relevance` float appears only on search responses (`q`/`search`).
+ *         description: Paginated list of organizations. Each row is an OrganizationListItem; the top-level `relevance` float appears only when the rows are ordered by relevance (a search without `sort_by`, or with `sort_by=relevance`).
  *         content:
  *           application/json:
  *             schema:
@@ -184,6 +190,9 @@ router.get('/', validateOrganizationsQuery, organizationsController.getOrganizat
  *       researchers, citations, h-index, i10-index, 2-yr mean citedness) plus the derived corpus year range,
  *       production summary (by work type + yearly trend), top affiliated authors, recent works, organizational
  *       hierarchy (parents/children/related) and funding role (`funded_works_count` = distinct funded works).
+ *       Each relationship list holds at most 200 organizations ordered by name, then id; `parents_count`,
+ *       `children_count` and `related_count` are the full totals, so a count above its list length means the list
+ *       was cut.
  *       Resolves any existing organization regardless of activity (0-publication FUNDER/PUBLISHER organizations
  *       resolve by id); an id that does not exist returns 404. Include flags accept `true|false|1|0` (anything
  *       else is a 400); a flag set to false emits its block empty (arrays `[]`, relationship counts `0`).
@@ -250,7 +259,12 @@ router.get('/:id', [
  *       bounds filter on `works`. Standard work sort contract (cited_by_count, references_count,
  *       publication_year, id); equal citation or reference counts are ordered by work id. `grant_number` and
  *       `grant_numbers` appear only on `/institutions/{id}/funded-works`. A page that exceeds its time budget
- *       is empty with `meta.page_degraded = true`. 404 when the organization id does not exist.
+ *       is empty with `meta.page_degraded = true`. An ascending year sort lists works without a dated publication
+ *       last. `authors.author_string` names at most the first 20 distinct contributors (role rank, position);
+ *       `authors.total_count` is always the exact number of distinct people. `open_access` and `peer_reviewed` are
+ *       null when the work has no publication to show. An alias (`citation_count_min`/`_max`, `sortBy`,
+ *       `sortOrder`) is used when its primary parameter is absent or empty. 404 when the organization id does not
+ *       exist.
  *     tags: [Institutions]
  *     parameters:
  *       - in: path

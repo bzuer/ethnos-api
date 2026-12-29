@@ -9,19 +9,23 @@ const {
   sortContributors,
   countDistinctContributors
 } = require('../dto/helpers');
-const { withTimeout, isStatementTimeout, primaryPublicationOrder } = require('../utils/db');
+const { withTimeout, isStatementTimeout, primaryPublicationOrder, likeContains } = require('../utils/db');
 const { hydrateAuthorCountsByWork } = require('../utils/hydration');
 const { excludeHiddenPersonSql, publicPersonValueSql } = require('../utils/personVisibility');
 const homepageStats = require('./homepageStats.service');
 
 const VENUE_WORK_AUTHOR_CAP = 100;
+const BEST_AUTHOR_POSITION = "MIN(CASE WHEN a.role = 'AUTHOR' THEN a.position END)";
 const VENUE_ACTIVE_CONDITION = 'v.works_count > 0';
 const VENUE_LIST_TIEBREAK = 'v.total_score DESC, v.id ASC';
+const VENUE_LIST_MIRRORED_TIEBREAK = 'v.total_score ASC, v.id DESC';
 const VENUE_COUNT_BUDGET_MS = 2000;
 const VENUE_PAGE_BUDGET_MS = 3500;
 const VENUE_STATEMENT_FLOOR_MS = 250;
+const ESTIMATE_PAGE_TTL_SECONDS = 600;
 const FALLBACK_VENUES_TOTAL = 465000;
 const estimatedVenuesTotal = () => homepageStats.getTotal('total_venues', FALLBACK_VENUES_TOTAL);
+const listPageTtl = (meta, ttl) => (meta?.pagination_total_exact === false ? Math.min(ttl, ESTIMATE_PAGE_TTL_SECONDS) : ttl);
 
 const VENUE_WORK_ORDERS = {
   year_desc: 'MAX(p.year) DESC, p.work_id DESC',
@@ -105,6 +109,16 @@ const NULLABLE_SORT_KEYS = new Set([
   'coverage_start_year', 'coverage_end_year', 'oldest', 'newest'
 ]);
 
+const INDEXED_SORT_DIRECTIONS = {
+  score: 'DESC',
+  ranking: 'DESC',
+  cited_by_count: 'DESC',
+  coverage_end_year: 'DESC',
+  newest: 'DESC',
+  coverage_start_year: 'ASC',
+  oldest: 'ASC'
+};
+
 const DESC_BY_DEFAULT = new Set(['score', 'ranking', 'impact_factor', 'citescore', 'sjr', 'snip', 'works_count', 'cited_by_count', 'h_index', 'i10_index', 'two_yr_mean_citedness', 'overton', 'female_share', 'coverage_end_year', 'newest', 'created_at', 'updated_at']);
 const ASC_BY_DEFAULT = new Set(['coverage_start_year', 'oldest']);
 
@@ -117,17 +131,19 @@ const resolveVenueListOrder = (sortBy, sortOrder) => {
     ? requestedOrder
     : (ASC_BY_DEFAULT.has(by) ? 'ASC' : (DESC_BY_DEFAULT.has(by) ? 'DESC' : 'ASC'));
 
-  if (by === 'id') return { by, order, orderSql: `v.id ${order}`, nullsLastField: null };
-  if (by === 'score' || by === 'ranking') {
-    return { by, order, orderSql: `v.total_score ${order}, v.id ASC`, nullsLastField: null };
-  }
+  const indexDirection = INDEXED_SORT_DIRECTIONS[by];
+  const tiebreakSql = indexDirection && indexDirection !== order ? VENUE_LIST_MIRRORED_TIEBREAK : VENUE_LIST_TIEBREAK;
+
+  if (by === 'id') return { by, order, orderSql: `v.id ${order}`, tiebreakSql, nullsLastField: null };
+  if (by === 'score' || by === 'ranking') return { by, order, orderSql: tiebreakSql, tiebreakSql, nullsLastField: null };
   if (by === 'name') {
-    return { by, order, orderSql: `(v.name IS NULL OR v.name = ''), v.name ${order}, ${VENUE_LIST_TIEBREAK}`, nullsLastField: null };
+    return { by, order, orderSql: `(v.name IS NULL OR v.name = ''), v.name ${order}, ${tiebreakSql}`, tiebreakSql, nullsLastField: null };
   }
   return {
     by,
     order,
-    orderSql: `${field} ${order}, ${VENUE_LIST_TIEBREAK}`,
+    orderSql: `${field} ${order}, ${tiebreakSql}`,
+    tiebreakSql,
     nullsLastField: NULLABLE_SORT_KEYS.has(by) && order === 'ASC' ? field : null
   };
 };
@@ -188,6 +204,7 @@ const buildBaseSelect = (summaryExpr) => `
   v.mohrsiebeck_category_id,
   v.coverage_start_year,
   v.coverage_end_year,
+  v.first_publish_year,
   v.works_count,
   v.cited_by_count,
   v.impact_factor,
@@ -270,6 +287,7 @@ const mapVenueRow = (row) => {
     mohrsiebeck_category_id: toNullableInt(row.mohrsiebeck_category_id),
     coverage_start_year: toNullableInt(row.coverage_start_year),
     coverage_end_year: toNullableInt(row.coverage_end_year),
+    first_publish_year: toNullableInt(row.first_publish_year),
     works_count: toInt(row.works_count, 0),
     cited_by_count: toInt(row.cited_by_count, 0),
     impact_factor: toNullableFloat(row.impact_factor),
@@ -350,7 +368,7 @@ class VenuesService {
     }
     const tail = await selectIds(
       [...where, `${order.nullsLastField} IS NULL`],
-      VENUE_LIST_TIEBREAK,
+      order.tiebreakSql,
       limit - keyed.length,
       tailOffset
     );
@@ -676,18 +694,18 @@ class VenuesService {
         SELECT
           a.person_id,
           COUNT(DISTINCT a.work_id) AS works_count,
-          MIN(a.position) AS best_position,
+          ${BEST_AUTHOR_POSITION} AS best_position,
           MAX(CASE WHEN a.is_corresponding = 1 THEN 1 ELSE 0 END) AS is_corresponding
         FROM publications p
         INNER JOIN authorships a ON a.work_id = p.work_id
         WHERE p.venue_id = :venueId
           AND ${excludeHiddenPersonSql('a.person_id')}
         GROUP BY a.person_id
-        ORDER BY works_count DESC, best_position ASC, a.person_id ASC
+        ORDER BY works_count DESC, ${BEST_AUTHOR_POSITION} IS NULL, best_position ASC, a.person_id ASC
         LIMIT :lim
       ) ranked
       LEFT JOIN persons pr ON pr.id = ranked.person_id
-      ORDER BY ranked.works_count DESC, ranked.best_position ASC, ranked.person_id ASC
+      ORDER BY ranked.works_count DESC, ranked.best_position IS NULL, ranked.best_position ASC, ranked.person_id ASC
     `;
 
     const rows = await sequelize.query(withTimeout(sql), {
@@ -719,7 +737,7 @@ class VenuesService {
     const currentOffset = Math.max(0, parseInt(pagination.offset, 10) || 0);
     const type = options.type;
 
-    const cacheKey = `venues:search:v10:${query}:${JSON.stringify({ currentPage, currentLimit, currentOffset, type })}`;
+    const cacheKey = `venues:search:v11:${query}:${JSON.stringify({ currentPage, currentLimit, currentOffset, type })}`;
     const cached = await cacheService.get(cacheKey);
     if (cached) {
       logger.info(`Venues search "${query}" retrieved from cache`);
@@ -729,7 +747,7 @@ class VenuesService {
     const result = await this._searchVenuesMariaDB(query, { page: currentPage, limit: currentLimit, offset: currentOffset, type });
 
     if (cacheService.isCacheableResult(result.meta)) {
-      await cacheService.set(cacheKey, result, 3600);
+      await cacheService.set(cacheKey, result, listPageTtl(result.meta, 3600));
     }
     return result;
   }
@@ -757,7 +775,7 @@ class VenuesService {
       min_id: Number.isInteger(minId) && minId > 0 ? minId : undefined
     };
 
-    const cacheKey = `venues:list:v12:${JSON.stringify(normalizedOptions)}`;
+    const cacheKey = `venues:list:v13:${JSON.stringify(normalizedOptions)}`;
     const cached = await cacheService.get(cacheKey);
     if (cached) {
       logger.info('Venues list retrieved from cache');
@@ -766,7 +784,7 @@ class VenuesService {
 
     const result = await this._getVenuesMariaDB(normalizedOptions);
     if (cacheService.isCacheableResult(result.meta)) {
-      await cacheService.set(cacheKey, result, 7200);
+      await cacheService.set(cacheKey, result, listPageTtl(result.meta, 7200));
     }
     return result;
   }
@@ -790,17 +808,18 @@ class VenuesService {
       active_in_year
     } = options;
 
-    const country = typeof (options.country ?? options.country_code) === 'string'
-      ? (options.country ?? options.country_code).trim().toUpperCase()
+    const searchTerm = typeof search === 'string' ? search.trim() : '';
+    const country = typeof options.country === 'string' && options.country.trim()
+      ? options.country.trim().toUpperCase()
       : null;
-    const language = typeof (options.language ?? options.lang) === 'string'
-      ? (options.language ?? options.lang).trim().toLowerCase()
+    const language = typeof options.language === 'string' && options.language.trim()
+      ? options.language.trim().toLowerCase()
       : null;
     const aggregationType = typeof options.aggregation_type === 'string' && options.aggregation_type.trim()
       ? options.aggregation_type.trim()
       : null;
     const publisherId = toIntegerFilter(options.publisher_id);
-    const quartile = toEnumFilter(options.sjr_best_quartile ?? options.quartile, VENUE_QUARTILES);
+    const quartile = toEnumFilter(options.sjr_best_quartile, VENUE_QUARTILES);
     const validationStatus = toEnumFilter(options.validation_status, VENUE_VALIDATION_STATUSES);
     const openAccess = toBooleanFilter(options.open_access);
     const inDoaj = toBooleanFilter(options.is_in_doaj);
@@ -847,13 +866,13 @@ class VenuesService {
       replacements.type = type;
     }
 
-    if (search && String(search).trim()) {
+    if (searchTerm) {
       where.push(`(v.name LIKE :term OR v.abbreviated_name LIKE :term OR v.issn LIKE :term OR v.eissn LIKE :term
         OR v.publisher_id IN (
           SELECT o.id FROM organizations o
           WHERE o.id IN (SELECT vp.publisher_id FROM venues vp) AND o.name LIKE :term
         ))`);
-      replacements.term = `%${String(search).trim()}%`;
+      replacements.term = likeContains(searchTerm);
     }
 
     if (coverageFrom !== null) {
@@ -1014,7 +1033,7 @@ class VenuesService {
 
     const filters = {};
     if (type) filters.type = type;
-    if (search) filters.search = search;
+    if (searchTerm) filters.search = searchTerm;
     if (Number.isInteger(min_id) && min_id > 0) filters.min_id = min_id;
     if (country) filters.country = country;
     if (language) filters.language = language;
@@ -1049,7 +1068,7 @@ class VenuesService {
 
     return {
       data: venues,
-      pagination: createPagination(page, limit, total),
+      pagination: createPagination(page, limit, total, offset),
       meta
     };
   }
@@ -1065,7 +1084,7 @@ class VenuesService {
     const includeTopAuthors = options.includeTopAuthors !== false;
     const includeRecentWorks = options.includeRecentWorks !== false;
 
-    const cacheKey = `venue:v12:${venueId}:${JSON.stringify({
+    const cacheKey = `venue:v13:${venueId}:${JSON.stringify({
       includeSubjects,
       includeYearly,
       includeTopAuthors,
@@ -1143,17 +1162,13 @@ class VenuesService {
       return parsed;
     };
 
-    const citedByMin = toNonNegativeInt(options.cited_by_min ?? options.citation_count_min);
-    const citedByMax = toNonNegativeInt(options.cited_by_max ?? options.citation_count_max);
+    const citedByMin = toNonNegativeInt(options.cited_by_min);
+    const citedByMax = toNonNegativeInt(options.cited_by_max);
     const yearFrom = toNonNegativeInt(options.year_from);
     const yearTo = toNonNegativeInt(options.year_to);
 
-    const sortKey = (typeof options.sort_by === 'string'
-      ? options.sort_by
-      : (typeof options.sortBy === 'string' ? options.sortBy : '')).toLowerCase();
-    const sortDir = (typeof options.sort_order === 'string'
-      ? options.sort_order
-      : (typeof options.sortOrder === 'string' ? options.sortOrder : 'DESC')).toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+    const sortKey = typeof options.sort_by === 'string' ? options.sort_by.trim().toLowerCase() : '';
+    const sortDir = typeof options.sort_order === 'string' && options.sort_order.trim().toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
     const orderSql = resolveVenueWorkOrder(sortKey, sortDir);
 
@@ -1241,7 +1256,7 @@ class VenuesService {
     const total = toInt(countRows?.[0]?.total, 0);
     const result = {
       data,
-      pagination: createPagination(page, limit, total),
+      pagination: createPagination(page, limit, total, offset),
       meta: { match_mode: 'any_publication' }
     };
 

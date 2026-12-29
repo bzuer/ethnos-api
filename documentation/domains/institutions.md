@@ -24,7 +24,7 @@ All responses use the standard envelope, pagination (`page/limit` or `offset/lim
 
 ## `GET /institutions`
 
-List or search organizations, activity-gated on `publication_count > 0`. Adding `q`/`search` switches to search mode (`meta.engine = "MariaDB-FULLTEXT"`, `query_type = "search"`, a top-level `relevance` on each row); otherwise `meta.engine = "MariaDB"`, `query_type = "list"`.
+List or search organizations, activity-gated on `publication_count > 0`. Adding `q`/`search` switches to search mode (`meta.engine = "MariaDB-FULLTEXT"`, `query_type = "search"`, and, when the rows are ordered by relevance, a top-level `relevance` on each row); otherwise `meta.engine = "MariaDB"`, `query_type = "list"`. `meta.elapsed_ms` is measured for each response, cache hits included (until 2026-12-29 a cached page replayed the time of the request that filled the cache).
 
 ### Query parameters
 
@@ -34,20 +34,22 @@ List or search organizations, activity-gated on `publication_count > 0`. Adding 
 | `limit` | integer | 10 | 1..100 (400 outside) | Items per page. |
 | `offset` | integer | — | ≥ 0 | Served as given; wins over `page`; echoed at `meta.pagination_extras.offset`. |
 | `search` | string | — | 2..255 chars | See [Search semantics](#search-semantics). |
-| `q` | string | — | 2..255 chars | Alias of `search`. |
+| `q` | string | — | 2..255 chars | Alias of `search`, read when `search` is absent or empty (`?search=&q=toronto` searches for `toronto`; until 2026-12-29 it listed every organization). |
 | `type` | string enum | — | `UNIVERSITY,INSTITUTE,PUBLISHER,FUNDER,COMPANY,OTHER` (case-insensitive) | Filter by org type; only INSTITUTE and UNIVERSITY yield rows. |
 | `openalex_type` | string | — | 2..30 chars, exact | `education`, `healthcare`, `company`, `facility`, `government`, `nonprofit`, `archive`, `funder`, `other`. |
-| `country` / `country_code` | string | — | 2-letter ISO 3166-1 alpha-2 | Filter by `country_code`. |
+| `country` / `country_code` | string | — | 2-letter ISO 3166-1 alpha-2 | Filter by `country_code`; the alias is read when `country` is absent or empty. |
 | `status` | string enum | — | `active,inactive,withdrawn` (case-insensitive) | Lifecycle status. |
 | `has_ror` | boolean | — | `true`/`false` | `true` restricts to `ror_id IS NOT NULL`; `false` applies no filter. |
 | `works_min` / `works_max` | integer | — | ≥ 0 | Inclusive bounds on `works_count` (= `publication_count`). |
 | `researchers_min` | integer | — | ≥ 0 | Inclusive lower bound on `researchers_count`. |
 | `cited_by_min` / `cited_by_max` | integer | — | ≥ 0 | Inclusive bounds on the org-level `total_citations`. Aliases `citation_count_min` / `citation_count_max`. |
 | `h_index_min` | integer | — | ≥ 0 | Inclusive lower bound on `h_index`. |
-| `sort_by` | string enum | `works_count` (browse) / `relevance` (search) | `works_count, researchers_count, citations, cited_by_count, h_index, i10_index, name, id, created_at, updated_at, relevance` | `citations` == `cited_by_count` (both `total_citations`). camelCase alias `sortBy`. |
-| `sort_order` | string | key-dependent | `ASC`/`DESC` | Numeric keys default `DESC`; `name`/`id` default `ASC`. camelCase alias `sortOrder`. |
+| `sort_by` | string enum | `works_count` (browse) / `relevance` (search) | `works_count, researchers_count, citations, cited_by_count, h_index, i10_index, name, id, created_at, updated_at, relevance` | `citations` == `cited_by_count` (both `total_citations`). camelCase alias `sortBy`. `relevance` without a search term falls back to `works_count`. |
+| `sort_order` | string | key-dependent | `ASC`/`DESC` | Numeric keys default `DESC`; `name`/`id` default `ASC`. camelCase alias `sortOrder`. Ignored by `relevance`, which is always descending. |
 
-Every non-relevance sort appends `id ASC` as tiebreaker. The citation bounds and sort here target the org's stored `total_citations`, not `works.citation_count`.
+Every alias is read when its first name is absent or empty. Every non-relevance sort appends `id ASC` as tiebreaker. The citation bounds and sort here target the org's stored `total_citations`, not `works.citation_count`. `meta.sort` reports the order applied (until 2026-12-29 it echoed `relevance`/`ASC` requests that were served differently).
+
+The count runs under a 2.5 s budget and is cached apart from the pages (`organization:count:v1`: an hour when exact, 10 minutes when estimated). Over budget, `pagination.total` is the size of the whole `organizations` table, not a usable total, and `meta.pagination_total_exact` is `false`; such a page is cached for 10 minutes at most. Any other count failure is an error (until 2026-12-29 every failure, a lost connection included, was served as an estimate and cached for 4 h). The page has a 3.5 s budget: past it the page is empty with `meta.page_degraded: true` and a `meta.note`, and it is not cached. `sort_by=name` deep in the listing is the slow case (offset 700,000: 2.7–3.0 s on the dev server).
 
 ### Search semantics
 
@@ -136,7 +138,7 @@ On a search (`?q=USP&limit=3` → 531 matches) each row additionally carries `"r
 | `metrics.two_yr_mean_citedness` | number \| null | Stored `2yr_mean_citedness`. |
 | `created_at` / `updated_at` | string(date-time) \| null | |
 | `_links.self` | string | `/institutions/{id}`. |
-| `relevance` | number | **Search responses only.** Name relevance (natural-language MATCH score); `0` for acronym-only matches. Informational — the row order is the ranking. |
+| `relevance` | number | **Only when the rows are ordered by relevance** (a search without `sort_by`, or with `sort_by=relevance`). Name relevance (natural-language MATCH score); `0` for acronym-only matches. Informational — the row order is the ranking. |
 
 The open-access surface is intentionally **not** exposed here: the stored `open_access_works_count` is scoped differently from `publication_count` and can exceed it (the raw count is on `/metrics/institutions`).
 
@@ -266,8 +268,8 @@ Identity, `location`, `identifiers` and the stored `metrics` are as in the list 
 | `funding_role.grants_count` | integer | Distinct grant numbers. |
 | `production_summary.by_work_type[]` | `{ type, works_count }` | Affiliated works per publication type, `works_count` DESC. A work with publications of two types counts under both. |
 | `production_summary.publication_trend[]` | `{ year, works_count }` | Up to 15 most recent years, newest first. |
-| `relationships.parents[]` / `children[]` / `related[]` | array | `{ id, name, type, country_code, _links.self }` from `organization_relationships` (read under a 200-row cap). |
-| `relationships.parents_count` / `children_count` / `related_count` | integer | Lengths of the arrays. |
+| `relationships.parents[]` / `children[]` / `related[]` | array | `{ id, name, type, country_code, _links.self }` from `organization_relationships`; each list holds at most 200 organizations, ordered by name, then id. `related` gathers both directions of a `RELATED` row. |
+| `relationships.parents_count` / `children_count` / `related_count` | integer | Full totals, counted apart from the lists: a count above the list length means the list was cut. Until 2026-12-29 one 200-row cap covered all three lists and the counts were the list lengths (`2801108`, CNRS, reported 0 / 200 / 0 for 31 / 1,709 / 25). |
 | `top_authors[]` | array | Up to 10 `{ person_id, preferred_name, works_count, latest_publication_year, _links.self }`; `works_count` = distinct works at this org by that person; ties are ordered by `person_id`. |
 | `recent_works[]` | array | Up to 10 affiliated works, newest latest-publication year first; same shape as the `/institutions/{id}/works` rows. |
 | `created_at` / `updated_at` | string(date-time) \| null | |
@@ -294,6 +296,8 @@ Works whose authorships carry this organization as `affiliation_id` (`meta.match
 | `cited_by_min` / `cited_by_max` | integer | — | ≥ 0 | Inclusive bounds on `works.citation_count`. Aliases `citation_count_min` / `citation_count_max`. |
 | `sort_by` | string enum | `publication_year` | `cited_by_count, references_count, publication_year, id` | Aliases: `citations`/`citation_count` → `cited_by_count`, `reference_count` → `references_count`, `year` → `publication_year`; camelCase `sortBy`. |
 | `sort_order` | string | `DESC` | `ASC`/`DESC` | camelCase `sortOrder`. |
+
+Aliases are read when the first name is absent or empty. An ascending year sort lists works without a dated publication last (until 2026-12-29 they came first).
 
 **Publication filters** (`type`, `year_from`, `year_to`, `open_access`, `peer_reviewed`) keep a work when **at least one of its publications satisfies all of them**, and the row then shows one of them, chosen as the [shown publication](../00-conventions.md#publication-shown-for-a-work). Without publication filters the row shows the work's primary publication. The year sort uses the latest year among the same publications. Example (measured 2026-10-14): `/institutions/4549817/works?type=REVIEW` → 40 works, every row `type: "REVIEW"`.
 
@@ -355,18 +359,18 @@ This shape is shared by these rows, `recent_works[]` on the detail and `/funded-
 | `language` | string \| null | `works.language`. |
 | `doi` | string \| null | DOI of the displayed publication. |
 | `publication_year` | integer \| null | Year of the displayed publication. |
-| `open_access` / `peer_reviewed` | boolean | Of the displayed publication. |
+| `open_access` / `peer_reviewed` | boolean \| null | Of the displayed publication; `null` when the work has no publication to show (it used to be `false`). |
 | `cited_by_count` / `references_count` | integer | `works.citation_count` / `works.reference_count`. |
 | `publication.{id,year,doi,volume,issue,pages,open_access,peer_reviewed}` | mixed | The displayed publication (navigate to `/publications/{id}`). |
 | `venue` | object \| null | `{ id, name, abbreviated_name, type }`; `null` when the publication has no venue. |
-| `authors.total_count` | integer | Distinct contributors (persons) on the work. |
-| `authors.author_string` | string \| null | `; `-joined names, one per person (distinct person records that spell the same author differently both appear). |
+| `authors.total_count` | integer | Distinct contributors (persons) on the work, always exact. |
+| `authors.author_string` | string \| null | `; `-joined names of the first 20 distinct contributors (role rank, then position), one per person (distinct person records that spell the same author differently both appear). Until 2026-12-29 it named every contributor: 9 kB for a work with over 500. |
 | `authors.authors_preview` | string[] | First 3 names. |
 | `grant_number` | string \| null | only on `/funded-works` (absent elsewhere): the lowest grant number of this funder on the work. |
 | `grant_numbers` | string[] \| null | only on `/funded-works` (absent elsewhere): every distinct grant number, sorted (`[]` when none is recorded). |
 | `_links.self` | string | `/works/{id}`. |
 
-`pagination.total` is the number of distinct affiliated works matching the filters (e.g. `4549817` → 24,839, equal to its stored `works_count`); the count runs under a 2.5 s budget and `meta.pagination_total_exact` flips to `false` with an estimated total if it fires. Full work detail is on [./works.md](./works.md) `GET /works/{id}`.
+`pagination.total` is the number of distinct affiliated works matching the filters (e.g. `4549817` → 24,839, equal to its stored `works_count`); the count runs under a 2.5 s budget and `meta.pagination_total_exact` flips to `false` with the corpus size as total if it fires (a count failure other than the budget is an error). Full work detail is on [./works.md](./works.md) `GET /works/{id}`.
 
 ---
 
