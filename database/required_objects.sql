@@ -25,62 +25,18 @@
 -- An ALTER that waits for a metadata lock blocks every new query on the table,
 -- so the API answers 503 until it gets the lock; lock_wait_timeout allows 24 h.
 -- Write it as ALTER TABLE <name> WAIT 10 ... so it gives up instead (seen
--- 2026-12-18: 33 minutes behind an idle pipeline read transaction).
+-- 2026-12-18: 33 minutes behind an idle pipeline read transaction). Giving up
+-- is reported as error 1205, "Lock wait timeout exceeded; try restarting
+-- transaction", the same text as a row-lock timeout. Find the holder with
+--   SELECT p.ID, p.USER, p.HOST, p.COMMAND, p.TIME, t.trx_started, p.INFO
+--   FROM information_schema.PROCESSLIST p
+--   LEFT JOIN information_schema.INNODB_TRX t ON t.trx_mysql_thread_id = p.ID
+--   WHERE p.COMMAND <> 'Daemon' ORDER BY t.trx_started IS NULL, t.trx_started, p.TIME DESC;
+-- A Sleep session with a trx_started is an idle open transaction. The API
+-- never holds one (each statement is its own autocommit transaction of at most
+-- 4.5 s, verified 2026-12-29); its hourly root count reads one table for up to
+-- 30 s; searchd never connects to MariaDB, the indexer only during a rebuild.
 -- =============================================================================
-
--- -----------------------------------------------------------------------------
--- PENDING (2026-12-29): persons.profile_hidden, persons without a public profile.
--- REQUIRED before the next API deploy. The API reads persons.profile_hidden in
--- every person query (page, listings, search, collaborations, top authors, and
--- the byline of every work), so an API started without the column answers 500
--- on persons and works. scripts/manage.sh deploy / restart / start refuse to run
--- until it exists, and leave the running API untouched.
---
--- The pipeline owns the definition: source
---   /home/ubuntu/data_/pipeline/transform/add_person_rules.sql
--- (person_rules, persons.profile_hidden TINYINT(1) NOT NULL DEFAULT 0,
--- idx_persons_profile_hidden, fn_person_rule_action, the two persons triggers
--- and sp_apply_person_rules). Its two ALTER TABLE persons statements take a
--- metadata lock: stop the pipeline and check INNODB_TRX first (see the header).
--- Then enter each person's rule in the database, never in git, and apply it:
---   INSERT INTO person_rules (orcid, action, note) VALUES (..., 'hide_profile', ...);
---   CALL sp_apply_person_rules(1);   -- preview
---   CALL sp_apply_person_rules(0);   -- apply
---
--- After that, in this order:
---   1. regenerate the schema snapshot (backups/);
---   2. sudo scripts/manticore/render-config.sh && sudo scripts/manticore/reindex.sh all
---      on dev, then the same on production (it pulls dev's build): the persons
---      tables of config/manticore.conf read the column, and the indexer fails
---      while it is missing (the live index keeps serving);
---   3. scripts/manage.sh deploy on each host (the user's decision);
---   4. scripts/manage.sh cache:clear after every later rule, and purge the
---      person's URLs from Cloudflare.
--- The column is checked by scripts/manage.sh test --data
--- (persons_profile_hidden_exists, idx_persons_profile_hidden_exists).
-
--- -----------------------------------------------------------------------------
--- PENDING (2026-12-23): indexes for the /venues browse sorts the frontend offers.
--- RECOMMENDED. Without them, sort_by=cited_by_count, newest and oldest read the
--- whole venues table (467,581 rows, 417 MB because summary is stored in the row)
--- and sort it on every uncached request: 0.14 s on dev, 1.3-2.3 s on production
--- when warm, and past the 3.5 s page budget there under crawl load (then the
--- page is empty with meta.page_degraded). The API already writes each order as
--- <key> <dir>, total_score DESC, id ASC, so each index serves its sort as a
--- LIMIT-terminated walk, as idx_venues_total_score now serves the default
--- order. oldest reads the dated venues first (coverage_start_year IS NOT NULL,
--- served by the third index) and the 769 undated ones after them. Each index
--- is about 10-15 MB.
---
--- Do not drop idx_venues_total_score: the default /venues order
--- (total_score DESC, id ASC) is served by it.
---
--- Stop the pipeline and check INNODB_TRX is empty first (see the header).
-ALTER TABLE venues WAIT 10
-  ADD INDEX IF NOT EXISTS idx_venues_cited_by (cited_by_count DESC, total_score DESC),
-  ADD INDEX IF NOT EXISTS idx_venues_coverage_end (coverage_end_year DESC, total_score DESC),
-  ADD INDEX IF NOT EXISTS idx_venues_coverage_start (coverage_start_year, total_score DESC),
-  ALGORITHM=INPLACE, LOCK=NONE;
 
 -- -----------------------------------------------------------------------------
 -- PENDING (2026-07-22, P3): optional denormalization for expensive metric fields.
@@ -112,9 +68,25 @@ ALTER TABLE venues WAIT 10
 -- requesting. That was wrong once production came under crawl load: on
 -- 2026-12-23 the uncached root /venues answered 503. The API now breaks score
 -- ties by id, so the existing idx_venues_total_score serves that order, and only
--- the indexes requested above remain.
+-- three sort indexes were requested and applied on 2026-12-29 (listed below).
 
 -- Previously applied (recorded in backups/data.schema.<date>.sql):
+--   * Persons without a public profile, applied 2026-12-29 by the pipeline's
+--     add_person_rules.sql (recorded in data.schema.2026-12-29.sql): person_rules,
+--     persons.profile_hidden TINYINT(1) NOT NULL DEFAULT 0 with
+--     idx_persons_profile_hidden, fn_person_name_is_organization,
+--     fn_person_rule_action, trg_persons_rule_before_insert / _before_update and
+--     sp_apply_person_rules (5,495 persons hidden on 2026-12-29). The API reads
+--     the column in every person query; scripts/manage.sh keeps it in
+--     REQUIRED_DB_COLUMNS. A new rule is entered in the database, never in git,
+--     then CALL sp_apply_person_rules(1) to preview and (0) to apply, followed by
+--     scripts/manage.sh cache:clear and a Cloudflare purge of the person's URLs.
+--   * /venues browse sort indexes, applied 2026-12-29: idx_venues_cited_by
+--     (cited_by_count DESC, total_score DESC), idx_venues_coverage_end
+--     (coverage_end_year DESC, total_score DESC) and idx_venues_coverage_start
+--     (coverage_start_year, total_score DESC), matching the orders the API
+--     writes (<key> <dir>, total_score DESC, id ASC). Never drop
+--     idx_venues_total_score: it serves the default order.
 --   * Covering indexes, applied 2026-12-18: work_references.idx_ref_cited_cover
 --     (cited_work_id, citing_work_id, status, citation_type), which replaced
 --     fk_ref_cited_work, and publications.idx_publications_work_type
