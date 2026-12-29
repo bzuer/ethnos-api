@@ -1126,5 +1126,88 @@ describe('Integration smoke (real DB)', () => {
     }));
   });
 
+
+  describe('Code review fixes (2026-12-29)', () => {
+    const rawStatus = (target) => new Promise((resolve, reject) => {
+      const http = require('node:http');
+      const { hostname, port } = new URL(BASE_URL);
+      const req = http.request({ hostname, port, path: target, method: 'GET' }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+    test('work listings stay full although some works have no publication', async () => {
+      const ru = assertSuccess(await fetchJson('/works?language=ru&limit=100'), 'works language=ru');
+      assert.equal(ru.data.length, Math.min(100, ru.pagination.total), 'a page holds limit rows or the whole set');
+      const byId = assertSuccess(await fetchJson('/works?sort_by=id&limit=100'), 'works sort_by=id');
+      assert.equal(byId.data.length, 100);
+    });
+
+    test('untyped citations count as NEUTRAL, so the types add up to the total', async () => {
+      assertSuccess(await fetchJson('/works/7539537/citations?type=ALL&limit=1'), 'citations type=ALL');
+      const metrics = assertSuccess(await fetchJson('/works/7539537/metrics'), 'work metrics').data.citation_metrics;
+      const sum = Object.values(metrics.citation_types).reduce((acc, value) => acc + Number(value || 0), 0);
+      assert.equal(sum, metrics.total_citations_received);
+    });
+
+    test('institution relationships report full counts beside capped lists', async () => {
+      const relationships = assertSuccess(await fetchJson('/institutions/2801108'), 'CNRS').data.relationships;
+      for (const bucket of ['parents', 'children', 'related']) {
+        assert.ok(relationships[bucket].length <= 200, `${bucket} list is capped at 200`);
+        assert.ok(relationships[`${bucket}_count`] >= relationships[bucket].length, `${bucket}_count is a full total`);
+      }
+      assert.ok(relationships.children_count > 200, 'CNRS has more than 200 children');
+      assert.ok(relationships.parents_count > 0, 'CNRS has parents');
+    });
+
+    test('venue search is literal, aliases survive an empty primary, and first_publish_year is exposed', async () => {
+      const browse = assertSuccess(await fetchJson('/venues?limit=1'), 'venues browse');
+      const percent = assertSuccess(await fetchJson('/venues?q=%25&limit=1'), 'venues q=%');
+      assert.ok(percent.pagination.total < browse.pagination.total / 100, 'q=% matches only names with a literal %');
+      const alias = assertSuccess(await fetchJson('/venues?search=&q=anthropology&limit=1'), 'venues search=&q=');
+      assert.ok(alias.pagination.total < browse.pagination.total / 10, 'q applies when search is empty');
+      assert.ok(Object.prototype.hasOwnProperty.call(browse.data[0], 'first_publish_year'));
+    });
+
+    test('publication filters: venue words, an empty DOI, and full-text filters before the cap', async () => {
+      const venue = assertSuccess(await fetchJson('/publications?venue=Revista%20de%20Antropologia&limit=1'), 'venue filter');
+      assert.ok(venue.pagination.total > 0, 'stopwords no longer empty the venue filter');
+      const doi = assertSuccess(await fetchJson('/publications?doi=doi:&limit=1'), 'empty DOI');
+      assert.equal(doi.pagination.total, 0);
+      const preprints = assertSuccess(await fetchJson('/publications?q=history&type=PREPRINT&limit=1'), 'q with type');
+      assert.ok(preprints.pagination.total > 0, 'type applies before the full-text cap');
+      const detail = assertSuccess(await fetchJson('/publications/1390324'), 'publication detail');
+      assert.equal(detail.data._links.self, '/publications/1390324');
+    });
+
+    test('person profiles: undated works never match a year bound, list rows keep their signature, the network fits the budget', async () => {
+      const top = assertSuccess(await fetchJson('/metrics/persons?limit=1'), 'metrics/persons').data[0];
+      const bounded = assertSuccess(await fetchJson(`/persons/${top.person_id}/works?year_to=1000&limit=100`), 'year_to=1000');
+      assert.ok(bounded.data.every((row) => row.publication_year !== null && row.publication_year <= 1000));
+      const search = assertSuccess(await fetchJson('/persons?q=marcel%20mauss&limit=5'), 'persons search');
+      assert.ok(search.data.every((row) => Object.prototype.hasOwnProperty.call(row, 'name_signature')));
+      const network = await fetchJson(`/persons/${top.person_id}/network?depth=3`);
+      assertSuccess(network, 'network depth=3');
+      assert.ok(network.duration < 5000, `network answered in ${network.duration} ms`);
+    });
+
+    test('a text parameter without a searchable word is a 400, and a malformed target a 404', async () => {
+      const bang = await fetchJson('/search/works?q=!!');
+      assert.equal(bang.status, 400);
+      assert.equal(bang.body.code, 'VALIDATION_ERROR');
+      assert.equal(await rawStatus('//[?x=1'), 404);
+    });
+
+    test('pagination flags follow the served offset', async () => {
+      const first = assertSuccess(await fetchJson('/venues/1012121/works?limit=10'), 'venue works');
+      const total = first.pagination.total;
+      const last = assertSuccess(await fetchJson(`/venues/1012121/works?limit=10&offset=${total - 10}`), 'last window');
+      assert.equal(last.pagination.hasNext, false);
+      assert.equal(last.pagination.hasPrev, true);
+    });
+  });
   after(() => {});
 });
